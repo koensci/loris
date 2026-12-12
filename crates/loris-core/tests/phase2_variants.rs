@@ -338,3 +338,52 @@ fn orf_nmd_escape_guarded_rescue_normal_pon_and_vcf_output() {
     assert!(vcf_txt.contains("NMD_RESCUE"));
     assert!(vcf_txt.contains("p.Q80*"));
 }
+
+#[test]
+fn malformed_gtf_coords_and_custom_vcf_ids_are_handled_safely() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Custom VCF IDs (neither ".", "rs*", nor "COS*") must parse as VCF when ##fileformat=VCF / #CHROM is present
+    let vcf_p = dir.path().join("custom_ids.vcf");
+    std::fs::write(
+        &vcf_p,
+        "##fileformat=VCFv4.2\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+         chr7\t55191822\tVAR_CUSTOM_1\tT\tG\t100\tPASS\t.\n\
+         chr17\t7673802\tchr17:7673802:C:T\tC\tT,A\t99\tPASS\t.\n",
+    )
+    .unwrap();
+    let set = VariantSiteSet::load(&vcf_p).unwrap();
+    assert!(set.contains("7", 55191822, "T", "G"));
+    assert!(set.contains("17", 7673802, "C", "T"));
+    assert!(set.contains("17", 7673802, "C", "A"));
+    assert!(!set.contains("7", 55191822, "VAR_CUSTOM_1", "T"));
+
+    // 2. Malformed GTF rows with start == 0 or start > end must be skipped cleanly without underflow/OOM
+    let fa_p = dir.path().join("mini.fa");
+    let seq = "A".repeat(400);
+    std::fs::write(&fa_p, format!(">chr1\n{seq}\n")).unwrap();
+    let valid_gtf = dir.path().join("valid.gtf");
+    std::fs::write(
+        &valid_gtf,
+        "chr1\ttest\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+    let idx_p = dir.path().join("mini.lidx");
+    build_variant_index(&fa_p, &valid_gtf, &idx_p, &variant_grade_index_config()).unwrap();
+    let idx = MmapIndex::open(&idx_p).unwrap();
+
+    let bad_gtf = dir.path().join("malformed.gtf");
+    std::fs::write(
+        &bad_gtf,
+        "chr1\ttest\texon\t200\t100\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T_BAD1\"; gene_name \"BAD1\";\n\
+         chr1\ttest\texon\t0\t50\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T_BAD2\"; gene_name \"BAD2\";\n\
+         chr1\ttest\tCDS\t180\t120\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n\
+         chr1\ttest\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+    let orf = OrfAnnotator::from_gtf(&bad_gtf, &idx).unwrap();
+    let ann = orf.annotate_variant(0, 150, b"A", b"G");
+    assert_eq!(ann.gene_name, "GENE1");
+    assert_eq!(ann.transcript_id, "T1");
+}

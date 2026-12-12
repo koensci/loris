@@ -16,4 +16,5 @@
 **/*.vcf.gz.tbi
 **/*.tsv.gz
 **/*.bed
+Rplots.pdf
 .DS_Store

@@ -408,6 +408,9 @@ fn parse_gtf_stream<R: Read>(
         let (Some(start), Some(end)) = (parse_u32_bytes(col3), parse_u32_bytes(col4)) else {
             return Ok(());
         };
+        if start == 0 || start > end {
+            return Ok(());
+        }
         let is_pos = col6 != b"-";
         let Some(tx_id_bytes) = extract_gtf_attr_bytes(attrs, &finders.tx_id) else {
             return Ok(());
@@ -597,10 +600,17 @@ fn parse_phase_bytes(bytes: &[u8]) -> u8 {
 
 #[inline]
 fn extract_gtf_attr_bytes<'a>(attrs: &'a [u8], finder: &memmem::Finder<'_>) -> Option<&'a [u8]> {
-    let pos = finder.find(attrs)?;
-    let rest = &attrs[pos + finder.needle().len()..];
-    let end = memchr::memchr(b'"', rest)?;
-    Some(&rest[..end])
+    let mut offset = 0usize;
+    while let Some(rel) = finder.find(&attrs[offset..]) {
+        let pos = offset + rel;
+        if pos == 0 || matches!(attrs[pos - 1], b' ' | b';' | b'\t') {
+            let rest = &attrs[pos + finder.needle().len()..];
+            let end = memchr::memchr(b'"', rest)?;
+            return Some(&rest[..end]);
+        }
+        offset = pos + 1;
+    }
+    None
 }
 
 #[inline]
@@ -779,7 +789,10 @@ fn extract_exon_seq_from_lidx(
         }
     }
 
-    let len = (end - start + 1) as usize;
+    if start == 0 || start > end {
+        return false;
+    }
+    let len = (end as u64 - start as u64 + 1) as usize;
     genomic_buf.clear();
     genomic_buf.resize(len, 0);
     let mut filled = 0usize;
@@ -841,7 +854,7 @@ fn build_canonical_tx(
 ) -> Option<(u32, CanonicalTx, bool)> {
     let lidx_cid = raw.lidx_cid;
     let tx_start = raw.exons.first().unwrap().0;
-    let tx_end = raw.exons.last().unwrap().1;
+    let tx_end = raw.exons.iter().map(|&(_, e)| e).max().unwrap_or(tx_start);
     if !raw.is_pos {
         raw.exons.reverse();
     }
@@ -1005,8 +1018,8 @@ impl OrfAnnotator {
             if tx.exons.is_empty() {
                 continue;
             }
-            let cds_len: u64 = tx.cds.iter().map(|&(s, e, _)| (e - s + 1) as u64).sum();
-            let exon_len: u64 = tx.exons.iter().map(|&(s, e)| (e - s + 1) as u64).sum();
+            let cds_len: u64 = tx.cds.iter().map(|&(s, e, _)| e as u64 - s as u64 + 1).sum();
+            let exon_len: u64 = tx.exons.iter().map(|&(s, e)| e as u64 - s as u64 + 1).sum();
             let gkey = (
                 lidx_to_canon[tx.lidx_cid as usize].clone(),
                 std::mem::take(&mut tx.gene_id),
@@ -1082,7 +1095,10 @@ impl OrfAnnotator {
             by_lidx_chrom
                 .par_iter_mut()
                 .map(|txs| {
-                    txs.sort_by_key(|t| (t.tx_start, t.tx_end));
+                    txs.sort_by(|a, b| {
+                        (a.tx_start, a.tx_end, a.tx_id.as_str())
+                            .cmp(&(b.tx_start, b.tx_end, b.tx_id.as_str()))
+                    });
                     let mut pmax = Vec::with_capacity(txs.len());
                     let mut mx = 0u32;
                     for t in txs.iter() {
@@ -1095,7 +1111,10 @@ impl OrfAnnotator {
         } else {
             let mut prefix_max_end = Vec::with_capacity(n_chroms);
             for txs in &mut by_lidx_chrom {
-                txs.sort_by_key(|t| (t.tx_start, t.tx_end));
+                txs.sort_by(|a, b| {
+                    (a.tx_start, a.tx_end, a.tx_id.as_str())
+                        .cmp(&(b.tx_start, b.tx_end, b.tx_id.as_str()))
+                });
                 let mut pmax = Vec::with_capacity(txs.len());
                 let mut mx = 0u32;
                 for t in txs.iter() {
@@ -1297,7 +1316,7 @@ fn evaluate_variant_on_tx(
     } else {
         (tx_e_inc, tx_s + 1)
     };
-    if tx_hi_excl - tx_lo != ref_seq.len() {
+    if tx_hi_excl.checked_sub(tx_lo) != Some(ref_seq.len()) {
         return VariantOrfAnnotation {
             gene_name: tx.gene_name.clone(),
             transcript_id: tx.tx_id.clone(),

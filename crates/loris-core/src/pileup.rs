@@ -3018,7 +3018,9 @@ pub fn run_single_pass_profile_with_screen(
 
                 drop(free_tx);
                 drop(rx_lock);
-                let _ = producer.join();
+                if let Err(payload) = producer.join() {
+                    std::panic::resume_unwind(payload);
+                }
 
                 if let Some(e) = producer_err.into_inner().unwrap() {
                     return Err(e);
@@ -3183,7 +3185,9 @@ pub fn run_single_pass_profile_with_screen(
 
                 drop(free_tx);
                 drop(rx_lock);
-                let _ = producer.join();
+                if let Err(payload) = producer.join() {
+                    std::panic::resume_unwind(payload);
+                }
 
                 if let Some(e) = producer_err.into_inner().unwrap() {
                     return Err(e);

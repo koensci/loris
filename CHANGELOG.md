@@ -22,5 +22,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Performance
 - Zero-allocation parallel byte-slice GTF parser + parallel exon sequence extraction (`OrfAnnotator::from_gtf`).
 - Persistent streaming worker-pool architecture eliminating inter-wave barriers in `run_single_pass_profile_with_screen`.
-- Single-word 2-probe Bloom filter with stride-shifted hashing in `MicrobialScreenIndex`.
+- Single-word 5-probe blocked Bloom filter with stride-shifted hashing in `MicrobialScreenIndex`.
 - Profiles 6 deep human cancer cell-line RNA-seq libraries (`386.5M` PE pairs = `773M` reads) in `6.06 min` total wall time (`48.8–62.6 s`/sample at `-t 16`, `0 GB` BAMs).

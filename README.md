@@ -9,6 +9,7 @@ Built in safe pure Rust (`#![deny(unsafe_code)]`) on top of [Langur](https://git
 ## Installation
 
 ### From crates.io
+Requires Rust >= 1.87, `cmake`, and a C compiler (for `zlib-ng` decompression):
 ```bash
 cargo install loris
 ```
@@ -148,4 +149,4 @@ loris compare -t 8 \
 
 ## License
 
-MIT License — see [LICENSE](LICENSE). Built on top of [`langur-core`](https://github.com/koensci/langur) (MIT).
+MIT License — see [LICENSE](https://github.com/koensci/loris/blob/main/LICENSE). Built on top of [`langur-core`](https://github.com/koensci/langur) (MIT).

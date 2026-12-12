@@ -134,6 +134,7 @@ impl VariantSiteSet {
         let mut sites = FxHashSet::default();
         let mut line = String::new();
         let mut first = true;
+        let mut saw_vcf_header = false;
         while rdr.read_line(&mut line)? > 0 {
             let s = if first {
                 first = false;
@@ -144,6 +145,9 @@ impl VariantSiteSet {
                 line.trim_end_matches(&['\r', '\n'][..])
             };
             if s.is_empty() || s.starts_with('#') {
+                if s.starts_with("##fileformat=VCF") || s.starts_with("#CHROM\t") {
+                    saw_vcf_header = true;
+                }
                 line.clear();
                 continue;
             }
@@ -158,8 +162,11 @@ impl VariantSiteSet {
             };
             let canon = canonical_chrom(cols[0]);
             // Detect VCF (cols[2] = ID, cols[3] = REF, cols[4] = ALT) vs TSV (cols[2] = REF, cols[3] = ALT)
-            let is_vcf_like = cols.len() >= 8
-                && (cols[2] == "." || cols[2].starts_with("rs") || cols[2].starts_with("COS"));
+            let is_vcf_like = (saw_vcf_header && cols.len() >= 5)
+                || (cols.len() >= 8
+                    && (cols[2] == "."
+                        || cols[2].starts_with("rs")
+                        || cols[2].starts_with("COS")));
             let (ref_s, alt_s) = if is_vcf_like {
                 (cols[3], cols[4])
             } else {

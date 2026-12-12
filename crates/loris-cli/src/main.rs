@@ -1,5 +1,7 @@
 //! Loris CLI: single-pass zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.
 
+#![deny(unsafe_code)]
+
 use clap::{Parser, Subcommand};
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -1095,7 +1097,11 @@ fn run(cli: Cli) -> Result<()> {
                     continue;
                 }
                 let cols: Vec<&str> = s.split('\t').collect();
-                if cols.len() < 2 || cols[0].eq_ignore_ascii_case("sample") {
+                if cols.len() < 2
+                    || cols[0].eq_ignore_ascii_case("sample")
+                    || cols[0].eq_ignore_ascii_case("sample_name")
+                    || cols[0].eq_ignore_ascii_case("sample_id")
+                {
                     continue;
                 }
                 let name = cols[0].trim().to_owned();

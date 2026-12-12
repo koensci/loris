@@ -68,6 +68,11 @@ jobs:
       - name: Build release binary
         shell: bash
         run: |
+          # Force static compilation of bundled liblzma/libbz2 so prebuilt
+          # binaries never depend on Homebrew /opt/homebrew or distro-specific .so versions.
+          export PKG_CONFIG=/bin/false
+          export LZMA_API_STATIC=1
+          export CARGO_PROFILE_RELEASE_STRIP=symbols
           if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
             export CMAKE_OSX_ARCHITECTURES=x86_64
             export MACOSX_DEPLOYMENT_TARGET=11.0
@@ -77,19 +82,26 @@ jobs:
           fi
           cargo build --release --locked --target ${{ matrix.target }} --bin loris
 
-      - name: Strip and smoke-test binary
+      - name: Smoke-test and verify portable dynamic linkage
         shell: bash
         run: |
           BIN="target/${{ matrix.target }}/release/loris"
-          strip "${BIN}"
           if [ "${{ matrix.native }}" = "true" ]; then
             "${BIN}" --version
             "${BIN}" --help >/dev/null
           fi
           if [ "${{ runner.os }}" = "Linux" ]; then
             ldd "${BIN}"
+            if ldd "${BIN}" | grep -E "lib(bz2|lzma)" ; then
+              echo "ERROR: non-portable libbz2/liblzma dynamic linkage detected" >&2
+              exit 1
+            fi
           else
             otool -L "${BIN}"
+            if otool -L "${BIN}" | grep -E "/opt/homebrew|/usr/local|lib(bz2|lzma)" ; then
+              echo "ERROR: non-portable Homebrew or libbz2/liblzma dynamic linkage detected" >&2
+              exit 1
+            fi
           fi
 
       - name: Package release archive

@@ -9,7 +9,7 @@
 //! - At `loris build-db` time, all low-complexity / AT-repeat k-mers AND all exact matches against
 //!   GRCh38 + GENCODE `.lidx` CSG/decoys are subtracted so human reads cannot false-positive.
 //! - At `loris profile` time, only `VariantFilterOutcome::Unmapped` reads are probed against an
-//!   L2-cache-resident 2-probe Bloom filter backed by a 16-bit prefix table + zero-copy mmap `.lann`
+//!   L2-cache-resident 5-probe blocked Bloom filter backed by a 16-bit prefix table + zero-copy mmap `.lann`
 //!   sorted `u64` array (`(canon_25mer << 14) | taxon_code`), adding < 0.2 s on 65M PE pairs.
 //! - Tracks exact `Unique_Kmers` genomic breadth via deterministic `FxHashSet<u32>` unions so PCR
 //!   duplicates of a single adapter/rRNA fragment can never trigger a false `Contaminated` call, and
