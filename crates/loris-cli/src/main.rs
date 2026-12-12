@@ -1,0 +1,1472 @@
+//! Loris CLI: single-pass zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.
+
+use clap::{Parser, Subcommand};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use langur_core::align::StrandMode;
+use langur_core::index::MmapIndex;
+use loris_core::align_filter::DecoyNodeMask;
+use loris_core::ase::{call_ase, write_ase_genes_tsv_gz, write_ase_snps_tsv_gz, AseConfig};
+use loris_core::cis_splice::{
+    call_cis_splice_variants, write_cis_splice_tsv_gz, CisSpliceConfig,
+};
+use loris_core::cnv::{
+    call_cnv_and_amplicons, write_cnv_amplicons_tsv, write_cnv_arms_tsv, write_cnv_segments_tsv,
+    CnvBaseline, CnvConfig, CnvState,
+};
+use loris_core::compare::{
+    compare_profiles, write_compare_ase_tsv_gz, write_compare_deg_tsv_gz,
+    write_compare_loh_arms_tsv, write_compare_qc_tsv, write_compare_variants_tsv_gz,
+    write_compare_variants_vcf_gz, CompareConfig, CompareVariantClass,
+};
+use loris_core::fingerprint::{
+    compute_cohort_pairwise_kinship, fingerprint_sample, infer_genetic_sex, FingerprintConfig,
+    SampleGenotypeVector,
+};
+use loris_core::fusion::{call_fusions, write_fusions_tsv, FusionConfig};
+use loris_core::index_preset::{build_variant_index, variant_grade_index_config};
+use loris_core::lann::{
+    bind_lann_to_lidx, build_lann_from_files, BuildDbConfig, LannBinding, MicrobialCategory, MmapAnn,
+};
+use loris_core::microbial::{
+    summarize_microbial, write_microbial_tsv, MicrobialScreenIndex, DEFAULT_MICROBIAL_STRIDE_SHIFT,
+};
+use loris_core::orf::OrfAnnotator;
+use loris_core::pileup::{
+    run_single_pass_profile_with_screen, ProfileConfig, ProfileResult, TrackedSiteIndex,
+};
+use loris_core::variants::{
+    call_variants, write_variants_tsv_gz, write_variants_vcf_gz, VariantCallConfig, VariantSiteSet,
+};
+use loris_core::{LorisError, Result};
+use rustc_hash::FxHashSet;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "loris",
+    version,
+    about = "Single-pass zero-BAM genomic profiling directly from bulk RNA-seq FASTQs"
+)]
+struct Cli {
+    /// Number of worker threads (default: all available logical CPUs).
+    #[arg(short = 't', long = "threads", global = true)]
+    threads: Option<usize>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Build a variant-grade `.lidx v2` splice-graph index (100% Langur-compatible with tightened decoys).
+    Index {
+        /// Reference genome FASTA (plain or `.fa.gz`).
+        #[arg(long = "fasta")]
+        fasta: PathBuf,
+        /// Reference GTF2.2 annotation (plain or `.gtf.gz`).
+        #[arg(long = "gtf")]
+        gtf: PathBuf,
+        /// Output `.lidx` path.
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Minimizer k-mer size (odd, 13..=31, default 17).
+        #[arg(long = "k", default_value_t = 17)]
+        k: usize,
+        /// Minimizer window size (default 8).
+        #[arg(long = "w", default_value_t = 8)]
+        w: usize,
+        /// Decoy window padding in bp (variant-grade default: 250).
+        #[arg(long = "decoy-pad", default_value_t = 250)]
+        decoy_pad: usize,
+        /// Minimum distinct CSG-colliding minimizers per decoy cluster (variant-grade default: 2).
+        #[arg(long = "decoy-min-hits", default_value_t = 2)]
+        decoy_min_hits: usize,
+        /// Maximum CSG postings per minimizer eligible to seed decoys (variant-grade default: 128).
+        #[arg(long = "decoy-max-csg-occ", default_value_t = 128)]
+        decoy_max_csg_occ: usize,
+        /// Maximum decoy postings per minimizer (variant-grade default: 64).
+        #[arg(long = "max-decoy-occ", default_value_t = 64)]
+        max_decoy_occ: usize,
+    },
+
+    /// Compile open-license annotation & DepMap/CCLE cell-line fingerprint tracks into a `.lann` v1 mmap DB.
+    BuildDb {
+        /// Output `.lann` database path.
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Optional `.lidx v2` index to restrict gnomAD/REDIportal tracks to exonic CSG intervals.
+        #[arg(long = "index")]
+        lidx: Option<PathBuf>,
+        /// Optional reference genome FASTA (plain or `.fa.gz`) used with `--index` to populate `±20 bp` intronic splice flanks.
+        #[arg(long = "fasta")]
+        fasta: Option<PathBuf>,
+        /// Optional gnomAD exonic VCF or TSV (`chrom pos ref alt af_popmax`).
+        #[arg(long = "gnomad")]
+        gnomad: Option<PathBuf>,
+        /// Minimum popmax AF for retaining a gnomAD SNP (default: 1e-4).
+        #[arg(long = "min-gnomad-af", default_value_t = 1e-4)]
+        min_gnomad_af: f32,
+        /// Minimum MAF for flagging a common BAF/ASE SNP (default: 0.01).
+        #[arg(long = "common-baf-min-af", default_value_t = 0.01)]
+        common_baf_min_af: f32,
+        /// Optional REDIportal RNA editing table (TSV or `.gz`).
+        #[arg(long = "rediportal")]
+        rediportal: Option<PathBuf>,
+        /// Optional ClinVar VCF (retains Pathogenic / Likely_pathogenic entries).
+        #[arg(long = "clinvar")]
+        clinvar: Option<PathBuf>,
+        /// Optional open-license hotspot TSV (CancerHotspots / CIViC / TSG NMD-rescue).
+        #[arg(long = "hotspots")]
+        hotspots: Option<PathBuf>,
+        /// Optional explicit fingerprint SNP list TSV.
+        #[arg(long = "fp-snps")]
+        fp_snps: Option<PathBuf>,
+        /// Optional DepMap/CCLE cell-line metadata CSV/TSV (`Model.csv`).
+        #[arg(long = "cell-lines-meta")]
+        cell_lines_meta: Option<PathBuf>,
+        /// Optional Cellosaurus synonym / PatientID cluster TSV.
+        #[arg(long = "cellosaurus-synonyms")]
+        cellosaurus_synonyms: Option<PathBuf>,
+        /// Optional cell-line genotype matrix (multi-sample VCF or wide TSV/CSV).
+        #[arg(long = "cell-lines-gt")]
+        cell_lines_gt: Option<PathBuf>,
+        /// Optional custom biological masked regions BED/TSV.
+        #[arg(long = "masked-regions")]
+        masked_regions: Option<PathBuf>,
+        /// Disable built-in GRCh38 imprinted/HLA/Ig/TCR masked regions.
+        #[arg(long = "no-builtin-masks")]
+        no_builtin_masks: bool,
+        /// Keep fingerprint SNPs even if they overlap REDIportal editing sites.
+        #[arg(long = "keep-editing-fp-snps")]
+        keep_editing_fp_snps: bool,
+        /// Optional microbial/viral/cross-species contamination panel manifest TSV
+        /// (`Name \t Category \t Accession \t Fasta_Path`).
+        #[arg(long = "microbial-manifest")]
+        microbial_manifest: Option<PathBuf>,
+        /// Log2 hash-subsampling stride for microbial k-mers (default 3 => stride 8 = 12.5% density).
+        #[arg(long = "microbial-stride-shift", default_value_t = DEFAULT_MICROBIAL_STRIDE_SHIFT)]
+        microbial_stride_shift: u8,
+    },
+
+    /// Inspect a `.lann` v1 database and optionally validate REF-base compatibility against a `.lidx v2` index.
+    InspectDb {
+        /// Path to `.lann` file.
+        #[arg(short = 'd', long = "db")]
+        db: PathBuf,
+        /// Optional `.lidx v2` index to verify chromosome binding and REF-base agreement.
+        #[arg(short = 'x', long = "index")]
+        lidx: Option<PathBuf>,
+    },
+
+    /// Run single-pass zero-BAM genomic profiling (pileup, expressed SNVs, TPMs, sex & cell-line QC).
+    Profile {
+        /// Path to `.lidx v2` splice-graph index.
+        #[arg(short = 'x', long = "index")]
+        index: PathBuf,
+        /// Optional `.lann v1` companion annotation & cell-line fingerprint DB.
+        #[arg(short = 'd', long = "db")]
+        db: Option<PathBuf>,
+        /// Optional reference GTF2.2 for standalone ORF / protein HGVS / 50-nt EJC NMD + NMD_Escape annotation.
+        #[arg(long = "gtf")]
+        gtf: Option<PathBuf>,
+        /// Optional matched normal VCF/TSV for somatic subtraction.
+        #[arg(long = "normal")]
+        normal: Option<PathBuf>,
+        /// Optional Panel of Normals (PoN) VCF/TSV artifact blacklist.
+        #[arg(long = "pon")]
+        pon: Option<PathBuf>,
+        /// Optional diploid normal/panel gene TPM baseline TSV (plain or `.gz`) for CNV log2-ratio calibration.
+        #[arg(long = "cnv-baseline")]
+        cnv_baseline: Option<PathBuf>,
+        /// R1 (or single-end) FASTQ file (plain or `.fastq.gz`).
+        #[arg(short = '1', long = "r1")]
+        r1: PathBuf,
+        /// Optional R2 paired-end FASTQ file (plain or `.fastq.gz`).
+        #[arg(short = '2', long = "r2")]
+        r2: Option<PathBuf>,
+        /// Output file prefix (emits `.qc.tsv`, `.gene.tpm.tsv.gz`, `.variants.tsv.gz`, `.variants.vcf.gz`).
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Library strandedness (`auto`, `fr`, `rf`, `unstranded`; default `auto`).
+        #[arg(long = "stranded", default_value = "auto")]
+        stranded: String,
+        /// Minimum Phred base quality (default 20).
+        #[arg(long = "min-bq", default_value_t = 20)]
+        min_bq: u8,
+        /// Minimum total depth for variant calling (default 10).
+        #[arg(long = "min-dp", default_value_t = 10)]
+        min_dp: u32,
+        /// Minimum ALT read count for variant calling (default 3).
+        #[arg(long = "min-alt", default_value_t = 3)]
+        min_alt: u32,
+        /// Minimum VAF for baseline PASS calls (default 0.05; guarded NMD rescue reaches 0.03).
+        #[arg(long = "min-vaf", default_value_t = 0.05)]
+        min_vaf: f64,
+        /// Minimum alignment-score margin over paralogs (default 6).
+        #[arg(long = "paralog-margin", default_value_t = 6)]
+        paralog_margin: i32,
+        /// Minimum alignment-score margin over genomic decoys (default 6).
+        #[arg(long = "decoy-margin", default_value_t = 6)]
+        decoy_margin: i32,
+    },
+
+    /// Run multi-sample cohort profiling + pairwise sample-swap kinship matrix (mmap `.lidx` once).
+    CohortQc {
+        /// Path to `.lidx v2` splice-graph index.
+        #[arg(short = 'x', long = "index")]
+        index: PathBuf,
+        /// Optional `.lann v1` companion annotation & cell-line fingerprint DB.
+        #[arg(short = 'd', long = "db")]
+        db: Option<PathBuf>,
+        /// Optional reference GTF2.2 for standalone ORF / protein HGVS / NMD annotation across the cohort.
+        #[arg(long = "gtf")]
+        gtf: Option<PathBuf>,
+        /// Sample sheet TSV (`sample_name \t r1_path [\t r2_path]`).
+        #[arg(short = 's', long = "samples")]
+        samples: PathBuf,
+        /// Output directory.
+        #[arg(short = 'o', long = "out-dir")]
+        out_dir: PathBuf,
+        /// Library strandedness (`auto`, `fr`, `rf`, `unstranded`; default `auto`).
+        #[arg(long = "stranded", default_value = "auto")]
+        stranded: String,
+        /// Minimum depth for panel-free pairwise kinship SNPs (default 20).
+        #[arg(long = "kinship-min-dp", default_value_t = 20)]
+        kinship_min_dp: u32,
+        /// Optional diploid normal/panel gene TPM baseline TSV (plain or `.gz`) for per-sample CNV calling.
+        #[arg(long = "cnv-baseline")]
+        cnv_baseline: Option<PathBuf>,
+    },
+
+    /// Compare a Case vs. Control RNA-seq pair (drug-resistant vs. parental cell line, tumor vs. matched normal, or relapse vs. primary).
+    Compare {
+        /// Path to `.lidx v2` splice-graph index.
+        #[arg(short = 'x', long = "index")]
+        index: PathBuf,
+        /// Optional `.lann v1` companion annotation & cell-line/microbial DB.
+        #[arg(short = 'd', long = "db")]
+        db: Option<PathBuf>,
+        /// Optional reference GTF2.2 for standalone ORF / protein HGVS / NMD annotation.
+        #[arg(long = "gtf")]
+        gtf: Option<PathBuf>,
+        /// Optional Panel of Normals (PoN) VCF/TSV artifact blacklist.
+        #[arg(long = "pon")]
+        pon: Option<PathBuf>,
+        /// Case sample label (e.g., `HCC827_GR` or `Tumor`, default `CASE`).
+        #[arg(long = "case-name", default_value = "CASE")]
+        case_name: String,
+        /// Case R1 (or single-end) FASTQ file.
+        #[arg(long = "case-r1")]
+        case_r1: PathBuf,
+        /// Optional Case R2 paired-end FASTQ file.
+        #[arg(long = "case-r2")]
+        case_r2: Option<PathBuf>,
+        /// Control sample label (e.g., `HCC827_Par` or `Normal`, default `CONTROL`).
+        #[arg(long = "control-name", default_value = "CONTROL")]
+        control_name: String,
+        /// Control R1 (or single-end) FASTQ file.
+        #[arg(long = "control-r1")]
+        control_r1: PathBuf,
+        /// Optional Control R2 paired-end FASTQ file.
+        #[arg(long = "control-r2")]
+        control_r2: Option<PathBuf>,
+        /// Output prefix (emits `.compare.qc.tsv`, `.compare.variants.{tsv,vcf}.gz`, `.compare.loh.arms.tsv`, `.compare.cnv.{arms,segments,amplicons}.tsv`, `.compare.ase.tsv.gz`, `.compare.deg.tsv.gz`).
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Library strandedness (`auto`, `fr`, `rf`, `unstranded`; default `auto`).
+        #[arg(long = "stranded", default_value = "auto")]
+        stranded: String,
+        /// Minimum Phred base quality (default 20).
+        #[arg(long = "min-bq", default_value_t = 20)]
+        min_bq: u8,
+        /// Minimum total depth for variant calling (default 10).
+        #[arg(long = "min-dp", default_value_t = 10)]
+        min_dp: u32,
+        /// Minimum ALT read count for variant calling (default 3).
+        #[arg(long = "min-alt", default_value_t = 3)]
+        min_alt: u32,
+        /// Minimum VAF for baseline PASS calls (default 0.05).
+        #[arg(long = "min-vaf", default_value_t = 0.05)]
+        min_vaf: f64,
+        /// Minimum alignment-score margin over paralogs (default 6).
+        #[arg(long = "paralog-margin", default_value_t = 6)]
+        paralog_margin: i32,
+        /// Minimum alignment-score margin over genomic decoys (default 6).
+        #[arg(long = "decoy-margin", default_value_t = 6)]
+        decoy_margin: i32,
+    },
+}
+
+struct CohortSampleSummary {
+    sample: String,
+    total_reads: u64,
+    mapped_pct: f64,
+    variant_pass_pct: f64,
+    strand: String,
+    inferred_sex: String,
+    fp_status: String,
+    fp_top_match: String,
+    fp_top_lod: String,
+    fp_mixture: String,
+    contam_alpha: String,
+    myco_status: String,
+    myco_rpm: String,
+    top_myco: String,
+    viral_hits: String,
+    cross_species_hits: String,
+    pass_snvs: usize,
+    pass_indels: usize,
+    pass_fusions: usize,
+    top_fusion: String,
+    sig_ase_genes: usize,
+    sig_cis_asts: usize,
+    altered_cnv_arms: usize,
+    focal_amplicons: usize,
+    top_amplicon: String,
+    elapsed_secs: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_profile_outputs(
+    out_prefix: &Path,
+    idx: &MmapIndex,
+    ann: Option<&MmapAnn>,
+    binding: Option<&LannBinding>,
+    orf: Option<&OrfAnnotator>,
+    normal_set: Option<&VariantSiteSet>,
+    pon_set: Option<&VariantSiteSet>,
+    cnv_baseline: Option<&CnvBaseline>,
+    profile: &ProfileResult,
+    var_cfg: &VariantCallConfig,
+) -> Result<(CohortSampleSummary, String)> {
+    if let Some(parent) = out_prefix.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    // 1. Write `<prefix>.gene.tpm.tsv.gz`
+    let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", out_prefix.display()));
+    {
+        let f = File::create(&tpm_path)?;
+        let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+        writeln!(w, "Gene_ID\tGene_Name\tChrom\tStrand\tCounts\tTPM")?;
+        let chroms = idx.chroms();
+        for (gid, g) in idx.genes().iter().enumerate() {
+            let strand = if g.is_pos_strand() { '+' } else { '-' };
+            let cname = idx.get_str(chroms[g.chrom_id as usize].name);
+            writeln!(
+                w,
+                "{}\t{}\t{}\t{}\t{:.3}\t{:.4}",
+                idx.get_str(g.gene_id),
+                idx.get_str(g.gene_name),
+                cname,
+                strand,
+                profile.vbem.gene_counts[gid],
+                profile.vbem.gene_tpm[gid]
+            )?;
+        }
+        w.flush()?;
+    }
+
+    // 2. Call, filter & annotate SNVs + indels -> emit `.variants.tsv.gz` & `.variants.vcf.gz`
+    let mut eff_var_cfg = var_cfg.clone();
+    let fp_rep_opt = ann.map(|a| fingerprint_sample(idx, a, profile, &FingerprintConfig::default()));
+    if let Some(ref fp) = fp_rep_opt {
+        eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
+    }
+
+    let calls = call_variants(
+        idx,
+        profile,
+        ann,
+        binding,
+        orf,
+        normal_set,
+        pon_set,
+        &eff_var_cfg,
+    );
+    let sample_name = out_prefix
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("SAMPLE");
+    let tsv_path = PathBuf::from(format!("{}.variants.tsv.gz", out_prefix.display()));
+    let vcf_path = PathBuf::from(format!("{}.variants.vcf.gz", out_prefix.display()));
+    write_variants_tsv_gz(&tsv_path, &calls)?;
+    write_variants_vcf_gz(&vcf_path, sample_name, idx, &calls)?;
+
+    let emitted_total = calls.len();
+    let pass_snvs = calls.iter().filter(|c| c.is_pass() && !c.is_indel).count();
+    let pass_indels = calls.iter().filter(|c| c.is_pass() && c.is_indel).count();
+
+    // 2b. Allele-Specific Expression (ASE) -> `.ase.snps.tsv.gz` & `.ase.genes.tsv.gz`
+    let ase_res = call_ase(idx, profile, ann, binding, &AseConfig::default());
+    let ase_snps_path = PathBuf::from(format!("{}.ase.snps.tsv.gz", out_prefix.display()));
+    let ase_genes_path = PathBuf::from(format!("{}.ase.genes.tsv.gz", out_prefix.display()));
+    write_ase_snps_tsv_gz(&ase_snps_path, &ase_res)?;
+    write_ase_genes_tsv_gz(&ase_genes_path, &ase_res)?;
+    let sig_ase_genes = ase_res.genes.iter().filter(|g| g.significant).count();
+
+    // 2c. Single-pass cis-linked splice-altering / ASTS variants -> `.cis_splice.tsv.gz`
+    let cis_calls = call_cis_splice_variants(idx, profile, &CisSpliceConfig::default());
+    let cis_path = PathBuf::from(format!("{}.cis_splice.tsv.gz", out_prefix.display()));
+    write_cis_splice_tsv_gz(&cis_path, &cis_calls)?;
+    let sig_cis_hits = cis_calls.iter().filter(|c| c.significant).count();
+
+    // 2d. Joint Log2-TPM + BAF CNV / cnLOH HMM + Focal Amplicon detector
+    let cnv_res = call_cnv_and_amplicons(
+        idx,
+        profile,
+        Some(&ase_res),
+        ann,
+        binding,
+        cnv_baseline,
+        &CnvConfig::default(),
+    );
+    let cnv_seg_path = PathBuf::from(format!("{}.cnv.segments.tsv", out_prefix.display()));
+    let cnv_arm_path = PathBuf::from(format!("{}.cnv.arms.tsv", out_prefix.display()));
+    let cnv_amp_path = PathBuf::from(format!("{}.cnv.amplicons.tsv", out_prefix.display()));
+    write_cnv_segments_tsv(&cnv_seg_path, &cnv_res)?;
+    write_cnv_arms_tsv(&cnv_arm_path, &cnv_res)?;
+    write_cnv_amplicons_tsv(&cnv_amp_path, &cnv_res)?;
+    let altered_arms = cnv_res
+        .arms
+        .iter()
+        .filter(|a| a.dominant_state != CnvState::Neutral)
+        .count();
+    let focal_amps = cnv_res.amplicons.len();
+
+    let top_amplicon = cnv_res
+        .amplicons
+        .first()
+        .map(|a| format!("{}:{}({:.0}TPM)", a.arm, a.lead_gene, a.lead_tpm))
+        .unwrap_or_else(|| "None".to_owned());
+
+    // 2e. Optional Mycoplasma, Viral, and Cross-Species contamination QC (`<prefix>.microbial.tsv`)
+    let micro_rep_opt = ann.and_then(|a| {
+        if a.microbial_taxa().is_empty() || a.microbial_kmers().is_empty() {
+            None
+        } else {
+            Some(summarize_microbial(a, &profile.microbial, profile.total_reads))
+        }
+    });
+    if let Some(ref mr) = micro_rep_opt {
+        let micro_path = PathBuf::from(format!("{}.microbial.tsv", out_prefix.display()));
+        write_microbial_tsv(&micro_path, mr)?;
+    }
+    let (myco_status, myco_rpm, top_myco, viral_hits, cross_species_hits) =
+        if let Some(ref mr) = micro_rep_opt {
+            (
+                mr.mycoplasma_status.to_owned(),
+                format!("{:.2}", mr.mycoplasma_rpm),
+                mr.top_mycoplasma_species.clone(),
+                mr.viral_hits_summary.clone(),
+                mr.cross_species_hits_summary.clone(),
+            )
+        } else {
+            (
+                "NA".to_owned(),
+                "NA".to_owned(),
+                "NA".to_owned(),
+                "NA".to_owned(),
+                "NA".to_owned(),
+            )
+        };
+
+    // 2f. Single-pass zero-BAM gene fusion calling (`<prefix>.fusions.tsv`)
+    let fusion_calls = call_fusions(idx, &profile.fusions, orf, &FusionConfig::default());
+    let fusions_path = PathBuf::from(format!("{}.fusions.tsv", out_prefix.display()));
+    write_fusions_tsv(&fusions_path, &fusion_calls)?;
+    let pass_fusions = fusion_calls.iter().filter(|f| f.is_pass()).count();
+    let top_fusion = fusion_calls
+        .iter()
+        .find(|f| f.is_pass())
+        .map(|f| {
+            format!(
+                "{}-{}({}s/{}p,{})",
+                f.gene_5p, f.gene_3p, f.split_reads, f.spanning_pairs, f.reading_frame
+            )
+        })
+        .unwrap_or_else(|| "None".to_owned());
+
+    // 3. Sex QC + optional Cell-Line Fingerprinting report (`<prefix>.qc.tsv` & `<prefix>.fingerprint.tsv`)
+    let qc_path = PathBuf::from(format!("{}.qc.tsv", out_prefix.display()));
+    let summary_line;
+    let summary_row;
+    {
+        let mut w = BufWriter::new(File::create(&qc_path)?);
+        let mapped_pct = if profile.total_reads > 0 {
+            100.0 * (profile.mapped_reads as f64) / (profile.total_reads as f64)
+        } else {
+            0.0
+        };
+        let pass_pct = if profile.total_reads > 0 {
+            100.0 * (profile.variant_pass_reads as f64) / (profile.total_reads as f64)
+        } else {
+            0.0
+        };
+
+        if let Some(fp_rep) = fp_rep_opt {
+            let top_name = fp_rep
+                .top_matches
+                .first()
+                .map(|m| m.name.as_str())
+                .unwrap_or("NA");
+            let top_lod = fp_rep
+                .top_matches
+                .first()
+                .map(|m| format!("{:.2}", m.lod_score))
+                .unwrap_or_else(|| "NA".to_owned());
+            let mix_str = fp_rep
+                .mixture
+                .as_ref()
+                .map(|m| format!("{}:{:.3}", m.contaminant_name, m.alpha))
+                .unwrap_or_else(|| "None".to_owned());
+
+            writeln!(
+                w,
+                "Metric\tValue\n\
+                 Total_Reads\t{}\n\
+                 Mapped_Reads\t{} ({:.2}%)\n\
+                 Variant_Pass_Reads\t{} ({:.2}%)\n\
+                 Paralog_Filtered\t{}\n\
+                 Decoy_Filtered\t{}\n\
+                 Overlapping_Gene_Ties\t{}\n\
+                 Resolved_Strand\t{}\n\
+                 Mean_Read_Len\t{:.1}\n\
+                 Mean_Frag_Len\t{}\n\
+                 Allocated_Depth_Genes\t{}\n\
+                 Emitted_Variants\t{} (PASS_SNVs={} PASS_Indels={})\n\
+                 PASS_Fusions\t{} (top={})\n\
+                 ASE_Null_P0_Rho\t{:.4} / {:.4} (het_SNPs={} sig_genes={})\n\
+                 Cis_Splice_Tests\t{} (sig_ASTS={})\n\
+                 CNV_Baseline_Mode\t{} (altered_arms={}/{} focal_amplicons={})\n\
+                 Inferred_Sex\t{}\n\
+                 ChrY_TPM_Sum\t{:.2}\n\
+                 XIST_TPM\t{:.2}\n\
+                 ChrX_Het_Rate\t{:.4} ({}/{})\n\
+                 FP_Status\t{}\n\
+                 FP_Sites_Covered\t{}/{}\n\
+                 FP_Top_Match\t{}\n\
+                 FP_Top_LOD\t{}\n\
+                 FP_Mixture\t{}\n\
+                 RefFree_Contam_Alpha\t{:.4}\n\
+                 Mycoplasma_Status\t{}\n\
+                 Mycoplasma_Reads\t{}\n\
+                 Mycoplasma_RPM\t{}\n\
+                 Mycoplasma_Unique_Kmers\t{}\n\
+                 Top_Mycoplasma_Species\t{}\n\
+                 Viral_Hits\t{}\n\
+                 Cross_Species_Hits\t{}\n\
+                 Elapsed_Secs\t{:.2}",
+                profile.total_reads,
+                profile.mapped_reads,
+                mapped_pct,
+                profile.variant_pass_reads,
+                pass_pct,
+                profile.paralog_filtered_reads,
+                profile.decoy_filtered_reads,
+                profile.overlapping_gene_tie_reads,
+                profile.resolved_strand_mode.short_code(),
+                profile.mean_read_len,
+                profile
+                    .mean_frag_len
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "NA".to_owned()),
+                profile.depths.allocated_genes,
+                emitted_total,
+                pass_snvs,
+                pass_indels,
+                pass_fusions,
+                top_fusion,
+                ase_res.null_alt_frac,
+                ase_res.estimated_rho,
+                ase_res.snps.len(),
+                sig_ase_genes,
+                cis_calls.len(),
+                sig_cis_hits,
+                cnv_res.baseline_mode.as_str(),
+                altered_arms,
+                cnv_res.arms.len(),
+                focal_amps,
+                fp_rep.sex_qc.inferred_sex,
+                fp_rep.sex_qc.chry_tpm_sum,
+                fp_rep.sex_qc.xist_tpm,
+                fp_rep.sex_qc.chrx_het_rate,
+                fp_rep.sex_qc.chrx_het_snps,
+                fp_rep.sex_qc.chrx_covered_snps,
+                fp_rep.status.as_str(),
+                fp_rep.sites_covered,
+                fp_rep.total_fp_snps,
+                top_name,
+                top_lod,
+                mix_str,
+                fp_rep.ref_free_contam.estimated_alpha,
+                myco_status,
+                micro_rep_opt.as_ref().map(|m| m.mycoplasma_reads).unwrap_or(0),
+                myco_rpm,
+                micro_rep_opt.as_ref().map(|m| m.mycoplasma_unique_kmers).unwrap_or(0),
+                top_myco,
+                viral_hits,
+                cross_species_hits,
+                profile.elapsed_secs,
+            )?;
+
+            let fp_path = PathBuf::from(format!("{}.fingerprint.tsv", out_prefix.display()));
+            let mut fw = BufWriter::new(File::create(&fp_path)?);
+            writeln!(
+                fw,
+                "Rank\tModel_ID\tCell_Line\tPatient_ID\tLineage\tSynonyms\tLOD\tConcordance\tOpp_Hom\tOpp_Hom_Rate\tSites_Compared\tStatus"
+            )?;
+            for (rank, m) in fp_rep.top_matches.iter().enumerate() {
+                writeln!(
+                    fw,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.4}\t{}\t{:.4}\t{}\t{}",
+                    rank + 1,
+                    m.model_id,
+                    m.name,
+                    m.patient_id,
+                    m.lineage,
+                    m.synonyms,
+                    m.lod_score,
+                    m.concordance,
+                    m.opp_hom_count,
+                    m.opp_hom_rate,
+                    m.sites_compared,
+                    fp_rep.status.as_str(),
+                )?;
+            }
+            fw.flush()?;
+
+            summary_row = CohortSampleSummary {
+                sample: sample_name.to_owned(),
+                total_reads: profile.total_reads,
+                mapped_pct,
+                variant_pass_pct: pass_pct,
+                strand: profile.resolved_strand_mode.short_code().to_owned(),
+                inferred_sex: fp_rep.sex_qc.inferred_sex.to_owned(),
+                fp_status: fp_rep.status.as_str().to_owned(),
+                fp_top_match: top_name.to_owned(),
+                fp_top_lod: top_lod.clone(),
+                fp_mixture: mix_str.clone(),
+                contam_alpha: format!("{:.4}", fp_rep.ref_free_contam.estimated_alpha),
+                myco_status: myco_status.clone(),
+                myco_rpm: myco_rpm.clone(),
+                top_myco: top_myco.clone(),
+                viral_hits: viral_hits.clone(),
+                cross_species_hits: cross_species_hits.clone(),
+                pass_snvs,
+                pass_indels,
+                pass_fusions,
+                top_fusion: top_fusion.clone(),
+                sig_ase_genes,
+                sig_cis_asts: sig_cis_hits,
+                altered_cnv_arms: altered_arms,
+                focal_amplicons: focal_amps,
+                top_amplicon,
+                elapsed_secs: profile.elapsed_secs,
+            };
+
+            let micro_tag = if micro_rep_opt.is_some() {
+                format!(
+                    " myco={}({}RPM) virus={} xspec={}",
+                    myco_status, myco_rpm, viral_hits, cross_species_hits
+                )
+            } else {
+                String::new()
+            };
+            summary_line = format!(
+                "sex={} fp={} ({} LOD={}) mix={}{} pass_snvs={} pass_indels={} fusions={} ase_genes={} cis_asts={} cnv_arms={} amps={}",
+                fp_rep.sex_qc.inferred_sex,
+                fp_rep.status.as_str(),
+                top_name,
+                top_lod,
+                mix_str,
+                micro_tag,
+                pass_snvs,
+                pass_indels,
+                pass_fusions,
+                sig_ase_genes,
+                sig_cis_hits,
+                altered_arms,
+                focal_amps,
+            );
+        } else {
+            let sex = infer_genetic_sex(idx, profile, None);
+            writeln!(
+                w,
+                "Metric\tValue\n\
+                 Total_Reads\t{}\n\
+                 Mapped_Reads\t{} ({:.2}%)\n\
+                 Variant_Pass_Reads\t{} ({:.2}%)\n\
+                 Paralog_Filtered\t{}\n\
+                 Decoy_Filtered\t{}\n\
+                 Overlapping_Gene_Ties\t{}\n\
+                 Resolved_Strand\t{}\n\
+                 Mean_Read_Len\t{:.1}\n\
+                 Mean_Frag_Len\t{}\n\
+                 Allocated_Depth_Genes\t{}\n\
+                 Emitted_Variants\t{} (PASS_SNVs={} PASS_Indels={})\n\
+                 PASS_Fusions\t{} (top={})\n\
+                 ASE_Null_P0_Rho\t{:.4} / {:.4} (het_SNPs={} sig_genes={})\n\
+                 Cis_Splice_Tests\t{} (sig_ASTS={})\n\
+                 CNV_Baseline_Mode\t{} (altered_arms={}/{} focal_amplicons={})\n\
+                 Inferred_Sex\t{}\n\
+                 ChrY_TPM_Sum\t{:.2}\n\
+                 XIST_TPM\t{:.2}\n\
+                 ChrX_Het_Rate\t{:.4} ({}/{})\n\
+                 Elapsed_Secs\t{:.2}",
+                profile.total_reads,
+                profile.mapped_reads,
+                mapped_pct,
+                profile.variant_pass_reads,
+                pass_pct,
+                profile.paralog_filtered_reads,
+                profile.decoy_filtered_reads,
+                profile.overlapping_gene_tie_reads,
+                profile.resolved_strand_mode.short_code(),
+                profile.mean_read_len,
+                profile
+                    .mean_frag_len
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "NA".to_owned()),
+                profile.depths.allocated_genes,
+                emitted_total,
+                pass_snvs,
+                pass_indels,
+                pass_fusions,
+                top_fusion,
+                ase_res.null_alt_frac,
+                ase_res.estimated_rho,
+                ase_res.snps.len(),
+                sig_ase_genes,
+                cis_calls.len(),
+                sig_cis_hits,
+                cnv_res.baseline_mode.as_str(),
+                altered_arms,
+                cnv_res.arms.len(),
+                focal_amps,
+                sex.inferred_sex,
+                sex.chry_tpm_sum,
+                sex.xist_tpm,
+                sex.chrx_het_rate,
+                sex.chrx_het_snps,
+                sex.chrx_covered_snps,
+                profile.elapsed_secs,
+            )?;
+            summary_row = CohortSampleSummary {
+                sample: sample_name.to_owned(),
+                total_reads: profile.total_reads,
+                mapped_pct,
+                variant_pass_pct: pass_pct,
+                strand: profile.resolved_strand_mode.short_code().to_owned(),
+                inferred_sex: sex.inferred_sex.to_owned(),
+                fp_status: "NoDB".to_owned(),
+                fp_top_match: "NA".to_owned(),
+                fp_top_lod: "NA".to_owned(),
+                fp_mixture: "NA".to_owned(),
+                contam_alpha: "NA".to_owned(),
+                myco_status,
+                myco_rpm,
+                top_myco,
+                viral_hits,
+                cross_species_hits,
+                pass_snvs,
+                pass_indels,
+                pass_fusions,
+                top_fusion: top_fusion.clone(),
+                sig_ase_genes,
+                sig_cis_asts: sig_cis_hits,
+                altered_cnv_arms: altered_arms,
+                focal_amplicons: focal_amps,
+                top_amplicon,
+                elapsed_secs: profile.elapsed_secs,
+            };
+            summary_line = format!(
+                "sex={} (chrY={:.1} XIST={:.1} chrX_het={:.2}) pass_snvs={} pass_indels={} fusions={} ase_genes={} cis_asts={} cnv_arms={} amps={}",
+                sex.inferred_sex,
+                sex.chry_tpm_sum,
+                sex.xist_tpm,
+                sex.chrx_het_rate,
+                pass_snvs,
+                pass_indels,
+                pass_fusions,
+                sig_ase_genes,
+                sig_cis_hits,
+                altered_arms,
+                focal_amps,
+            );
+        }
+        w.flush()?;
+    }
+
+    Ok((summary_row, summary_line))
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if let Some(t) = cli.threads {
+        if t > 0 {
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(t)
+                .build_global();
+        }
+    }
+
+    match cli.command {
+        Commands::Index {
+            fasta,
+            gtf,
+            out,
+            k,
+            w,
+            decoy_pad,
+            decoy_min_hits,
+            decoy_max_csg_occ,
+            max_decoy_occ,
+        } => {
+            let mut cfg = variant_grade_index_config();
+            cfg.minimizer_k = k;
+            cfg.minimizer_w = w;
+            cfg.decoy_window_pad = decoy_pad;
+            cfg.decoy_min_cluster_hits = decoy_min_hits;
+            cfg.decoy_max_csg_occ = decoy_max_csg_occ;
+            cfg.max_decoy_occ = max_decoy_occ;
+
+            let stats = build_variant_index(&fasta, &gtf, &out, &cfg)?;
+            println!(
+                "Built variant-grade .lidx v2: {} ({:.2} MB) | chroms={} genes={} nodes={} decoys={} keys={}",
+                out.display(),
+                (stats.file_size_bytes as f64) / (1024.0 * 1024.0),
+                stats.num_chroms,
+                stats.num_genes,
+                stats.num_nodes,
+                stats.num_decoys,
+                stats.num_min_keys,
+            );
+        }
+
+        Commands::BuildDb {
+            out,
+            lidx,
+            fasta,
+            gnomad,
+            min_gnomad_af,
+            common_baf_min_af,
+            rediportal,
+            clinvar,
+            hotspots,
+            fp_snps,
+            cell_lines_meta,
+            cellosaurus_synonyms,
+            cell_lines_gt,
+            masked_regions,
+            no_builtin_masks,
+            keep_editing_fp_snps,
+            microbial_manifest,
+            microbial_stride_shift,
+        } => {
+            let cfg = BuildDbConfig {
+                lidx_path: lidx,
+                fasta_path: fasta,
+                gnomad_path: gnomad,
+                min_gnomad_af,
+                common_baf_min_af,
+                rediportal_path: rediportal,
+                clinvar_path: clinvar,
+                hotspots_path: hotspots,
+                fp_snps_path: fp_snps,
+                cell_lines_meta_path: cell_lines_meta,
+                cellosaurus_synonyms_path: cellosaurus_synonyms,
+                cell_lines_gt_path: cell_lines_gt,
+                masked_regions_path: masked_regions,
+                include_builtin_grch38_masks: !no_builtin_masks,
+                purge_editing_fp_snps: !keep_editing_fp_snps,
+                microbial_manifest_path: microbial_manifest,
+                microbial_stride_shift,
+                ..BuildDbConfig::default()
+            };
+            let stats = build_lann_from_files(&out, &cfg)?;
+            println!(
+                "Built .lann v1: {} ({:.2} MB) | chroms={} gnomad={} (common_baf={}) redi={} hotspots={} fp_snps={} (purged_editing={}) cell_lines={} masks={} flanks={} microbial_taxa={} microbial_kmers={} (human_subtracted={})",
+                out.display(),
+                (stats.file_size_bytes as f64) / (1024.0 * 1024.0),
+                stats.num_chroms,
+                stats.num_gnomad_snps,
+                stats.num_common_baf_snps,
+                stats.num_redi_sites,
+                stats.num_hotspots,
+                stats.num_fp_snps,
+                stats.num_fp_snps_purged_editing,
+                stats.num_cell_lines,
+                stats.num_masked_regions,
+                stats.num_splice_flanks,
+                stats.num_microbial_taxa,
+                stats.num_microbial_kmers,
+                stats.num_microbial_kmers_subtracted_human,
+            );
+        }
+
+        Commands::InspectDb { db, lidx } => {
+            let ann = MmapAnn::open(&db)?;
+            let h = ann.header();
+            println!(
+                "Loris .lann v{} ({:.2} MB) | chroms={} gnomad={} redi={} hotspots={} fp_snps={} cell_lines={} masks={} flanks={} microbial_taxa={} microbial_kmers={} (k={} stride={})",
+                h.format_version,
+                (ann.file_size_bytes() as f64) / (1024.0 * 1024.0),
+                h.num_chroms,
+                h.num_gnomad_snps,
+                h.num_redi_sites,
+                h.num_hotspots,
+                h.num_fp_snps,
+                h.num_cell_lines,
+                h.num_masked_regions,
+                h.num_splice_flanks,
+                h.num_microbial_taxa,
+                h.num_microbial_kmers,
+                ann.microbial_k(),
+                1u32 << ann.microbial_stride_shift().min(12),
+            );
+            if !ann.microbial_taxa().is_empty() {
+                for t in ann.microbial_taxa() {
+                    println!(
+                        "  microbial_taxon: {} [{}] ({}) indexed_kmers={}",
+                        ann.get_str(t.name),
+                        MicrobialCategory::from_u32(t.category).as_str(),
+                        ann.get_str(t.accession),
+                        t.indexed_kmers,
+                    );
+                }
+            }
+            if let Some(lp) = lidx {
+                let idx = MmapIndex::open_no_decoys(&lp)?;
+                let binding = bind_lann_to_lidx(&ann, &idx)?;
+                let matched_chroms = binding.ann_to_lidx_chrom.iter().filter(|x| x.is_some()).count();
+                println!(
+                    "Index binding OK: matched_chroms={}/{} | ref_sites_checked={} ref_mismatches={}",
+                    matched_chroms,
+                    h.num_chroms,
+                    binding.ref_sites_checked,
+                    binding.ref_sites_mismatched,
+                );
+            }
+        }
+
+        Commands::Profile {
+            index,
+            db,
+            gtf,
+            normal,
+            pon,
+            cnv_baseline,
+            r1,
+            r2,
+            out,
+            stranded,
+            min_bq,
+            min_dp,
+            min_alt,
+            min_vaf,
+            paralog_margin,
+            decoy_margin,
+        } => {
+            let strand_mode = StrandMode::parse_keyword(&stranded).ok_or_else(|| {
+                LorisError::InvalidParam(format!(
+                    "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
+                ))
+            })?;
+            let idx = MmapIndex::open(&index)?;
+            let decoy_mask = DecoyNodeMask::build(&idx);
+            let (ann_opt, binding_opt, tracked) = if let Some(ref db_path) = db {
+                let ann = MmapAnn::open(db_path)?;
+                let binding = bind_lann_to_lidx(&ann, &idx)?;
+                let tr = TrackedSiteIndex::build(&idx, &ann, &binding);
+                (Some(ann), Some(binding), tr)
+            } else {
+                (None, None, TrackedSiteIndex::empty())
+            };
+            let orf_opt = if let Some(ref gp) = gtf {
+                Some(OrfAnnotator::from_gtf(gp, &idx)?)
+            } else {
+                None
+            };
+            let normal_opt = if let Some(ref np) = normal {
+                Some(VariantSiteSet::load(np)?)
+            } else {
+                None
+            };
+            let pon_opt = if let Some(ref pp) = pon {
+                Some(VariantSiteSet::load(pp)?)
+            } else {
+                None
+            };
+            let cnv_base_opt = if let Some(ref bp) = cnv_baseline {
+                Some(CnvBaseline::from_tsv(bp)?)
+            } else {
+                None
+            };
+
+            let mut cfg = ProfileConfig {
+                r1,
+                r2,
+                min_bq,
+                paralog_margin,
+                decoy_margin,
+                ..ProfileConfig::default()
+            };
+            cfg.align.strand_mode = strand_mode;
+
+            let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
+            let profile = run_single_pass_profile_with_screen(
+                &idx,
+                &decoy_mask,
+                &tracked,
+                Some(&microbial_screen),
+                &cfg,
+            )?;
+            let var_cfg = VariantCallConfig {
+                min_dp,
+                min_alt,
+                min_vaf,
+                ..VariantCallConfig::default()
+            };
+            let (_, summary) = write_profile_outputs(
+                &out,
+                &idx,
+                ann_opt.as_ref(),
+                binding_opt.as_ref(),
+                orf_opt.as_ref(),
+                normal_opt.as_ref(),
+                pon_opt.as_ref(),
+                cnv_base_opt.as_ref(),
+                &profile,
+                &var_cfg,
+            )?;
+            println!(
+                "Loris profile done in {:.2}s | reads={} mapped={:.1}% variant_pass={:.1}% (paralog_drop={} decoy_drop={} overlap_ties={}) strand={} | {}",
+                profile.elapsed_secs,
+                profile.total_reads,
+                100.0 * (profile.mapped_reads as f64) / (profile.total_reads.max(1) as f64),
+                100.0 * (profile.variant_pass_reads as f64) / (profile.total_reads.max(1) as f64),
+                profile.paralog_filtered_reads,
+                profile.decoy_filtered_reads,
+                profile.overlapping_gene_tie_reads,
+                profile.resolved_strand_mode.short_code(),
+                summary,
+            );
+        }
+
+        Commands::CohortQc {
+            index,
+            db,
+            gtf,
+            samples,
+            out_dir,
+            stranded,
+            kinship_min_dp,
+            cnv_baseline,
+        } => {
+            let strand_mode = StrandMode::parse_keyword(&stranded).ok_or_else(|| {
+                LorisError::InvalidParam(format!(
+                    "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
+                ))
+            })?;
+            std::fs::create_dir_all(&out_dir)?;
+
+            let idx = MmapIndex::open(&index)?;
+            let decoy_mask = DecoyNodeMask::build(&idx);
+            let (ann_opt, binding_opt, tracked) = if let Some(ref db_path) = db {
+                let ann = MmapAnn::open(db_path)?;
+                let binding = bind_lann_to_lidx(&ann, &idx)?;
+                let tr = TrackedSiteIndex::build(&idx, &ann, &binding);
+                (Some(ann), Some(binding), tr)
+            } else {
+                (None, None, TrackedSiteIndex::empty())
+            };
+
+            let sheet = std::fs::read_to_string(&samples)?;
+            let mut entries: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
+            for line in sheet.lines() {
+                let s = line.trim();
+                if s.is_empty() || s.starts_with('#') {
+                    continue;
+                }
+                let cols: Vec<&str> = s.split('\t').collect();
+                if cols.len() < 2 || cols[0].eq_ignore_ascii_case("sample") {
+                    continue;
+                }
+                let name = cols[0].trim().to_owned();
+                let r1 = PathBuf::from(cols[1].trim());
+                let r2 = cols.get(2).filter(|c| !c.trim().is_empty()).map(|c| PathBuf::from(c.trim()));
+                entries.push((name, r1, r2));
+            }
+
+            let orf_opt = if let Some(ref gp) = gtf {
+                Some(OrfAnnotator::from_gtf(gp, &idx)?)
+            } else {
+                None
+            };
+            let cnv_base_opt = if let Some(ref bp) = cnv_baseline {
+                Some(CnvBaseline::from_tsv(bp)?)
+            } else {
+                None
+            };
+            let mut cov_masks = Vec::with_capacity(entries.len());
+            let mut gt_vecs: Vec<SampleGenotypeVector> = Vec::with_capacity(entries.len());
+            let mut cohort_tpms: Vec<Vec<f64>> = Vec::with_capacity(entries.len());
+            let mut cohort_summaries: Vec<CohortSampleSummary> = Vec::with_capacity(entries.len());
+
+            let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
+            for (name, r1, r2) in entries {
+                let mut cfg = ProfileConfig {
+                    r1,
+                    r2,
+                    ..ProfileConfig::default()
+                };
+                cfg.align.strand_mode = strand_mode;
+                let profile = run_single_pass_profile_with_screen(
+                    &idx,
+                    &decoy_mask,
+                    &tracked,
+                    Some(&microbial_screen),
+                    &cfg,
+                )?;
+                let prefix = out_dir.join(&name);
+                let (srow, summary) = write_profile_outputs(
+                    &prefix,
+                    &idx,
+                    ann_opt.as_ref(),
+                    binding_opt.as_ref(),
+                    orf_opt.as_ref(),
+                    None,
+                    None,
+                    cnv_base_opt.as_ref(),
+                    &profile,
+                    &VariantCallConfig::default(),
+                )?;
+                cohort_summaries.push(srow);
+                println!(
+                    "[{name}] {:.2}s | reads={} mapped={:.1}% pass={:.1}% strand={} | {}",
+                    profile.elapsed_secs,
+                    profile.total_reads,
+                    100.0 * (profile.mapped_reads as f64) / (profile.total_reads.max(1) as f64),
+                    100.0 * (profile.variant_pass_reads as f64) / (profile.total_reads.max(1) as f64),
+                    profile.resolved_strand_mode.short_code(),
+                    summary,
+                );
+                let gv = SampleGenotypeVector::from_profile_panel_free(
+                    &name,
+                    &idx,
+                    &profile,
+                    kinship_min_dp,
+                );
+                let mask = profile.depths.to_covered_bitset(kinship_min_dp);
+                gt_vecs.push(gv);
+                cov_masks.push(mask);
+                cohort_tpms.push(profile.vbem.gene_tpm.clone());
+                // `profile` drops here immediately, keeping cohort peak RSS flat across 100+ samples!
+            }
+
+            // Emit unified cross-sample `cohort_summary.tsv`
+            let sum_path = out_dir.join("cohort_summary.tsv");
+            {
+                let mut sw = BufWriter::new(File::create(&sum_path)?);
+                writeln!(
+                    sw,
+                    "Sample\tTotal_Reads\tMapped_Pct\tVariant_Pass_Pct\tStrand\tInferred_Sex\tFP_Status\tFP_Top_Match\tFP_LOD\tFP_Mixture\tContam_Alpha\tMycoplasma_Status\tMycoplasma_RPM\tTop_Mycoplasma\tViral_Hits\tCross_Species_Hits\tPASS_SNVs\tPASS_Indels\tPASS_Fusions\tTop_Fusion\tSig_ASE_Genes\tSig_Cis_ASTS\tAltered_CNV_Arms\tFocal_Amplicons\tTop_Amplicon\tElapsed_Secs"
+                )?;
+                for r in &cohort_summaries {
+                    writeln!(
+                        sw,
+                        "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}",
+                        r.sample,
+                        r.total_reads,
+                        r.mapped_pct,
+                        r.variant_pass_pct,
+                        r.strand,
+                        r.inferred_sex,
+                        r.fp_status,
+                        r.fp_top_match,
+                        r.fp_top_lod,
+                        r.fp_mixture,
+                        r.contam_alpha,
+                        r.myco_status,
+                        r.myco_rpm,
+                        r.top_myco,
+                        r.viral_hits,
+                        r.cross_species_hits,
+                        r.pass_snvs,
+                        r.pass_indels,
+                        r.pass_fusions,
+                        r.top_fusion,
+                        r.sig_ase_genes,
+                        r.sig_cis_asts,
+                        r.altered_cnv_arms,
+                        r.focal_amplicons,
+                        r.top_amplicon,
+                        r.elapsed_secs,
+                    )?;
+                }
+                sw.flush()?;
+            }
+
+            // Emit cohort-median diploid TPM baseline when >= 3 samples are profiled
+            if let Some(med_base) = CnvBaseline::from_cohort_tpms(&idx, &cohort_tpms) {
+                let base_path = out_dir.join("cohort_median_baseline.tsv");
+                let mut bw = BufWriter::new(File::create(&base_path)?);
+                writeln!(bw, "Gene_ID\tMedian_TPM")?;
+                let mut keys: Vec<&String> = med_base.gene_tpm.keys().collect();
+                keys.sort_unstable();
+                for k in keys {
+                    writeln!(bw, "{}\t{:.4}", k, med_base.gene_tpm[k])?;
+                }
+                bw.flush()?;
+            }
+
+            let mut union_set: FxHashSet<u64> = FxHashSet::default();
+            for gv in &gt_vecs {
+                union_set.extend(gv.calls.keys().copied());
+            }
+            let mut union_keys: Vec<u64> = union_set.into_iter().collect();
+            union_keys.sort_unstable();
+            for (gv, mask) in gt_vecs.iter_mut().zip(cov_masks.iter()) {
+                gv.backfill_homref_from_mask(&idx, mask, &union_keys);
+            }
+
+            let kinship = compute_cohort_pairwise_kinship(&gt_vecs);
+            let kin_path = out_dir.join("cohort_pairwise_kinship.tsv");
+            let mut kw = BufWriter::new(File::create(&kin_path)?);
+            writeln!(
+                kw,
+                "Sample_A\tSample_B\tShared_Sites\tConcordant\tConcordance\tOpp_Hom\tOpp_Hom_Rate\tRelationship"
+            )?;
+            for row in &kinship {
+                writeln!(
+                    kw,
+                    "{}\t{}\t{}\t{}\t{:.4}\t{}\t{:.4}\t{}",
+                    row.sample_a,
+                    row.sample_b,
+                    row.shared_sites,
+                    row.concordant_sites,
+                    row.concordance,
+                    row.opp_hom_count,
+                    row.opp_hom_rate,
+                    row.relationship,
+                )?;
+            }
+            kw.flush()?;
+            println!(
+                "Wrote cohort pairwise kinship ({} pairs, {} union SNP loci): {}",
+                kinship.len(),
+                union_keys.len(),
+                kin_path.display()
+            );
+        }
+
+        Commands::Compare {
+            index,
+            db,
+            gtf,
+            pon,
+            case_name,
+            case_r1,
+            case_r2,
+            control_name,
+            control_r1,
+            control_r2,
+            out,
+            stranded,
+            min_bq,
+            min_dp,
+            min_alt,
+            min_vaf,
+            paralog_margin,
+            decoy_margin,
+        } => {
+            let strand_mode = StrandMode::parse_keyword(&stranded).ok_or_else(|| {
+                LorisError::InvalidParam(format!(
+                    "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
+                ))
+            })?;
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+
+            let idx = MmapIndex::open(&index)?;
+            let decoy_mask = DecoyNodeMask::build(&idx);
+            let (ann_opt, binding_opt, tracked) = if let Some(ref db_path) = db {
+                let ann = MmapAnn::open(db_path)?;
+                let binding = bind_lann_to_lidx(&ann, &idx)?;
+                let tr = TrackedSiteIndex::build(&idx, &ann, &binding);
+                (Some(ann), Some(binding), tr)
+            } else {
+                (None, None, TrackedSiteIndex::empty())
+            };
+            let orf_opt = if let Some(ref gp) = gtf {
+                Some(OrfAnnotator::from_gtf(gp, &idx)?)
+            } else {
+                None
+            };
+            let pon_opt = if let Some(ref pp) = pon {
+                Some(VariantSiteSet::load(pp)?)
+            } else {
+                None
+            };
+            let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
+
+            let mut ctrl_cfg = ProfileConfig {
+                r1: control_r1,
+                r2: control_r2,
+                min_bq,
+                paralog_margin,
+                decoy_margin,
+                ..ProfileConfig::default()
+            };
+            ctrl_cfg.align.strand_mode = strand_mode;
+            let ctrl_prof = run_single_pass_profile_with_screen(
+                &idx,
+                &decoy_mask,
+                &tracked,
+                Some(&microbial_screen),
+                &ctrl_cfg,
+            )?;
+
+            let mut case_cfg = ProfileConfig {
+                r1: case_r1,
+                r2: case_r2,
+                min_bq,
+                paralog_margin,
+                decoy_margin,
+                ..ProfileConfig::default()
+            };
+            case_cfg.align.strand_mode = strand_mode;
+            let case_prof = run_single_pass_profile_with_screen(
+                &idx,
+                &decoy_mask,
+                &tracked,
+                Some(&microbial_screen),
+                &case_cfg,
+            )?;
+
+            let mut cmp_cfg = CompareConfig::default();
+            cmp_cfg.var_cfg.min_dp = min_dp;
+            cmp_cfg.var_cfg.min_alt = min_alt;
+            cmp_cfg.var_cfg.min_vaf = min_vaf;
+
+            let cmp = compare_profiles(
+                &idx,
+                &case_name,
+                &control_name,
+                &case_prof,
+                &ctrl_prof,
+                ann_opt.as_ref(),
+                binding_opt.as_ref(),
+                orf_opt.as_ref(),
+                pon_opt.as_ref(),
+                &cmp_cfg,
+            );
+
+            write_compare_qc_tsv(
+                &PathBuf::from(format!("{}.compare.qc.tsv", out.display())),
+                &cmp,
+            )?;
+            write_compare_variants_tsv_gz(
+                &PathBuf::from(format!("{}.compare.variants.tsv.gz", out.display())),
+                &cmp.variants,
+            )?;
+            write_compare_variants_vcf_gz(
+                &PathBuf::from(format!("{}.compare.variants.vcf.gz", out.display())),
+                &case_name,
+                &control_name,
+                &idx,
+                &cmp.variants,
+            )?;
+            write_compare_loh_arms_tsv(
+                &PathBuf::from(format!("{}.compare.loh.arms.tsv", out.display())),
+                &cmp.arm_loh,
+            )?;
+            write_cnv_arms_tsv(
+                &PathBuf::from(format!("{}.compare.cnv.arms.tsv", out.display())),
+                &cmp.cnv,
+            )?;
+            write_cnv_segments_tsv(
+                &PathBuf::from(format!("{}.compare.cnv.segments.tsv", out.display())),
+                &cmp.cnv,
+            )?;
+            write_cnv_amplicons_tsv(
+                &PathBuf::from(format!("{}.compare.cnv.amplicons.tsv", out.display())),
+                &cmp.cnv,
+            )?;
+            write_compare_ase_tsv_gz(
+                &PathBuf::from(format!("{}.compare.ase.tsv.gz", out.display())),
+                &cmp.diff_ase,
+            )?;
+            write_compare_deg_tsv_gz(
+                &PathBuf::from(format!("{}.compare.deg.tsv.gz", out.display())),
+                &cmp.deg,
+            )?;
+
+            let n_acq = cmp
+                .variants
+                .iter()
+                .filter(|v| v.class == CompareVariantClass::Acquired)
+                .count();
+            let n_exp = cmp
+                .variants
+                .iter()
+                .filter(|v| v.class == CompareVariantClass::ClonalExpansion)
+                .count();
+            let n_lost = cmp
+                .variants
+                .iter()
+                .filter(|v| v.class == CompareVariantClass::LostOrDepleted)
+                .count();
+            let n_unexp = cmp
+                .variants
+                .iter()
+                .filter(|v| v.class == CompareVariantClass::ControlUnexpressed)
+                .count();
+            let n_loh = cmp
+                .arm_loh
+                .iter()
+                .filter(|a| a.status != "Unchanged")
+                .count();
+            let n_ase = cmp.diff_ase.iter().filter(|a| a.significant).count();
+
+            println!(
+                "Loris compare ({} vs {}) done in {:.2}s | identity={} (conc={:.3} opp_hom={:.4} n={}) | acquired={} expanded={} lost={} ctrl_unexpr={} | loh_arms={} amps={} diff_ase={}",
+                case_name,
+                control_name,
+                ctrl_prof.elapsed_secs + case_prof.elapsed_secs,
+                cmp.qc.identity_status,
+                cmp.qc.concordance,
+                cmp.qc.opp_hom_rate,
+                cmp.qc.shared_kinship_snps,
+                n_acq,
+                n_exp,
+                n_lost,
+                n_unexp,
+                n_loh,
+                cmp.cnv.amplicons.len(),
+                n_ase,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

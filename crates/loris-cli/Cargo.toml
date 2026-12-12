@@ -1,0 +1,27 @@
+[package]
+name = "loris"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics", "command-line-utilities"]
+readme = "../../README.md"
+exclude = [".DS_Store"]
+description = "Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs: variants, fusions, ASE, CNV/cnLOH, cis-ASTS, cell-line fingerprinting, and microbial/viral QC"
+
+[[bin]]
+name = "loris"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+flate2.workspace = true
+langur-core.workspace = true
+loris-core = { version = "0.1.0", path = "../loris-core" }
+rayon.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

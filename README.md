@@ -1,0 +1,151 @@
+# Loris (`loris`)
+
+**Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.**
+
+Built in safe pure Rust (`#![deny(unsafe_code)]`) on top of [Langur](https://github.com/koensci/langur)'s zero-copy memory-mapped Contiguous Splice Graph (`.lidx v2`) engine (`langur-core`), **Loris** replaces multi-tool `STAR` + BAM + `GATK` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with a single streaming FASTQ pass (**~50–63 s per 65M PE pairs**, ~6.5–9 GB RAM, **0 GB intermediate BAMs**).
+
+---
+
+## Installation
+
+### From crates.io
+```bash
+cargo install loris
+```
+
+### Prebuilt Binaries (Linux & macOS)
+Download standalone release archives (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`) from [GitHub Releases](https://github.com/koensci/loris/releases).
+
+### From Source
+```bash
+git clone https://github.com/koensci/loris.git
+cd loris
+cargo build --release
+./target/release/loris --help
+```
+
+---
+
+## Capabilities
+
+1. **Expressed SNVs, Indels & Long ITDs (`.variants.tsv.gz`, `.variants.vcf.gz`)**
+   - Decoy-margin & paralog-margin gated single-pass pileup (with canonical genomic-coordinate uniqueness preserving sense/antisense overlaps such as `TP53`/`WRAP53` and `EGFR`/`EGFR-AS1`).
+   - Pure-Rust wider banded Gotoh indel realigner (`±40 bp`, `X-drop = 100`) with Tan et al. (2015) genomic left-normalization on both strands (e.g., `EGFR p.E746_A750del`, `RBM10` frameshifts) + soft-clip consensus rescue for `24–180 bp` internal tandem duplications (`FLT3-ITD`) and `±20 bp` canonical splice-flank (`GT/AG`) mutations.
+   - Beta-Binomial Phred `QUAL`, repeat/editing cluster filters (`CLUSTERED_SNV`, `CLUSTERED_INDEL`, `RNA_EDIT_CLUSTER`, `HOMOPOLYMER_INDEL`), parallel byte-slice GTF + `.lidx` ORF / protein HGVS / 50-nt EJC NMD + Lindeboom `NMD_Escape` annotation, guarded `LOW_VAF_NMD_RESCUE`, and optional `--normal` / `--pon` subtraction.
+2. **Allele-Specific Expression (`.ase.snps.tsv.gz`, `.ase.genes.tsv.gz`)**
+   - Smart CSG-native WASP allele-flip verification + sample-calibrated Beta-Binomial `(p0_hat, rho_hat)` SNP-level and gene-level ASE calling with biological monoallelic masking (`Imprinted`, `HLA`, `Ig_TCR`).
+3. **Arm-Level / Sub-Arm CNV, `cnLOH` & Focal Amplicons (`.cnv.segments.tsv`, `.cnv.arms.tsv`, `.cnv.amplicons.tsv`)**
+   - 7-state Joint Log2-TPM (heavy-tailed Student-t) + Exact 2-Component Beta-Binomial BAF + pure-tumor clonal LOH HMM (`HomDel`, `HemDel`, `Neutral`, `cnLOH`, `Gain_2_1`, `BalGain_2_2`, `Amp_High`) with BAF-anchored diploid centering.
+   - 3-tier baseline (`--cnv-baseline` matched normal/panel, cohort median, or single-sample tumor-only) + dedicated multi-gene focal oncogene amplicon detector (e.g., `7p11.2 EGFR`, `7q31 MET`, `12q14 CDK4`, `2p24.3 MYCN`).
+4. **Cis-Linked Splice-Altering / ASTS Variants (`.cis_splice.tsv.gz`)**
+   - Single-pass phased `allele × splice-junction` testing on shared-donor / shared-acceptor flanking exons with distance-matched fragment reach histograms, PCR-stack soft-capping, and exact 2×2 Fisher's exact test + BH FDR.
+5. **Zero-BAM Gene Fusion Detection (`.fusions.tsv`)**
+   - Screens unmapped and `>= 20 bp` soft-clipped mapped reads for discordant inter-genic spanning mate pairs (independently paralog/decoy-margin gated, strand-oriented to identify 5'→3' partner order) and split-junction breakpoint reads preferring annotated CSG exon boundaries (e.g., `EML4–ALK`).
+   - Built-in 17-mer breakpoint-exon paralog homology guard (`HOMOLOGOUS_PARTNERS`), pseudogene-root & paralog-family filter, same-strand cis-neighbor guard (`READTHROUGH`), immune/ribosomal/chrM exclusion (`IMMUNE_OR_RIBO`), promiscuous partner cap, and `OrfAnnotator` reading-frame annotation.
+6. **Paired Case-vs-Control Comparison (`loris compare`)**
+   - Unified paired engine for **drug-resistant vs. parental cell lines**, **tumor vs. matched normal**, or **relapse vs. primary tumors**: verifies same-donor SNP identity (`Same_Donor_Confirmed` vs. `SAMPLE_SWAP_MISMATCH`), classifies variants into `Acquired`, `Clonal_Expansion`, `Lost_or_Depleted`, `Control_Unexpressed`, and `Shared` (2×2 Fisher + BH FDR), runs control-anchored CNV/focal amplicons + control-het-anchored per-arm `Delta_BAF` acquired LOH, differential ASE (`Delta_ASE`), and differential gene expression (`Log2FC`).
+7. **Cell-Line SNP Fingerprinting, Cohort Sample-Swap & Microbial/Cross-Species Contamination QC (`.qc.tsv`, `.fingerprint.tsv`, `.microbial.tsv`, `cohort_pairwise_kinship.tsv`, `cohort_summary.tsv`)**
+   - Ingests openly licensed **DepMap/CCLE** (`Model.csv` + cell-line genotypes) + **Cellosaurus** synonyms/PatientIDs into `.lann v1` mmap databases.
+   - RNA-aware Beta-Binomial LOD cell-line authentication (tolerant of cancer LOH), BIC-penalized 2-line cross-contamination mixture deconvolution, reference-free contamination MLE, non-PAR `chrX` + `chrY` + `XIST` genetic sex inference (rescuing `XIST`-silenced female lines), and O(1)-RAM panel-free cohort pairwise kinship.
+   - Single-pass unmapped-read screening for **Mycoplasma/Mollicutes** (11 cell-culture species with species-level & genus LCA calls and exact `Unique_Kmers` genomic breadth), **oncogenic/lab viruses** (`EBV`, `HPV16`, `HPV18`, `HBV`, `SV40`, `Sendai`), and **cross-species contamination** (*Mus musculus* PDX/feeder stroma, *Drosophila melanogaster* spike-in/S2) via an L2-resident Bloom-accelerated human-subtracted canonical 25-mer index.
+
+---
+
+## Benchmark Summary (6 LongBench Human Cancer Cell Lines = 386.5M PE Pairs)
+
+Measured on native Apple Silicon (`arm64`, 16 CPUs, 64 GB RAM, `-t 16`) across `HCC827`, `H1975`, `H2228`, `H146`, `H69`, and `SHP77` against orthogonal **DepMap 24Q4 DNA somatic mutation & absolute copy-number/LOH truth**:
+
+| Task / Metric | **Loris (single-pass)** | Multi-tool BAM Competitors |
+| :--- | :--- | :--- |
+| **Total wall-clock (all 6 lines, all 7 tasks)** | **`6.06 min`** (`48.8–62.6 s`/line) | `56.4 min` (`STAR` alone) / `~551 min` (parallelized 6-tool stack) |
+| **Peak RAM / Intermediate BAM disk** | **`9.06 GB` RSS (`6.49 GB` footprint) / `0.0 GB` BAMs** | `38.3 GB` RSS / `92.6 GB` BAMs |
+| **Expressed DNA somatic SNV recall (`DP >= 10`, `n=676`)** | **`93.5%`** (`211.8k` PASS SNVs, `31.7%` A>G+T>C) | `STAR+GATK -L`: `90.2%` (`546.6k` SNVs, `43.1%` A>G+T>C) · `STAR+bcftools`: `80.6%` (`1.61M` SNVs) |
+| **ASE vs. two-pass `STAR-WASP + GATK ASEReadCounter`** | **`Pearson r = 0.9693`, `MAE = 0.0221`** (`28,222` hets, 0 extra passes) | `78.2 min` + `25.9 GB` extra WASP BAMs (3 lines) |
+| **Arm-level CNV / LOH (5 lines, 195 arms, tumor-only)** | **`62.1%` 3-state CNV acc** · **`93.5%` LOH F1** (`94.7%` rec, `92.3%` prec) | `RNAseqCNV v1.2.2`: `59.5%` 3-state CNV acc (no LOH table) |
+| **Biosample QC, Fusions & Microbial Screen** | **`6/6` DepMap matches (`LOD 65.5–75.5`)**, `0.0–2.1%` contam, **`EML4–ALK` PASS**, `6/6` *Mycoplasma* `Clean` | `Somalier v0.3.7`: `3.7–9.5%` false `CHARR` contam on clean RNA-seq |
+
+---
+
+## Quick Start
+
+### 1. Build a Variant-Grade `.lidx v2` Index (100% Langur-Compatible)
+```bash
+loris index \
+  --fasta GRCh38.primary_assembly.genome.fa.gz \
+  --gtf gencode.v50.basic.annotation.gtf.gz \
+  -o grch38_v50_variant.lidx
+```
+
+### 2. Compile an Open-License `.lann v1` Annotation & Cell-Line Fingerprint DB (Optional)
+```bash
+loris build-db \
+  --index grch38_v50_variant.lidx \
+  --fasta GRCh38.primary_assembly.genome.fa.gz \
+  --gnomad gnomad.exomes.v4.sites.tsv.gz \
+  --rediportal REDIportal_GRCh38.tsv.gz \
+  --clinvar clinvar_grch38.vcf.gz \
+  --hotspots cancer_hotspots_open.tsv \
+  --cell-lines-meta Model.csv \
+  --cellosaurus-synonyms cellosaurus_synonyms.tsv \
+  --cell-lines-gt ccle_genotypes.vcf.gz \
+  --microbial-manifest microbial_manifest.tsv \
+  -o loris_grch38.lann
+
+loris inspect-db --db loris_grch38.lann --index grch38_v50_variant.lidx
+```
+
+### 3. Profile a Single Bulk RNA-seq Sample (Zero BAMs)
+```bash
+loris profile -t 8 \
+  -x grch38_v50_variant.lidx \
+  --db loris_grch38.lann \
+  --gtf gencode.v50.basic.annotation.gtf.gz \
+  --cnv-baseline diploid_normal_tpm.tsv \
+  -1 sample_R1.fastq.gz \
+  -2 sample_R2.fastq.gz \
+  -o results/sample1
+```
+
+### 4. Profile a Multi-Sample Cohort + Pairwise Sample-Swap Matrix
+```bash
+# samples.tsv: sample_name \t r1_path [\t r2_path]
+loris cohort-qc -t 8 \
+  -x grch38_v50_variant.lidx \
+  --db loris_grch38.lann \
+  --gtf gencode.v50.basic.annotation.gtf.gz \
+  -s samples.tsv \
+  -o results/cohort_out
+```
+
+### 5. Compare a Paired Case vs. Control (Resistant vs. Parental or Tumor vs. Normal)
+```bash
+loris compare -t 8 \
+  -x grch38_v50_variant.lidx \
+  --db loris_grch38.lann \
+  --gtf gencode.v50.basic.annotation.gtf.gz \
+  --case-name HCC827_GR --case-r1 res_R1.fastq.gz --case-r2 res_R2.fastq.gz \
+  --control-name HCC827_Par --control-r1 par_R1.fastq.gz --control-r2 par_R2.fastq.gz \
+  -o results/HCC827_GR_vs_Par
+```
+
+---
+
+## Primary Outputs
+
+| File | Description |
+| :--- | :--- |
+| `<prefix>.variants.tsv.gz` / `.vcf.gz` | Annotated expressed SNVs, indels, and rescued long ITDs with Beta-Binomial `QUAL`, ORF/HGVS, 50-nt EJC NMD + `NMD_Escape`, and artifact filters |
+| `<prefix>.fusions.tsv` | Zero-BAM discordant spanning + split-junction exon-boundary gene fusions with ORF reading frame and paralog/readthrough filters |
+| `<prefix>.compare.*` | Paired Case-vs-Control QC, `Acquired`/`Clonal_Expansion`/`Lost` variants (`.tsv.gz` & 2-sample `.vcf.gz`), acquired LOH arms, control-normalized CNV/amplicons, `Delta_ASE`, and `DEG` |
+| `<prefix>.ase.snps.tsv.gz` / `.ase.genes.tsv.gz` | Calibrated Beta-Binomial SNP-level and gene-level ASE calls |
+| `<prefix>.cis_splice.tsv.gz` | Single-pass cis-phased splice-altering (`DeltaPsi_Cis`) ASTS variant calls |
+| `<prefix>.cnv.segments.tsv` / `.arms.tsv` / `.amplicons.tsv` | Joint Log2-TPM + BAF 7-state CNV/cnLOH segments, per-arm summaries, and multi-gene focal amplicons |
+| `<prefix>.gene.tpm.tsv.gz` | Single-pass VBEM gene counts and TPMs |
+| `<prefix>.qc.tsv` / `.fingerprint.tsv` / `.microbial.tsv` | Alignment/decoy QC, genetic sex, cell-line identity, 2-line cross-contamination, and Mycoplasma/viral/cross-species screening |
+| `cohort_summary.tsv` / `cohort_pairwise_kinship.tsv` / `cohort_median_baseline.tsv` | Cross-sample cohort summary, pairwise swap/kinship matrix, and reusable cohort-median CNV baseline |
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE). Built on top of [`langur-core`](https://github.com/koensci/langur) (MIT).

@@ -1,0 +1,3256 @@
+//! Single-pass variant-grade pileup & gene expression engine.
+//!
+//! Architecture highlights (verified against the Phase 0 audit):
+//! - **Shared `OnceLock<Box<[AtomicI32]>>` prefix-sum difference arrays** per gene (allocated
+//!   lazily once a gene reaches `>= 5` reads), keeping total depth RSS flat at `~100-180 MB`
+//!   independent of thread count with bit-for-bit deterministic reconstruction.
+//! - **Exact canonical genomic-coordinate DNA pileups** (`(lidx_chrom_id, pos)`), merging reads
+//!   across overlapping sense/antisense genes (`TP53`/`WRAP53`, `EGFR`/`EGFR-AS1`) without
+//!   duplicate variant calls or lost coverage.
+//! - **Exact tracked-site accumulation** for `.lann` `FpSnps` and `CommonBaf` SNPs (exact
+//!   overlap-deduplicated REF/ALT counts even at `DP = 1..4`).
+//! - **Quality-aware R1/R2 overlap deduplication** (`max(Q1, Q2)` on agree; `|Q1 - Q2|` with
+//!   discard `< 10` on disagree) + compact `UniqueStartTracker` for PCR-stack filtering.
+//! - **Single-pass transcript VBEM** (`langur_core::quant::solve_cc_vbem`) reusing the exact
+//!   same aligned reads to produce gene TPMs and genetic sex marker expression.
+
+use crate::align_filter::{
+    filter_paired_for_variants, filter_single_for_variants, DecoyNodeMask, VariantFilterOutcome,
+    DEFAULT_PARALOG_MARGIN,
+};
+use crate::cis_splice::{CisAltObs, JncReachHist, SpliceJncKey};
+use crate::error::{LorisError, Result};
+use crate::fusion::{
+    screen_clipped_mapped_read_for_fusion, screen_unmapped_pair_for_fusions,
+    screen_unmapped_single_for_fusions, FusionAccum,
+};
+use crate::indel::{
+    alignment_needs_indel_realign, anchor_from_alignment, realign_oriented_read_for_indels,
+    IndelKey, IndelObs, IndelScratch,
+};
+use crate::io::{
+    recommended_pool_capacity, PairedQualFastqReader, QualFastqChunk, QualFastqReader,
+    DEFAULT_CHUNK_SIZE,
+};
+use crate::lann::format::{complement_base, encode_base_2bit, LannBinding, MmapAnn};
+use crate::microbial::{MicrobialAccum, MicrobialScreenIndex};
+use crate::rescue::{
+    record_seeded_unmapped_clip, ClipBreakKey, ClipCluster, MAX_RESCUE_CLIP_LEN,
+    MIN_RESCUE_CLIP_LEN,
+};
+use langur_core::align::seed::GeneAnchor;
+use langur_core::align::{
+    align_paired_reads, align_single_read, AlignConfig, AlignScratch,
+    PairedAlignOutcome, PairedAlignment, ReadAlignment, SingleAlignOutcome, StrandMode,
+};
+use langur_core::index::MmapIndex;
+use langur_core::quant::{
+    fld::{single_end_effective_length, FragLenAccum},
+    shard::compatible_txs_for_single,
+    solve_cc_vbem, VbemConfig, VbemResult,
+};
+use langur_core::seq::{append_normalized, append_revcomp_normalized, is_clean_upper_acgt};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Instant;
+
+/// Cap on distinct fragment-coordinate hashes tracked per non-REF allele for PCR-stack detection.
+const MAX_UNIQUE_STARTS: usize = 32;
+
+/// Maximum read records buffered for automatic strand-mode probing when `StrandMode::Auto`.
+const AUTO_STRAND_PROBE_READS: usize = 50_000;
+
+/// Configuration for single-pass Loris profiling.
+#[derive(Clone, Debug)]
+pub struct ProfileConfig {
+    pub r1: PathBuf,
+    pub r2: Option<PathBuf>,
+    pub force_gz: bool,
+    pub align: AlignConfig,
+    /// Minimum alignment score margin above any competing paralog locus (default `6` = 1 mismatch).
+    pub paralog_margin: i32,
+    /// Minimum alignment score margin above any genomic decoy (default `6` = 1 mismatch).
+    pub decoy_margin: i32,
+    /// Minimum Phred base quality (`Q`, ASCII - 33) for pileup counting (default `20`).
+    pub min_bq: u8,
+    /// Minimum quality difference `|Q1 - Q2|` required to retain a discordant overlapping PE base (default `10`).
+    pub min_overlap_diff_q: u8,
+    /// FASTQ records per parallel chunk (default `4,096`).
+    pub chunk_size: usize,
+    /// Parallel chunks per deterministic merge wave (default `recommended_pool_capacity(n_threads)`).
+    pub chunks_per_wave: usize,
+    /// VBEM quantification configuration.
+    pub vbem: VbemConfig,
+}
+
+impl Default for ProfileConfig {
+    fn default() -> Self {
+        let align = AlignConfig {
+            strand_mode: StrandMode::Auto,
+            allow_circ: false, // monotonic node indices required for genomic pileup/overlap dedup
+            ..AlignConfig::default()
+        };
+        let n_threads = rayon::current_num_threads().max(1);
+        Self {
+            r1: PathBuf::new(),
+            r2: None,
+            force_gz: false,
+            align,
+            paralog_margin: DEFAULT_PARALOG_MARGIN,
+            decoy_margin: DEFAULT_PARALOG_MARGIN,
+            min_bq: 20,
+            min_overlap_diff_q: 10,
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            chunks_per_wave: recommended_pool_capacity(n_threads),
+            vbem: VbemConfig::default(),
+        }
+    }
+}
+
+/// Compact fixed-cap tracker of distinct fragment coordinate hashes (`<= 32` entries).
+#[derive(Clone, Debug, Default)]
+pub struct UniqueStartTracker {
+    hashes: SmallVec<[u32; 4]>,
+}
+
+impl UniqueStartTracker {
+    #[inline]
+    pub fn record(&mut self, h: u32) {
+        if self.hashes.len() >= MAX_UNIQUE_STARTS || self.hashes.contains(&h) {
+            return;
+        }
+        self.hashes.push(h);
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        for &h in &other.hashes {
+            if self.hashes.len() >= MAX_UNIQUE_STARTS {
+                break;
+            }
+            if !self.hashes.contains(&h) {
+                self.hashes.push(h);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn count(&self) -> u32 {
+        self.hashes.len() as u32
+    }
+}
+
+/// Sparse DNA-level non-REF allele observations at one canonical genomic coordinate `(chrom_id, pos)`.
+#[derive(Clone, Debug, Default)]
+pub struct AlleleObs {
+    /// Canonical `+`-strand reference base (`A/C/G/T`).
+    pub ref_base: u8,
+    /// Non-REF base counts indexed by 2-bit code (`0=A, 1=C, 2=G, 3=T`).
+    pub alt_cnt: [u32; 4],
+    /// Forward-strand (genomic `+` / F1R2) ALT counts.
+    pub alt_fwd: [u32; 4],
+    /// Reverse-strand (genomic `-` / F2R1) ALT counts.
+    pub alt_rev: [u32; 4],
+    /// Sum of Phred Q scores for each ALT base.
+    pub alt_bq_sum: [u32; 4],
+    /// Sum of distance-to-nearest-read-end (bp) for each ALT base (`END_BIAS`).
+    pub alt_end_dist_sum: [u32; 4],
+    /// Distinct fragment coordinate hashes per ALT base (`PCR_STACK`).
+    pub alt_starts: [UniqueStartTracker; 4],
+    /// Number of observations from reads that tied across overlapping sense/antisense genes.
+    pub overlapping_gene_obs: u32,
+}
+
+impl AlleleObs {
+    pub fn merge_from(&mut self, other: &Self) {
+        if self.ref_base == 0 {
+            self.ref_base = other.ref_base;
+        }
+        for b in 0..4 {
+            self.alt_cnt[b] = self.alt_cnt[b].saturating_add(other.alt_cnt[b]);
+            self.alt_fwd[b] = self.alt_fwd[b].saturating_add(other.alt_fwd[b]);
+            self.alt_rev[b] = self.alt_rev[b].saturating_add(other.alt_rev[b]);
+            self.alt_bq_sum[b] = self.alt_bq_sum[b].saturating_add(other.alt_bq_sum[b]);
+            self.alt_end_dist_sum[b] =
+                self.alt_end_dist_sum[b].saturating_add(other.alt_end_dist_sum[b]);
+            self.alt_starts[b].merge_from(&other.alt_starts[b]);
+        }
+        self.overlapping_gene_obs = self
+            .overlapping_gene_obs
+            .saturating_add(other.overlapping_gene_obs);
+    }
+}
+
+/// Exact overlap-deduplicated counts at one pre-registered `.lann` SNP site (`FpSnp` or `CommonBaf`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TrackedSiteCounts {
+    pub ref_fwd: u32,
+    pub ref_rev: u32,
+    pub alt_fwd: u32,
+    pub alt_rev: u32,
+    pub other_cnt: u32,
+}
+
+impl TrackedSiteCounts {
+    #[inline]
+    pub fn ref_total(&self) -> u32 {
+        self.ref_fwd + self.ref_rev
+    }
+
+    #[inline]
+    pub fn alt_total(&self) -> u32 {
+        self.alt_fwd + self.alt_rev
+    }
+
+    #[inline]
+    pub fn depth(&self) -> u32 {
+        self.ref_fwd + self.ref_rev + self.alt_fwd + self.alt_rev
+    }
+
+    #[inline]
+    pub fn merge_from(&mut self, other: &Self) {
+        self.ref_fwd = self.ref_fwd.saturating_add(other.ref_fwd);
+        self.ref_rev = self.ref_rev.saturating_add(other.ref_rev);
+        self.alt_fwd = self.alt_fwd.saturating_add(other.alt_fwd);
+        self.alt_rev = self.alt_rev.saturating_add(other.alt_rev);
+        self.other_cnt = self.other_cnt.saturating_add(other.other_cnt);
+    }
+}
+
+/// Mapping of `.lann` `FpSnps` onto `.lidx` per-gene CSG offsets for O(log k) in-stream tracking.
+#[derive(Copy, Clone, Debug)]
+struct GeneTrackedSite {
+    /// 0-based offset inside `idx.gene_seq(gene_id)`.
+    csg_off: u32,
+    /// Index into `fp_counts` (0..num_fp_snps).
+    fp_idx: u32,
+    /// Canonical `+`-strand REF base (`A/C/G/T`).
+    ref_base: u8,
+    /// Canonical `+`-strand ALT base (`A/C/G/T`).
+    alt_base: u8,
+}
+
+/// Precomputed lookup table mapping `.lann` fingerprint SNPs onto `.lidx` gene CSG coordinates.
+pub struct TrackedSiteIndex {
+    /// Per-gene sorted slices of `GeneTrackedSite` (sorted by `csg_off`).
+    per_gene: Vec<Vec<GeneTrackedSite>>,
+    pub num_fp_snps: usize,
+    pub num_mapped_fp_snps: usize,
+}
+
+impl TrackedSiteIndex {
+    pub fn empty() -> Self {
+        Self {
+            per_gene: Vec::new(),
+            num_fp_snps: 0,
+            num_mapped_fp_snps: 0,
+        }
+    }
+
+    /// Map every `.lann` `FpSnp` onto all covering `.lidx` genes' CSG coordinates.
+    pub fn build(idx: &MmapIndex, ann: &MmapAnn, binding: &LannBinding) -> Self {
+        let n_genes = idx.genes().len();
+        let mut per_gene: Vec<Vec<GeneTrackedSite>> = vec![Vec::new(); n_genes];
+        let fp_snps = ann.fp_snps();
+        let genes = idx.genes();
+        let pmax = idx.gene_prefix_max_end();
+        let mut mapped_count = 0usize;
+
+        for (fp_idx, fp) in fp_snps.iter().enumerate() {
+            let Some(lidx_cid) = binding.ann_to_lidx_chrom[fp.chrom_id as usize] else {
+                continue;
+            };
+            let chrom = &idx.chroms()[lidx_cid as usize];
+            let g_start = chrom.first_gene as usize;
+            let g_end = g_start + chrom.num_genes as usize;
+
+            let mut lo = g_start;
+            let mut hi = g_end;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if pmax[mid] < fp.pos {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+
+            let mut hit_any = false;
+            for (gid, g) in genes.iter().enumerate().take(g_end).skip(lo) {
+                if g.genomic_start > fp.pos {
+                    break;
+                }
+                if g.genomic_end < fp.pos {
+                    continue;
+                }
+                let is_pos = g.is_pos_strand();
+                for nd in idx.gene_nodes(gid as u32) {
+                    if nd.len == 0 {
+                        continue;
+                    }
+                    let nd_end = nd.genomic_coord + nd.len - 1;
+                    if fp.pos >= nd.genomic_coord && fp.pos <= nd_end {
+                        let off = if is_pos {
+                            fp.pos - nd.genomic_coord
+                        } else {
+                            nd_end - fp.pos
+                        };
+                        per_gene[gid].push(GeneTrackedSite {
+                            csg_off: nd.gene_seq_offset + off,
+                            fp_idx: fp_idx as u32,
+                            ref_base: fp.ref_base(),
+                            alt_base: fp.alt_base(),
+                        });
+                        hit_any = true;
+                        break;
+                    }
+                }
+            }
+            if hit_any {
+                mapped_count += 1;
+            }
+        }
+
+        for list in &mut per_gene {
+            list.sort_unstable_by_key(|s| (s.csg_off, s.fp_idx));
+        }
+
+        Self {
+            per_gene,
+            num_fp_snps: fp_snps.len(),
+            num_mapped_fp_snps: mapped_count,
+        }
+    }
+
+    #[inline]
+    fn gene_sites(&self, gene_id: u32) -> &[GeneTrackedSite] {
+        self.per_gene
+            .get(gene_id as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+/// Shared, thread-safe, lazily-allocated prefix-sum difference arrays per gene.
+///
+/// Allocated on the first variant-passing read hitting a gene (`Box<[AtomicI32]>` of length
+/// `gene.seq_len + 1`), guaranteeing 100% exact coverage from read #1 and bit-for-bit
+/// `-t 1` vs `-t N` determinism while keeping depth memory flat across thread counts.
+pub struct GeneDepthStore {
+    gene_diff: Vec<OnceLock<Box<[AtomicI32]>>>,
+    gene_seq_lens: Vec<u32>,
+}
+
+impl GeneDepthStore {
+    pub fn new(idx: &MmapIndex) -> Self {
+        let genes = idx.genes();
+        let n = genes.len();
+        let mut gene_diff = Vec::with_capacity(n);
+        let mut gene_seq_lens = Vec::with_capacity(n);
+        for g in genes {
+            gene_diff.push(OnceLock::new());
+            gene_seq_lens.push(g.seq_len);
+        }
+        Self {
+            gene_diff,
+            gene_seq_lens,
+        }
+    }
+
+    /// Return `gene_id`'s prefix-sum difference array, allocating lazily on first access.
+    #[inline]
+    fn get_or_alloc_diff(&self, gene_id: u32) -> Option<&[AtomicI32]> {
+        let gid = gene_id as usize;
+        let seq_len = self.gene_seq_lens[gid] as usize;
+        if seq_len == 0 {
+            return None;
+        }
+        let len = seq_len + 1;
+        let boxed = self.gene_diff[gid].get_or_init(|| {
+            (0..len).map(|_| AtomicI32::new(0)).collect::<Vec<_>>().into_boxed_slice()
+        });
+        Some(boxed)
+    }
+
+    #[inline]
+    fn add_interval(diff: &[AtomicI32], start: usize, end: usize) {
+        if start < end && end < diff.len() {
+            diff[start].fetch_add(1, Ordering::Relaxed);
+            diff[end].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn notch_single_base(diff: &[AtomicI32], pos: usize) {
+        if pos + 1 < diff.len() {
+            diff[pos].fetch_sub(1, Ordering::Relaxed);
+            diff[pos + 1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Add `+1` coverage across half-open CSG interval `[start, end)` for `gene_id`.
+    #[inline]
+    pub fn add_csg_interval(&self, gene_id: u32, start: usize, end: usize) {
+        if let Some(diff) = self.get_or_alloc_diff(gene_id) {
+            Self::add_interval(diff, start, end);
+        }
+    }
+
+    /// Reconstruct exact per-base total coverage for every allocated gene via linear prefix sums.
+    pub fn finalize_depths(&self) -> ReconstructedDepths {
+        let n = self.gene_diff.len();
+        let per_gene: Vec<Option<Box<[u32]>>> = (0..n)
+            .into_par_iter()
+            .map(|gid| {
+                let diff = self.gene_diff[gid].get()?;
+                let seq_len = self.gene_seq_lens[gid] as usize;
+                let mut cov = vec![0u32; seq_len].into_boxed_slice();
+                let mut running: i32 = 0;
+                for i in 0..seq_len {
+                    running += diff[i].load(Ordering::Relaxed);
+                    cov[i] = running.max(0) as u32;
+                }
+                Some(cov)
+            })
+            .collect();
+        let allocated_genes = per_gene.iter().filter(|x| x.is_some()).count();
+        ReconstructedDepths {
+            per_gene,
+            allocated_genes,
+        }
+    }
+}
+
+/// Finalized exact per-base total depth arrays for all expressed genes (`>= 5` reads).
+pub struct ReconstructedDepths {
+    per_gene: Vec<Option<Box<[u32]>>>,
+    pub allocated_genes: usize,
+}
+
+impl ReconstructedDepths {
+    /// Exact canonical genomic total coverage at 1-based `(lidx_chrom_id, pos)`, summing across
+    /// all `.lidx` genes whose CSG nodes cover `pos` (exact even on overlapping sense/antisense exons).
+    pub fn genomic_depth(&self, idx: &MmapIndex, lidx_chrom_id: u32, pos: u32) -> u32 {
+        let chrom = &idx.chroms()[lidx_chrom_id as usize];
+        let g_start = chrom.first_gene as usize;
+        let g_end = g_start + chrom.num_genes as usize;
+        let genes = idx.genes();
+        let pmax = idx.gene_prefix_max_end();
+
+        let mut lo = g_start;
+        let mut hi = g_end;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pmax[mid] < pos {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        let mut total = 0u32;
+        for (gid, g) in genes.iter().enumerate().take(g_end).skip(lo) {
+            if g.genomic_start > pos {
+                break;
+            }
+            if g.genomic_end < pos {
+                continue;
+            }
+            let Some(ref cov) = self.per_gene[gid] else {
+                continue;
+            };
+            let is_pos = g.is_pos_strand();
+            for nd in idx.gene_nodes(gid as u32) {
+                if nd.len == 0 {
+                    continue;
+                }
+                let nd_end = nd.genomic_coord + nd.len - 1;
+                if pos >= nd.genomic_coord && pos <= nd_end {
+                    let off = if is_pos {
+                        pos - nd.genomic_coord
+                    } else {
+                        nd_end - pos
+                    };
+                    let csg_off = (nd.gene_seq_offset + off) as usize;
+                    if csg_off < cov.len() {
+                        total = total.saturating_add(cov[csg_off]);
+                    }
+                    break;
+                }
+            }
+        }
+        total
+    }
+    /// Build a compact 1-bit-per-base mask (`~10 MB` per sample vs `~1.5 GB` for full `u32` depths)
+    /// marking every CSG base with `depth >= min_dp`, enabling bounded-memory cohort HomRef backfilling.
+    pub fn to_covered_bitset(&self, min_dp: u32) -> CompactCoverageMask {
+        let per_gene = self
+            .per_gene
+            .iter()
+            .map(|opt| {
+                let cov = opt.as_ref()?;
+                if !cov.iter().any(|&d| d >= min_dp) {
+                    return None;
+                }
+                let n_words = cov.len().div_ceil(64);
+                let mut words = vec![0u64; n_words].into_boxed_slice();
+                for (i, &d) in cov.iter().enumerate() {
+                    if d >= min_dp {
+                        words[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                Some(words)
+            })
+            .collect();
+        CompactCoverageMask { per_gene }
+    }
+}
+
+/// Compact 1-bit-per-base coverage mask (`~8-12 MB` per human sample) for bounded-memory cohort QC.
+pub struct CompactCoverageMask {
+    per_gene: Vec<Option<Box<[u64]>>>,
+}
+
+impl CompactCoverageMask {
+    /// Returns `true` iff any `.lidx` gene covering `(lidx_chrom_id, pos)` had `depth >= min_dp`.
+    pub fn is_covered(&self, idx: &MmapIndex, lidx_chrom_id: u32, pos: u32) -> bool {
+        let chrom = &idx.chroms()[lidx_chrom_id as usize];
+        let g_start = chrom.first_gene as usize;
+        let g_end = g_start + chrom.num_genes as usize;
+        let genes = idx.genes();
+        let pmax = idx.gene_prefix_max_end();
+
+        let mut lo = g_start;
+        let mut hi = g_end;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pmax[mid] < pos {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        for (gid, g) in genes.iter().enumerate().take(g_end).skip(lo) {
+            if g.genomic_start > pos {
+                break;
+            }
+            if g.genomic_end < pos {
+                continue;
+            }
+            let Some(ref words) = self.per_gene[gid] else {
+                continue;
+            };
+            let is_pos = g.is_pos_strand();
+            for nd in idx.gene_nodes(gid as u32) {
+                if nd.len == 0 {
+                    continue;
+                }
+                let nd_end = nd.genomic_coord + nd.len - 1;
+                if pos >= nd.genomic_coord && pos <= nd_end {
+                    let off = if is_pos {
+                        pos - nd.genomic_coord
+                    } else {
+                        nd_end - pos
+                    };
+                    let csg_off = (nd.gene_seq_offset + off) as usize;
+                    let w = csg_off >> 6;
+                    if w < words.len() && ((words[w] >> (csg_off & 63)) & 1) != 0 {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Summary counters and outputs produced by a single-pass Loris run.
+pub struct ProfileResult {
+    pub total_reads: u64,
+    pub mapped_reads: u64,
+    pub variant_pass_reads: u64,
+    pub paralog_filtered_reads: u64,
+    pub decoy_filtered_reads: u64,
+    pub overlapping_gene_tie_reads: u64,
+    pub resolved_strand_mode: StrandMode,
+    pub mean_read_len: f64,
+    pub mean_frag_len: Option<f64>,
+    pub elapsed_secs: f64,
+    /// Exact DNA-level canonical genomic non-REF SNV observations keyed by `((chrom_id as u64) << 32) | pos`.
+    pub allele_obs: FxHashMap<u64, AlleleObs>,
+    /// Exact DNA-level canonical left-normalized indel observations (realigned via `±40 bp` Gotoh).
+    pub indel_obs: FxHashMap<IndelKey, IndelObs>,
+    /// Per-junction distance-binned fragment reach histograms (`~15 MB` on human GRCh38).
+    pub jnc_reach: FxHashMap<SpliceJncKey, JncReachHist>,
+    /// Single-pass cis-phased ALT allele × splice-junction fragment observations.
+    pub cis_alt_jnc: FxHashMap<(u64, u8, SpliceJncKey), CisAltObs>,
+    /// Soft-clip consensus clusters (`>= 15 bp` clips) for long ITD (`24–180 bp`) & `±20 bp` splice-flank rescue.
+    pub clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
+    /// Exact overlap-deduplicated REF/ALT counts for every `.lann` fingerprint SNP (`len == num_fp_snps`).
+    pub fp_counts: Vec<TrackedSiteCounts>,
+    /// Deterministic unmapped-read microbial, viral, and cross-species contamination hits.
+    pub microbial: MicrobialAccum,
+    /// Deterministic unmapped-read discordant spanning & split-junction gene fusion evidence.
+    pub fusions: FusionAccum,
+    /// Reconstructed exact per-base total depths across all expressed genes.
+    pub depths: ReconstructedDepths,
+    /// Converged single-pass transcript & gene VBEM counts and TPMs.
+    pub vbem: VbemResult,
+}
+
+#[inline]
+pub const fn pack_genomic_key(lidx_chrom_id: u32, pos: u32) -> u64 {
+    ((lidx_chrom_id as u64) << 32) | (pos as u64)
+}
+
+#[inline]
+pub const fn unpack_genomic_key(key: u64) -> (u32, u32) {
+    ((key >> 32) as u32, key as u32)
+}
+
+/// Per-chunk worker accumulator merged deterministically in wave order.
+struct ChunkAccum {
+    total_reads: u64,
+    mapped_reads: u64,
+    variant_pass_reads: u64,
+    paralog_filtered_reads: u64,
+    decoy_filtered_reads: u64,
+    overlapping_gene_tie_reads: u64,
+    read_len_sum: u64,
+    fld: FragLenAccum,
+    ec_counts: FxHashMap<SmallVec<[u32; 4]>, f64>,
+    allele_obs: FxHashMap<u64, AlleleObs>,
+    indel_obs: FxHashMap<IndelKey, IndelObs>,
+    jnc_reach: FxHashMap<SpliceJncKey, JncReachHist>,
+    cis_alt_jnc: FxHashMap<(u64, u8, SpliceJncKey), CisAltObs>,
+    clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
+    fp_counts: Vec<TrackedSiteCounts>,
+    microbial: MicrobialAccum,
+    fusions: FusionAccum,
+}
+
+impl ChunkAccum {
+    fn new(num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
+        Self {
+            total_reads: 0,
+            mapped_reads: 0,
+            variant_pass_reads: 0,
+            paralog_filtered_reads: 0,
+            decoy_filtered_reads: 0,
+            overlapping_gene_tie_reads: 0,
+            read_len_sum: 0,
+            fld: FragLenAccum::default(),
+            ec_counts: FxHashMap::default(),
+            allele_obs: FxHashMap::default(),
+            indel_obs: FxHashMap::default(),
+            jnc_reach: FxHashMap::default(),
+            cis_alt_jnc: FxHashMap::default(),
+            clip_clusters: FxHashMap::default(),
+            fp_counts: vec![TrackedSiteCounts::default(); num_fp_snps],
+            microbial: MicrobialAccum::new(num_microbial_taxa),
+            fusions: FusionAccum::default(),
+        }
+    }
+
+    fn merge_from(&mut self, mut other: Self) {
+        self.total_reads += other.total_reads;
+        self.mapped_reads += other.mapped_reads;
+        self.variant_pass_reads += other.variant_pass_reads;
+        self.paralog_filtered_reads += other.paralog_filtered_reads;
+        self.decoy_filtered_reads += other.decoy_filtered_reads;
+        self.overlapping_gene_tie_reads += other.overlapping_gene_tie_reads;
+        self.read_len_sum += other.read_len_sum;
+        self.fld.merge_from(&other.fld);
+        if other.ec_counts.len() > self.ec_counts.len() {
+            std::mem::swap(&mut self.ec_counts, &mut other.ec_counts);
+        }
+        for (ec, cnt) in other.ec_counts {
+            *self.ec_counts.entry(ec).or_insert(0.0) += cnt;
+        }
+        if other.allele_obs.len() > self.allele_obs.len() {
+            std::mem::swap(&mut self.allele_obs, &mut other.allele_obs);
+        }
+        for (k, v) in other.allele_obs {
+            self.allele_obs
+                .entry(k)
+                .and_modify(|e| e.merge_from(&v))
+                .or_insert(v);
+        }
+        if other.indel_obs.len() > self.indel_obs.len() {
+            std::mem::swap(&mut self.indel_obs, &mut other.indel_obs);
+        }
+        for (k, v) in other.indel_obs {
+            self.indel_obs
+                .entry(k)
+                .and_modify(|e| e.merge_from(&v))
+                .or_insert(v);
+        }
+        if other.jnc_reach.len() > self.jnc_reach.len() {
+            std::mem::swap(&mut self.jnc_reach, &mut other.jnc_reach);
+        }
+        for (k, v) in other.jnc_reach {
+            self.jnc_reach
+                .entry(k)
+                .and_modify(|e| e.merge_from(&v))
+                .or_insert(v);
+        }
+        if other.cis_alt_jnc.len() > self.cis_alt_jnc.len() {
+            std::mem::swap(&mut self.cis_alt_jnc, &mut other.cis_alt_jnc);
+        }
+        for (k, v) in other.cis_alt_jnc {
+            self.cis_alt_jnc
+                .entry(k)
+                .and_modify(|e| e.merge_from(&v))
+                .or_insert(v);
+        }
+        if other.clip_clusters.len() > self.clip_clusters.len() {
+            std::mem::swap(&mut self.clip_clusters, &mut other.clip_clusters);
+        }
+        for (k, v) in other.clip_clusters {
+            self.clip_clusters
+                .entry(k)
+                .and_modify(|e| e.merge_from(&v))
+                .or_insert(v);
+        }
+        for (dst, src) in self.fp_counts.iter_mut().zip(other.fp_counts.iter()) {
+            dst.merge_from(src);
+        }
+        self.microbial.merge_from(other.microbial);
+        self.fusions.merge_from(other.fusions);
+    }
+}
+
+/// Deterministic parallel pairwise tree reduction of per-worker `ChunkAccum`s.
+fn reduce_chunk_accums(mut accs: Vec<ChunkAccum>) -> Option<ChunkAccum> {
+    if accs.is_empty() {
+        return None;
+    }
+    while accs.len() > 1 {
+        let mut pairs: Vec<(ChunkAccum, Option<ChunkAccum>)> =
+            Vec::with_capacity(accs.len().div_ceil(2));
+        let mut it = accs.into_iter();
+        while let Some(a) = it.next() {
+            pairs.push((a, it.next()));
+        }
+        accs = pairs
+            .into_par_iter()
+            .map(|(mut a, b_opt)| {
+                if let Some(b) = b_opt {
+                    a.merge_from(b);
+                }
+                a
+            })
+            .collect();
+    }
+    accs.pop()
+}
+
+/// Drain per-chunk soft-clip clusters into the persistent worker accumulator, preserving the exact
+/// per-chunk `MAX_CLIPS_PER_BREAKPOINT` voting cap before associative `ClipCluster::merge_from`.
+#[inline]
+fn flush_chunk_clips(
+    chunk_clips: &mut FxHashMap<ClipBreakKey, ClipCluster>,
+    dst: &mut FxHashMap<ClipBreakKey, ClipCluster>,
+) {
+    for (k, v) in chunk_clips.drain() {
+        dst.entry(k)
+            .and_modify(|e| e.merge_from(&v))
+            .or_insert(v);
+    }
+}
+
+/// Oriented read base + Phred quality (`Q = qual - 33`) view for a single aligned mate.
+struct OrientedRead<'a> {
+    seq: &'a [u8],
+    qual: &'a [u8],
+    is_rev: bool,
+}
+
+impl<'a> OrientedRead<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.seq.len()
+    }
+
+    #[inline]
+    fn base_and_q(&self, oriented_pos: usize) -> (u8, u8) {
+        let q_raw = if self.is_rev {
+            self.qual[self.qual.len() - 1 - oriented_pos]
+        } else {
+            self.qual[oriented_pos]
+        };
+        (self.seq[oriented_pos], q_raw.saturating_sub(33))
+    }
+
+    #[inline]
+    fn end_dist(&self, oriented_pos: usize) -> u32 {
+        let len = self.len();
+        oriented_pos.min(len.saturating_sub(1 + oriented_pos)) as u32
+    }
+}
+
+/// One ungapped CSG-aligned interval belonging to a mate.
+#[derive(Copy, Clone, Debug)]
+struct MateCsgSpan {
+    csg_start: u32,
+    csg_end: u32,
+    read_start: u32,
+    node_id: u16,
+    node_offset: u32,
+    mismatches: u32,
+}
+
+fn collect_ungapped_spans(
+    nodes: &[langur_core::index::NodeRecord],
+    aln: &ReadAlignment,
+    out: &mut SmallVec<[MateCsgSpan; 4]>,
+) {
+    out.clear();
+    let mut rpos = aln.soft_left;
+    for seg in &aln.segs {
+        if seg.indels == 0 && seg.ref_len == seg.read_len && seg.ref_len > 0 {
+            let nd = &nodes[seg.node_id as usize];
+            let csg_start = nd.gene_seq_offset + seg.node_offset;
+            out.push(MateCsgSpan {
+                csg_start,
+                csg_end: csg_start + seg.ref_len,
+                read_start: rpos,
+                node_id: seg.node_id,
+                node_offset: seg.node_offset,
+                mismatches: seg.mismatches,
+            });
+        }
+        rpos += seg.read_len;
+    }
+}
+
+#[inline]
+fn csg_to_genomic(
+    nd: &langur_core::index::NodeRecord,
+    node_off: u32,
+    is_pos_strand: bool,
+) -> u32 {
+    if is_pos_strand {
+        nd.genomic_coord + node_off
+    } else {
+        nd.genomic_coord + nd.len - 1 - node_off
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn record_obs_at_base(
+    chrom_id: u32,
+    genomic_pos: u32,
+    ref_canon: u8,
+    obs_canon: u8,
+    q: u8,
+    end_dist: u32,
+    is_fwd_orient: bool,
+    frag_hash: u32,
+    overlapping_gene_tie: bool,
+    allele_obs: &mut FxHashMap<u64, AlleleObs>,
+) {
+    if obs_canon == ref_canon {
+        return;
+    }
+    let Some(alt_2b) = encode_base_2bit(obs_canon) else {
+        return;
+    };
+    let key = pack_genomic_key(chrom_id, genomic_pos);
+    let entry = allele_obs.entry(key).or_insert_with(|| AlleleObs {
+        ref_base: ref_canon,
+        ..AlleleObs::default()
+    });
+    let b = alt_2b as usize;
+    entry.alt_cnt[b] = entry.alt_cnt[b].saturating_add(1);
+    if is_fwd_orient {
+        entry.alt_fwd[b] = entry.alt_fwd[b].saturating_add(1);
+    } else {
+        entry.alt_rev[b] = entry.alt_rev[b].saturating_add(1);
+    }
+    entry.alt_bq_sum[b] = entry.alt_bq_sum[b].saturating_add(q as u32);
+    entry.alt_end_dist_sum[b] = entry.alt_end_dist_sum[b].saturating_add(end_dist);
+    entry.alt_starts[b].record(frag_hash);
+    if overlapping_gene_tie {
+        entry.overlapping_gene_obs = entry.overlapping_gene_obs.saturating_add(1);
+    }
+}
+
+#[inline]
+fn record_tracked_site(
+    site: GeneTrackedSite,
+    obs_canon: u8,
+    is_fwd_orient: bool,
+    fp_counts: &mut [TrackedSiteCounts],
+) {
+    let slot = &mut fp_counts[site.fp_idx as usize];
+    if obs_canon == site.ref_base {
+        if is_fwd_orient {
+            slot.ref_fwd = slot.ref_fwd.saturating_add(1);
+        } else {
+            slot.ref_rev = slot.ref_rev.saturating_add(1);
+        }
+    } else if obs_canon == site.alt_base {
+        if is_fwd_orient {
+            slot.alt_fwd = slot.alt_fwd.saturating_add(1);
+        } else {
+            slot.alt_rev = slot.alt_rev.saturating_add(1);
+        }
+    } else {
+        slot.other_cnt = slot.other_cnt.saturating_add(1);
+    }
+}
+
+/// Process a single non-overlapping span `(csg_start..csg_end)` for depth, mismatches, and tracked sites.
+#[allow(clippy::too_many_arguments)]
+fn process_nonoverlap_span(
+    span: MateCsgSpan,
+    sub_start_rel: u32,
+    sub_end_rel: u32,
+    chrom_id: u32,
+    is_pos_strand: bool,
+    is_fwd_orient: bool,
+    nd: &langur_core::index::NodeRecord,
+    gene_seq: &[u8],
+    read: &OrientedRead<'_>,
+    tracked_sites: &[GeneTrackedSite],
+    diff: Option<&[AtomicI32]>,
+    min_bq: u8,
+    frag_hash: u32,
+    overlapping_gene_tie: bool,
+    acc: &mut ChunkAccum,
+) {
+    if sub_start_rel >= sub_end_rel {
+        return;
+    }
+    let csg_lo = (span.csg_start + sub_start_rel) as usize;
+    let csg_hi = (span.csg_start + sub_end_rel) as usize;
+
+    if let Some(d) = diff {
+        GeneDepthStore::add_interval(d, csg_lo, csg_hi);
+        // Notch any low-BQ bases so total coverage matches Q>=min_bq exactly.
+        let r0 = (span.read_start + sub_start_rel) as usize;
+        let len = (sub_end_rel - sub_start_rel) as usize;
+        for i in 0..len {
+            let (_, q) = read.base_and_q(r0 + i);
+            if q < min_bq {
+                GeneDepthStore::notch_single_base(d, csg_lo + i);
+            }
+        }
+    }
+
+    // Tracked .lann fingerprint SNPs inside [csg_lo..csg_hi) via O(log k) binary search
+    if !tracked_sites.is_empty() {
+        let mut ti = tracked_sites.partition_point(|s| (s.csg_off as usize) < csg_lo);
+        while ti < tracked_sites.len() && (tracked_sites[ti].csg_off as usize) < csg_hi {
+            let site = tracked_sites[ti];
+            let rel = (site.csg_off as usize) - csg_lo;
+            let rpos = (span.read_start + sub_start_rel) as usize + rel;
+            let (qb, q) = read.base_and_q(rpos);
+            if q >= min_bq {
+                let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+                record_tracked_site(site, obs_canon, is_fwd_orient, &mut acc.fp_counts);
+            }
+            ti += 1;
+        }
+    }
+
+    // Scan mismatches ONLY when this segment actually contains >= 1 mismatch!
+    if span.mismatches > 0 {
+        let r0 = (span.read_start + sub_start_rel) as usize;
+        let len = (sub_end_rel - sub_start_rel) as usize;
+        for i in 0..len {
+            let rb = gene_seq[csg_lo + i];
+            let (qb, q) = read.base_and_q(r0 + i);
+            if qb == rb || q < min_bq || qb == b'N' || rb == b'N' {
+                continue;
+            }
+            let node_off = span.node_offset + sub_start_rel + (i as u32);
+            let gpos = csg_to_genomic(nd, node_off, is_pos_strand);
+            let ref_canon = if is_pos_strand { rb } else { complement_base(rb) };
+            let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+            let end_dist = read.end_dist(r0 + i);
+            record_obs_at_base(
+                chrom_id,
+                gpos,
+                ref_canon,
+                obs_canon,
+                q,
+                end_dist,
+                is_fwd_orient,
+                frag_hash,
+                overlapping_gene_tie,
+                &mut acc.allele_obs,
+            );
+        }
+    }
+}
+
+/// Record an overlap-deduplicated paired-end alignment into `GeneDepthStore` and `ChunkAccum`.
+#[allow(clippy::too_many_arguments)]
+fn record_paired_pileup(
+    idx: &MmapIndex,
+    tracked: &TrackedSiteIndex,
+    depths: &GeneDepthStore,
+    pa: &PairedAlignment,
+    overlapping_gene_tie: bool,
+    r1_raw: &[u8],
+    r1_qual: &[u8],
+    r2_raw: &[u8],
+    r2_qual: &[u8],
+    min_bq: u8,
+    min_overlap_diff_q: u8,
+    acc: &mut ChunkAccum,
+    buf_5p: &mut Vec<u8>,
+    buf_3p: &mut Vec<u8>,
+) {
+    let gene_id = pa.gene_id;
+    let g = &idx.genes()[gene_id as usize];
+    let chrom_id = g.chrom_id;
+    let is_pos_strand = g.is_pos_strand();
+    let nodes = idx.gene_nodes(gene_id);
+    let gene_seq = idx.gene_seq(gene_id);
+    let tracked_sites = tracked.gene_sites(gene_id);
+    let diff = depths.get_or_alloc_diff(gene_id);
+
+    // Orient mate_5p and mate_3p sequences to the gene's 5'->3' CSG strand
+    let (raw_5p, qual_5p, raw_3p, qual_3p) = if pa.r1_is_5p {
+        (r1_raw, r1_qual, r2_raw, r2_qual)
+    } else {
+        (r2_raw, r2_qual, r1_raw, r1_qual)
+    };
+
+    let seq_5p: &[u8] = if pa.mate_5p.read_is_sense {
+        if is_clean_upper_acgt(raw_5p) {
+            raw_5p
+        } else {
+            buf_5p.clear();
+            append_normalized(raw_5p, buf_5p);
+            buf_5p
+        }
+    } else {
+        buf_5p.clear();
+        append_revcomp_normalized(raw_5p, buf_5p);
+        buf_5p
+    };
+    let seq_3p: &[u8] = if pa.mate_3p.read_is_sense {
+        if is_clean_upper_acgt(raw_3p) {
+            raw_3p
+        } else {
+            buf_3p.clear();
+            append_normalized(raw_3p, buf_3p);
+            buf_3p
+        }
+    } else {
+        buf_3p.clear();
+        append_revcomp_normalized(raw_3p, buf_3p);
+        buf_3p
+    };
+
+    let or_5p = OrientedRead {
+        seq: seq_5p,
+        qual: qual_5p,
+        is_rev: !pa.mate_5p.read_is_sense,
+    };
+    let or_3p = OrientedRead {
+        seq: seq_3p,
+        qual: qual_3p,
+        is_rev: !pa.mate_3p.read_is_sense,
+    };
+
+    // Orientation bit: F1R2 on genomic '+' = r1_is_5p ^ !is_pos_strand
+    let is_fwd_orient = pa.r1_is_5p == is_pos_strand;
+
+    let mut spans_5p: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
+    let mut spans_3p: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
+    collect_ungapped_spans(nodes, &pa.mate_5p, &mut spans_5p);
+    collect_ungapped_spans(nodes, &pa.mate_3p, &mut spans_3p);
+    if spans_5p.is_empty() && spans_3p.is_empty() {
+        return;
+    }
+
+    // Fragment coordinate fingerprint for PCR-stack detection
+    let start_coord = spans_5p
+        .first()
+        .or_else(|| spans_3p.first())
+        .map(|s| s.csg_start)
+        .unwrap_or(0);
+    let end_coord = spans_3p
+        .last()
+        .or_else(|| spans_5p.last())
+        .map(|s| s.csg_end)
+        .unwrap_or(0);
+    let frag_hash = start_coord
+        .wrapping_mul(0x9E37_79B1)
+        ^ end_coord.rotate_left(16);
+
+    // Fast path: non-overlapping mates (max(5p) <= min(3p) or max(3p) <= min(5p))
+    let mates_overlap = !spans_5p.is_empty()
+        && !spans_3p.is_empty()
+        && spans_5p.last().unwrap().csg_end > spans_3p.first().unwrap().csg_start
+        && spans_3p.last().unwrap().csg_end > spans_5p.first().unwrap().csg_start;
+
+    if !mates_overlap {
+        for &sp in &spans_5p {
+            let nd = &nodes[sp.node_id as usize];
+            process_nonoverlap_span(
+                sp,
+                0,
+                sp.csg_end - sp.csg_start,
+                chrom_id,
+                is_pos_strand,
+                is_fwd_orient,
+                nd,
+                gene_seq,
+                &or_5p,
+                tracked_sites,
+                diff,
+                min_bq,
+                frag_hash,
+                overlapping_gene_tie,
+                acc,
+            );
+        }
+        for &sp in &spans_3p {
+            let nd = &nodes[sp.node_id as usize];
+            process_nonoverlap_span(
+                sp,
+                0,
+                sp.csg_end - sp.csg_start,
+                chrom_id,
+                is_pos_strand,
+                is_fwd_orient,
+                nd,
+                gene_seq,
+                &or_3p,
+                tracked_sites,
+                diff,
+                min_bq,
+                frag_hash,
+                overlapping_gene_tie,
+                acc,
+            );
+        }
+        return;
+    }
+
+    // Overlapping mates: two-pointer sweep over sorted CSG spans so every overlapping base
+    // is deduplicated ONCE with exact quality merging (`max(Q1, Q2)` on agree; `|Q1 - Q2|` on disagree).
+    let mut i5 = 0usize;
+    let mut i3 = 0usize;
+    let mut cur5 = spans_5p[0].csg_start;
+    let mut cur3 = spans_3p[0].csg_start;
+
+    while i5 < spans_5p.len() || i3 < spans_3p.len() {
+        let has5 = i5 < spans_5p.len();
+        let has3 = i3 < spans_3p.len();
+
+        if has5 && (!has3 || spans_5p[i5].csg_end <= cur3) {
+            let sp = spans_5p[i5];
+            let nd = &nodes[sp.node_id as usize];
+            process_nonoverlap_span(
+                sp,
+                cur5 - sp.csg_start,
+                sp.csg_end - sp.csg_start,
+                chrom_id,
+                is_pos_strand,
+                is_fwd_orient,
+                nd,
+                gene_seq,
+                &or_5p,
+                tracked_sites,
+                diff,
+                min_bq,
+                frag_hash,
+                overlapping_gene_tie,
+                acc,
+            );
+            i5 += 1;
+            if i5 < spans_5p.len() {
+                cur5 = spans_5p[i5].csg_start;
+            }
+        } else if has3 && (!has5 || spans_3p[i3].csg_end <= cur5) {
+            let sp = spans_3p[i3];
+            let nd = &nodes[sp.node_id as usize];
+            process_nonoverlap_span(
+                sp,
+                cur3 - sp.csg_start,
+                sp.csg_end - sp.csg_start,
+                chrom_id,
+                is_pos_strand,
+                is_fwd_orient,
+                nd,
+                gene_seq,
+                &or_3p,
+                tracked_sites,
+                diff,
+                min_bq,
+                frag_hash,
+                overlapping_gene_tie,
+                acc,
+            );
+            i3 += 1;
+            if i3 < spans_3p.len() {
+                cur3 = spans_3p[i3].csg_start;
+            }
+        } else if cur5 < cur3 {
+            let sp = spans_5p[i5];
+            let nd = &nodes[sp.node_id as usize];
+            process_nonoverlap_span(
+                sp,
+                cur5 - sp.csg_start,
+                cur3 - sp.csg_start,
+                chrom_id,
+                is_pos_strand,
+                is_fwd_orient,
+                nd,
+                gene_seq,
+                &or_5p,
+                tracked_sites,
+                diff,
+                min_bq,
+                frag_hash,
+                overlapping_gene_tie,
+                acc,
+            );
+            cur5 = cur3;
+        } else if cur3 < cur5 {
+            let sp = spans_3p[i3];
+            let nd = &nodes[sp.node_id as usize];
+            process_nonoverlap_span(
+                sp,
+                cur3 - sp.csg_start,
+                cur5 - sp.csg_start,
+                chrom_id,
+                is_pos_strand,
+                is_fwd_orient,
+                nd,
+                gene_seq,
+                &or_3p,
+                tracked_sites,
+                diff,
+                min_bq,
+                frag_hash,
+                overlapping_gene_tie,
+                acc,
+            );
+            cur3 = cur5;
+        } else {
+            // Exact overlap region `[ov_lo .. ov_hi)` where `cur5 == cur3`!
+            let sp5 = spans_5p[i5];
+            let sp3 = spans_3p[i3];
+            let ov_lo = cur5;
+            let ov_hi = sp5.csg_end.min(sp3.csg_end);
+            let nd = &nodes[sp5.node_id as usize];
+
+            if let Some(d) = diff {
+                GeneDepthStore::add_interval(d, ov_lo as usize, ov_hi as usize);
+            }
+
+            let mut ti = if !tracked_sites.is_empty() {
+                tracked_sites.partition_point(|s| s.csg_off < ov_lo)
+            } else {
+                0
+            };
+
+            let ov_len = (ov_hi - ov_lo) as usize;
+            let r5_base = (sp5.read_start + (ov_lo - sp5.csg_start)) as usize;
+            let r3_base = (sp3.read_start + (ov_lo - sp3.csg_start)) as usize;
+            let check_mm = sp5.mismatches > 0 || sp3.mismatches > 0;
+
+            for k in 0..ov_len {
+                let csg_pos = (ov_lo as usize) + k;
+                let (b1, q1) = or_5p.base_and_q(r5_base + k);
+                let (b2, q2) = or_3p.base_and_q(r3_base + k);
+
+                let merged: Option<(u8, u8, u32)> = if b1 == b2 {
+                    let q_eff = q1.max(q2);
+                    if q_eff >= min_bq {
+                        let ed = or_5p.end_dist(r5_base + k).max(or_3p.end_dist(r3_base + k));
+                        Some((b1, q_eff, ed))
+                    } else {
+                        None
+                    }
+                } else {
+                    let q_diff = q1.abs_diff(q2);
+                    if q_diff >= min_overlap_diff_q && q_diff >= min_bq {
+                        if q1 > q2 {
+                            Some((b1, q_diff, or_5p.end_dist(r5_base + k)))
+                        } else {
+                            Some((b2, q_diff, or_3p.end_dist(r3_base + k)))
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                let Some((qb, q_eff, end_dist)) = merged else {
+                    if let Some(d) = diff {
+                        GeneDepthStore::notch_single_base(d, csg_pos);
+                    }
+                    continue;
+                };
+
+                while ti < tracked_sites.len() && (tracked_sites[ti].csg_off as usize) < csg_pos {
+                    ti += 1;
+                }
+                while ti < tracked_sites.len() && (tracked_sites[ti].csg_off as usize) == csg_pos {
+                    let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+                    record_tracked_site(tracked_sites[ti], obs_canon, is_fwd_orient, &mut acc.fp_counts);
+                    ti += 1;
+                }
+
+                if check_mm {
+                    let rb = gene_seq[csg_pos];
+                    if qb != rb && qb != b'N' && rb != b'N' {
+                        let node_off = sp5.node_offset + (ov_lo - sp5.csg_start) + (k as u32);
+                        let gpos = csg_to_genomic(nd, node_off, is_pos_strand);
+                        let ref_canon = if is_pos_strand { rb } else { complement_base(rb) };
+                        let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+                        record_obs_at_base(
+                            chrom_id,
+                            gpos,
+                            ref_canon,
+                            obs_canon,
+                            q_eff,
+                            end_dist,
+                            is_fwd_orient,
+                            frag_hash,
+                            overlapping_gene_tie,
+                            &mut acc.allele_obs,
+                        );
+                    }
+                }
+            }
+
+            cur5 = ov_hi;
+            cur3 = ov_hi;
+            if cur5 >= sp5.csg_end {
+                i5 += 1;
+                if i5 < spans_5p.len() {
+                    cur5 = spans_5p[i5].csg_start;
+                }
+            }
+            if cur3 >= sp3.csg_end {
+                i3 += 1;
+                if i3 < spans_3p.len() {
+                    cur3 = spans_3p[i3].csg_start;
+                }
+            }
+        }
+    }
+}
+
+/// Record a single-end alignment into `GeneDepthStore` and `ChunkAccum`.
+#[allow(clippy::too_many_arguments)]
+fn record_single_pileup(
+    idx: &MmapIndex,
+    tracked: &TrackedSiteIndex,
+    depths: &GeneDepthStore,
+    aln: &ReadAlignment,
+    overlapping_gene_tie: bool,
+    raw_seq: &[u8],
+    raw_qual: &[u8],
+    min_bq: u8,
+    acc: &mut ChunkAccum,
+    buf: &mut Vec<u8>,
+) {
+    let gene_id = aln.gene_id;
+    let g = &idx.genes()[gene_id as usize];
+    let chrom_id = g.chrom_id;
+    let is_pos_strand = g.is_pos_strand();
+    let nodes = idx.gene_nodes(gene_id);
+    let gene_seq = idx.gene_seq(gene_id);
+    let tracked_sites = tracked.gene_sites(gene_id);
+    let diff = depths.get_or_alloc_diff(gene_id);
+
+    let seq: &[u8] = if aln.read_is_sense {
+        if is_clean_upper_acgt(raw_seq) {
+            raw_seq
+        } else {
+            buf.clear();
+            append_normalized(raw_seq, buf);
+            buf
+        }
+    } else {
+        buf.clear();
+        append_revcomp_normalized(raw_seq, buf);
+        buf
+    };
+
+    let or = OrientedRead {
+        seq,
+        qual: raw_qual,
+        is_rev: !aln.read_is_sense,
+    };
+    let is_fwd_orient = aln.read_is_sense == is_pos_strand;
+
+    let mut spans: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
+    collect_ungapped_spans(nodes, aln, &mut spans);
+    if spans.is_empty() {
+        return;
+    }
+
+    let frag_hash = spans[0].csg_start.wrapping_mul(0x9E37_79B1)
+        ^ spans.last().unwrap().csg_end.rotate_left(16);
+
+    for &sp in &spans {
+        let nd = &nodes[sp.node_id as usize];
+        process_nonoverlap_span(
+            sp,
+            0,
+            sp.csg_end - sp.csg_start,
+            chrom_id,
+            is_pos_strand,
+            is_fwd_orient,
+            nd,
+            gene_seq,
+            &or,
+            tracked_sites,
+            diff,
+            min_bq,
+            frag_hash,
+            overlapping_gene_tie,
+            acc,
+        );
+    }
+}
+
+fn classify_auto_strand(n_sense: u64, n_anti: u64) -> StrandMode {
+    let tot = n_sense + n_anti;
+    if tot < 20 {
+        return StrandMode::Unstranded;
+    }
+    let frac = (n_sense as f64) / (tot as f64);
+    if frac >= 0.85 {
+        StrandMode::ForwardFR
+    } else if frac <= 0.15 {
+        StrandMode::ReverseRF
+    } else {
+        StrandMode::Unstranded
+    }
+}
+
+fn probe_strand_paired(
+    idx: &MmapIndex,
+    wave: &[(QualFastqChunk, QualFastqChunk)],
+    base_cfg: &AlignConfig,
+) -> StrandMode {
+    let mut probe_cfg = base_cfg.clone();
+    probe_cfg.strand_mode = StrandMode::Unstranded;
+    let mut rem = 50_000usize;
+    let mut budgets = Vec::with_capacity(wave.len());
+    for (c1, _) in wave {
+        let take = c1.len().min(rem);
+        budgets.push(take);
+        rem -= take;
+    }
+    let counts: Vec<(u64, u64)> = wave
+        .par_iter()
+        .zip(budgets.par_iter())
+        .map_init(
+            || AlignScratch::new(&probe_cfg),
+            |scratch, ((c1, c2), &take)| {
+                let mut ns = 0u64;
+                let mut na = 0u64;
+                for i in 0..take {
+                    if let PairedAlignOutcome::Mapped(pairs) =
+                        align_paired_reads(idx, c1.seq(i), c2.seq(i), &probe_cfg, scratch)
+                    {
+                        if pairs.len() == 1 {
+                            let p = &pairs[0];
+                            let r1_sense = if probe_cfg.pair_is_rc {
+                                p.r1_is_5p
+                            } else {
+                                p.mate_5p.read_is_sense
+                            };
+                            if r1_sense {
+                                ns += 1;
+                            } else {
+                                na += 1;
+                            }
+                        }
+                    }
+                }
+                (ns, na)
+            },
+        )
+        .collect();
+    let (mut ts, mut ta) = (0u64, 0u64);
+    for (s, a) in counts {
+        ts += s;
+        ta += a;
+    }
+    classify_auto_strand(ts, ta)
+}
+
+fn probe_strand_single(
+    idx: &MmapIndex,
+    wave: &[QualFastqChunk],
+    base_cfg: &AlignConfig,
+) -> StrandMode {
+    let mut probe_cfg = base_cfg.clone();
+    probe_cfg.strand_mode = StrandMode::Unstranded;
+    let mut rem = 50_000usize;
+    let mut budgets = Vec::with_capacity(wave.len());
+    for c in wave {
+        let take = c.len().min(rem);
+        budgets.push(take);
+        rem -= take;
+    }
+    let counts: Vec<(u64, u64)> = wave
+        .par_iter()
+        .zip(budgets.par_iter())
+        .map_init(
+            || AlignScratch::new(&probe_cfg),
+            |scratch, (c, &take)| {
+                let mut ns = 0u64;
+                let mut na = 0u64;
+                for i in 0..take {
+                    if let SingleAlignOutcome::Mapped(alns) =
+                        align_single_read(idx, c.seq(i), &probe_cfg, scratch)
+                    {
+                        if alns.len() == 1 {
+                            if alns[0].read_is_sense {
+                                ns += 1;
+                            } else {
+                                na += 1;
+                            }
+                        }
+                    }
+                }
+                (ns, na)
+            },
+        )
+        .collect();
+    let (mut ts, mut ta) = (0u64, 0u64);
+    for (s, a) in counts {
+        ts += s;
+        ta += a;
+    }
+    classify_auto_strand(ts, ta)
+}
+
+fn record_paired_ec(pairs: &[PairedAlignment], acc: &mut ChunkAccum) {
+    if pairs.len() == 1 {
+        let p = &pairs[0];
+        if let Some(fl) = p.frag_len {
+            acc.fld.record(fl);
+        }
+        if !p.compat_txs.is_empty() {
+            *acc.ec_counts.entry(p.compat_txs.clone()).or_insert(0.0) += 1.0;
+        }
+    } else {
+        let mut union_txs: SmallVec<[u32; 4]> = SmallVec::new();
+        let mut all_anno = true;
+        for p in pairs {
+            if p.compat_txs.is_empty() {
+                all_anno = false;
+            } else {
+                union_txs.extend_from_slice(&p.compat_txs);
+            }
+        }
+        if all_anno && !union_txs.is_empty() {
+            union_txs.sort_unstable();
+            union_txs.dedup();
+            *acc.ec_counts.entry(union_txs).or_insert(0.0) += 1.0;
+        }
+    }
+}
+
+fn record_single_ec(idx: &MmapIndex, alns: &[ReadAlignment], acc: &mut ChunkAccum) {
+    if alns.len() == 1 {
+        let compat = compatible_txs_for_single(idx, &alns[0]);
+        if !compat.is_empty() {
+            *acc.ec_counts.entry(compat).or_insert(0.0) += 1.0;
+        }
+    } else {
+        let mut union_txs: SmallVec<[u32; 4]> = SmallVec::new();
+        let mut all_anno = true;
+        for a in alns {
+            let txs = compatible_txs_for_single(idx, a);
+            if txs.is_empty() {
+                all_anno = false;
+            } else {
+                union_txs.extend_from_slice(&txs);
+            }
+        }
+        if all_anno && !union_txs.is_empty() {
+            union_txs.sort_unstable();
+            union_txs.dedup();
+            *acc.ec_counts.entry(union_txs).or_insert(0.0) += 1.0;
+        }
+    }
+}
+
+#[inline]
+fn nodes_contiguous_cis(
+    prev: &langur_core::index::NodeRecord,
+    next: &langur_core::index::NodeRecord,
+    is_pos: bool,
+) -> bool {
+    if is_pos {
+        prev.genomic_coord + prev.len == next.genomic_coord
+    } else {
+        next.genomic_coord + next.len == prev.genomic_coord
+    }
+}
+
+/// Record per-junction fragment reach histograms AND cis-phased ALT allele × splice-junction
+/// observations directly from an aligned PE pair (runs only when at least one mate is spliced!).
+#[allow(clippy::too_many_arguments)]
+fn record_cis_junctions_for_pair(
+    idx: &MmapIndex,
+    pa: &PairedAlignment,
+    r1_raw: &[u8],
+    r1_qual: &[u8],
+    r2_raw: &[u8],
+    r2_qual: &[u8],
+    min_bq: u8,
+    acc: &mut ChunkAccum,
+    buf_5p: &mut Vec<u8>,
+    buf_3p: &mut Vec<u8>,
+) {
+    if pa.mate_5p.segs.len() < 2 && pa.mate_3p.segs.len() < 2 {
+        return;
+    }
+    let gene_id = pa.gene_id;
+    let g = &idx.genes()[gene_id as usize];
+    let chrom_id = g.chrom_id;
+    let is_pos = g.is_pos_strand();
+    let nodes = idx.gene_nodes(gene_id);
+
+    // Collect distinct non-contiguous splice junctions traversed by this fragment
+    let mut jncs: SmallVec<[SpliceJncKey; 4]> = SmallVec::new();
+    for aln in [&pa.mate_5p, &pa.mate_3p] {
+        for w in aln.segs.windows(2) {
+            let s = w[0].node_id;
+            let d = w[1].node_id;
+            if s < d && !nodes_contiguous_cis(&nodes[s as usize], &nodes[d as usize], is_pos) {
+                let jk = SpliceJncKey {
+                    gene_id,
+                    src_node: s,
+                    dst_node: d,
+                };
+                if !jncs.contains(&jk) {
+                    jncs.push(jk);
+                }
+            }
+        }
+    }
+    if jncs.is_empty() {
+        return;
+    }
+
+    // Fragment CSG bounds for distance-binned junction reach histograms
+    let frag_csg_min = {
+        let s5 = &pa.mate_5p.segs[0];
+        let s3 = &pa.mate_3p.segs[0];
+        let c5 = nodes[s5.node_id as usize].gene_seq_offset + s5.node_offset;
+        let c3 = nodes[s3.node_id as usize].gene_seq_offset + s3.node_offset;
+        c5.min(c3)
+    };
+    let frag_csg_max = {
+        let s5 = pa.mate_5p.segs.last().unwrap();
+        let s3 = pa.mate_3p.segs.last().unwrap();
+        let c5 = nodes[s5.node_id as usize].gene_seq_offset + s5.node_offset + s5.ref_len;
+        let c3 = nodes[s3.node_id as usize].gene_seq_offset + s3.node_offset + s3.ref_len;
+        c5.max(c3)
+    };
+
+    for &jk in &jncs {
+        let src_nd = &nodes[jk.src_node as usize];
+        let dst_nd = &nodes[jk.dst_node as usize];
+        let src_end = src_nd.gene_seq_offset + src_nd.len;
+        let dst_start = dst_nd.gene_seq_offset;
+        let left_bp = src_end.saturating_sub(frag_csg_min);
+        let right_bp = frag_csg_max.saturating_sub(dst_start);
+        acc.jnc_reach
+            .entry(jk)
+            .or_default()
+            .record_reach(left_bp, right_bp);
+    }
+
+    // Fast exit: only ~2-3% of spliced pairs also carry a mismatch on the fragment!
+    if pa.mate_5p.total_mismatches() == 0 && pa.mate_3p.total_mismatches() == 0 {
+        return;
+    }
+
+    let gene_seq = idx.gene_seq(gene_id);
+    let frag_hash = frag_csg_min.wrapping_mul(0x9E37_79B1) ^ frag_csg_max.rotate_left(16);
+    let (raw_5p, qual_5p, raw_3p, qual_3p) = if pa.r1_is_5p {
+        (r1_raw, r1_qual, r2_raw, r2_qual)
+    } else {
+        (r2_raw, r2_qual, r1_raw, r1_qual)
+    };
+
+    let mut seen_vars: SmallVec<[(u64, u8, u32); 4]> = SmallVec::new(); // (gkey, alt_2b, csg_pos)
+
+    for (aln, raw_s, raw_q, buf) in [
+        (&pa.mate_5p, raw_5p, qual_5p, buf_5p),
+        (&pa.mate_3p, raw_3p, qual_3p, buf_3p),
+    ] {
+        if aln.total_mismatches() == 0 {
+            continue;
+        }
+        let seq: &[u8] = if aln.read_is_sense {
+            if is_clean_upper_acgt(raw_s) {
+                raw_s
+            } else {
+                buf.clear();
+                append_normalized(raw_s, buf);
+                buf
+            }
+        } else {
+            buf.clear();
+            append_revcomp_normalized(raw_s, buf);
+            buf
+        };
+        let or = OrientedRead {
+            seq,
+            qual: raw_q,
+            is_rev: !aln.read_is_sense,
+        };
+        let mut rpos = aln.soft_left as usize;
+        for seg in &aln.segs {
+            if seg.indels == 0 && seg.ref_len == seg.read_len && seg.mismatches > 0 {
+                let nd = &nodes[seg.node_id as usize];
+                let csg0 = (nd.gene_seq_offset + seg.node_offset) as usize;
+                for i in 0..(seg.ref_len as usize) {
+                    let rb = gene_seq[csg0 + i];
+                    let (qb, q) = or.base_and_q(rpos + i);
+                    if qb == rb || q < min_bq || qb == b'N' || rb == b'N' {
+                        continue;
+                    }
+                    let ref_canon = if is_pos { rb } else { complement_base(rb) };
+                    let obs_canon = if is_pos { qb } else { complement_base(qb) };
+                    let Some(alt_2b) = encode_base_2bit(obs_canon) else {
+                        continue;
+                    };
+                    let gpos = csg_to_genomic(nd, seg.node_offset + (i as u32), is_pos);
+                    let gkey = pack_genomic_key(chrom_id, gpos);
+                    let csg_pos = (csg0 + i) as u32;
+                    if !seen_vars.iter().any(|&(k, a, _)| k == gkey && a == alt_2b) {
+                        seen_vars.push((gkey, alt_2b, csg_pos));
+                        for &jk in &jncs {
+                            let src_nd = &nodes[jk.src_node as usize];
+                            let dst_nd = &nodes[jk.dst_node as usize];
+                            let src_end = src_nd.gene_seq_offset + src_nd.len;
+                            let dst_start = dst_nd.gene_seq_offset;
+                            let signed_dist: i16 = if csg_pos < src_end {
+                                -((src_end - csg_pos).min(300) as i16)
+                            } else if csg_pos >= dst_start {
+                                (csg_pos - dst_start).min(300) as i16
+                            } else {
+                                continue;
+                            };
+                            let entry = acc
+                                .cis_alt_jnc
+                                .entry((gkey, alt_2b, jk))
+                                .or_insert_with(|| CisAltObs {
+                                    raw_frags: 0,
+                                    unique_frags: UniqueStartTracker::default(),
+                                    signed_dist,
+                                    ref_base: ref_canon,
+                                });
+                            entry.raw_frags = entry.raw_frags.saturating_add(1);
+                            entry.unique_frags.record(frag_hash);
+                        }
+                    }
+                }
+            }
+            rpos += seg.read_len as usize;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_cis_junctions_for_single(
+    idx: &MmapIndex,
+    aln: &ReadAlignment,
+    raw_s: &[u8],
+    raw_q: &[u8],
+    min_bq: u8,
+    acc: &mut ChunkAccum,
+    buf: &mut Vec<u8>,
+) {
+    if aln.segs.len() < 2 {
+        return;
+    }
+    let gene_id = aln.gene_id;
+    let g = &idx.genes()[gene_id as usize];
+    let chrom_id = g.chrom_id;
+    let is_pos = g.is_pos_strand();
+    let nodes = idx.gene_nodes(gene_id);
+
+    let mut jncs: SmallVec<[SpliceJncKey; 4]> = SmallVec::new();
+    for w in aln.segs.windows(2) {
+        let s = w[0].node_id;
+        let d = w[1].node_id;
+        if s < d && !nodes_contiguous_cis(&nodes[s as usize], &nodes[d as usize], is_pos) {
+            let jk = SpliceJncKey {
+                gene_id,
+                src_node: s,
+                dst_node: d,
+            };
+            if !jncs.contains(&jk) {
+                jncs.push(jk);
+            }
+        }
+    }
+    if jncs.is_empty() {
+        return;
+    }
+
+    let first = &aln.segs[0];
+    let last = aln.segs.last().unwrap();
+    let frag_csg_min = nodes[first.node_id as usize].gene_seq_offset + first.node_offset;
+    let frag_csg_max = nodes[last.node_id as usize].gene_seq_offset + last.node_offset + last.ref_len;
+
+    for &jk in &jncs {
+        let src_nd = &nodes[jk.src_node as usize];
+        let dst_nd = &nodes[jk.dst_node as usize];
+        let left_bp = (src_nd.gene_seq_offset + src_nd.len).saturating_sub(frag_csg_min);
+        let right_bp = frag_csg_max.saturating_sub(dst_nd.gene_seq_offset);
+        acc.jnc_reach
+            .entry(jk)
+            .or_default()
+            .record_reach(left_bp, right_bp);
+    }
+
+    if aln.total_mismatches() == 0 {
+        return;
+    }
+
+    let gene_seq = idx.gene_seq(gene_id);
+    let frag_hash = frag_csg_min.wrapping_mul(0x9E37_79B1) ^ frag_csg_max.rotate_left(16);
+    let seq: &[u8] = if aln.read_is_sense {
+        if is_clean_upper_acgt(raw_s) {
+            raw_s
+        } else {
+            buf.clear();
+            append_normalized(raw_s, buf);
+            buf
+        }
+    } else {
+        buf.clear();
+        append_revcomp_normalized(raw_s, buf);
+        buf
+    };
+    let or = OrientedRead {
+        seq,
+        qual: raw_q,
+        is_rev: !aln.read_is_sense,
+    };
+    let mut rpos = aln.soft_left as usize;
+    for seg in &aln.segs {
+        if seg.indels == 0 && seg.ref_len == seg.read_len && seg.mismatches > 0 {
+            let nd = &nodes[seg.node_id as usize];
+            let csg0 = (nd.gene_seq_offset + seg.node_offset) as usize;
+            for i in 0..(seg.ref_len as usize) {
+                let rb = gene_seq[csg0 + i];
+                let (qb, q) = or.base_and_q(rpos + i);
+                if qb == rb || q < min_bq || qb == b'N' || rb == b'N' {
+                    continue;
+                }
+                let ref_canon = if is_pos { rb } else { complement_base(rb) };
+                let obs_canon = if is_pos { qb } else { complement_base(qb) };
+                let Some(alt_2b) = encode_base_2bit(obs_canon) else {
+                    continue;
+                };
+                let gpos = csg_to_genomic(nd, seg.node_offset + (i as u32), is_pos);
+                let gkey = pack_genomic_key(chrom_id, gpos);
+                let csg_pos = (csg0 + i) as u32;
+                for &jk in &jncs {
+                    let src_nd = &nodes[jk.src_node as usize];
+                    let dst_nd = &nodes[jk.dst_node as usize];
+                    let src_end = src_nd.gene_seq_offset + src_nd.len;
+                    let dst_start = dst_nd.gene_seq_offset;
+                    let signed_dist: i16 = if csg_pos < src_end {
+                        -((src_end - csg_pos).min(300) as i16)
+                    } else if csg_pos >= dst_start {
+                        (csg_pos - dst_start).min(300) as i16
+                    } else {
+                        continue;
+                    };
+                    let entry = acc
+                        .cis_alt_jnc
+                        .entry((gkey, alt_2b, jk))
+                        .or_insert_with(|| CisAltObs {
+                            raw_frags: 0,
+                            unique_frags: UniqueStartTracker::default(),
+                            signed_dist,
+                            ref_base: ref_canon,
+                        });
+                    entry.raw_frags = entry.raw_frags.saturating_add(1);
+                    entry.unique_frags.record(frag_hash);
+                }
+            }
+        }
+        rpos += seg.read_len as usize;
+    }
+}
+
+fn orient_seq_and_qual<'a>(
+    raw_seq: &'a [u8],
+    raw_qual: &'a [u8],
+    read_is_sense: bool,
+    seq_buf: &'a mut Vec<u8>,
+    qual_buf: &'a mut Vec<u8>,
+) -> (&'a [u8], &'a [u8]) {
+    if read_is_sense {
+        let s = if is_clean_upper_acgt(raw_seq) {
+            raw_seq
+        } else {
+            seq_buf.clear();
+            append_normalized(raw_seq, seq_buf);
+            seq_buf.as_slice()
+        };
+        (s, raw_qual)
+    } else {
+        seq_buf.clear();
+        append_revcomp_normalized(raw_seq, seq_buf);
+        qual_buf.clear();
+        qual_buf.extend(raw_qual.iter().rev().copied());
+        (seq_buf.as_slice(), qual_buf.as_slice())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_indel_hit(
+    key: IndelKey,
+    mean_bq: u8,
+    end_dist: u32,
+    homopolymer_len: u8,
+    is_fwd_orient: bool,
+    frag_hash: u32,
+    overlapping_gene_tie: bool,
+    min_bq: u8,
+    indel_obs: &mut FxHashMap<IndelKey, IndelObs>,
+) {
+    if mean_bq < min_bq {
+        return;
+    }
+    let entry = indel_obs.entry(key).or_default();
+    entry.alt_cnt = entry.alt_cnt.saturating_add(1);
+    if is_fwd_orient {
+        entry.alt_fwd = entry.alt_fwd.saturating_add(1);
+    } else {
+        entry.alt_rev = entry.alt_rev.saturating_add(1);
+    }
+    entry.alt_bq_sum = entry.alt_bq_sum.saturating_add(mean_bq as u32);
+    entry.alt_end_dist_sum = entry.alt_end_dist_sum.saturating_add(end_dist);
+    entry.alt_starts.record(frag_hash);
+    entry.homopolymer_len = entry.homopolymer_len.max(homopolymer_len);
+    if overlapping_gene_tie {
+        entry.overlapping_gene_obs = entry.overlapping_gene_obs.saturating_add(1);
+    }
+}
+
+/// Record clean `>= 15 bp` soft-clips from an aligned mate into `clip_clusters`
+/// for downstream long-ITD (`24–180 bp`) and `±20 bp` intronic splice-flank rescue.
+#[allow(clippy::too_many_arguments)]
+fn record_alignment_clips(
+    idx: &MmapIndex,
+    aln: &ReadAlignment,
+    oseq: &[u8],
+    oqual: &[u8],
+    is_fwd: bool,
+    frag_hash: u32,
+    min_bq: u8,
+    clip_clusters: &mut FxHashMap<ClipBreakKey, ClipCluster>,
+) {
+    let sl = aln.soft_left as usize;
+    let sr = aln.soft_right as usize;
+    if (sl < MIN_RESCUE_CLIP_LEN && sr < MIN_RESCUE_CLIP_LEN) || aln.segs.is_empty() {
+        return;
+    }
+    let nodes = idx.gene_nodes(aln.gene_id);
+
+    if sr >= MIN_RESCUE_CLIP_LEN && sr < oseq.len() {
+        let clip_s = oseq.len() - sr;
+        let q_slice = &oqual[clip_s..];
+        let q_sum: u32 = q_slice.iter().map(|&q| q.saturating_sub(33) as u32).sum();
+        let mean_q = (q_sum / (q_slice.len().max(1) as u32)) as u8;
+        if mean_q >= min_bq {
+            let last = aln.segs.last().unwrap();
+            let nd = &nodes[last.node_id as usize];
+            let csg_break = nd.gene_seq_offset + last.node_offset + last.ref_len;
+            let key = ClipBreakKey {
+                gene_id: aln.gene_id,
+                csg_pos: csg_break,
+                is_right_clip: true,
+            };
+            clip_clusters
+                .entry(key)
+                .or_default()
+                .record_outward_clip(&oseq[clip_s..], mean_q, is_fwd, frag_hash);
+        }
+    }
+
+    if sl >= MIN_RESCUE_CLIP_LEN && sl < oseq.len() {
+        let q_slice = &oqual[..sl];
+        let q_sum: u32 = q_slice.iter().map(|&q| q.saturating_sub(33) as u32).sum();
+        let mean_q = (q_sum / (q_slice.len().max(1) as u32)) as u8;
+        if mean_q >= min_bq {
+            let first = &aln.segs[0];
+            let nd = &nodes[first.node_id as usize];
+            let csg_break = nd.gene_seq_offset + first.node_offset;
+            let key = ClipBreakKey {
+                gene_id: aln.gene_id,
+                csg_pos: csg_break,
+                is_right_clip: false,
+            };
+            let take_n = sl.min(MAX_RESCUE_CLIP_LEN);
+            let mut rev_out = [0u8; MAX_RESCUE_CLIP_LEN];
+            for (d, slot) in rev_out.iter_mut().take(take_n).enumerate() {
+                *slot = oseq[sl - 1 - d];
+            }
+            clip_clusters
+                .entry(key)
+                .or_default()
+                .record_outward_clip(&rev_out[..take_n], mean_q, is_fwd, frag_hash);
+        }
+    }
+}
+
+/// Path A: Realign mapped paired-end mates that carry gapped segments or `>= 8 bp` soft-clips,
+/// deduplicating identical canonical indels across R1 and R2 on the same fragment.
+#[allow(clippy::too_many_arguments)]
+fn record_mapped_pair_indels(
+    idx: &MmapIndex,
+    pa: &PairedAlignment,
+    overlapping_gene_tie: bool,
+    r1_raw: &[u8],
+    r1_qual: &[u8],
+    r2_raw: &[u8],
+    r2_qual: &[u8],
+    cfg: &AlignConfig,
+    min_bq: u8,
+    acc: &mut ChunkAccum,
+    chunk_clips: &mut FxHashMap<ClipBreakKey, ClipCluster>,
+    indel_scratch: &mut IndelScratch,
+    seq_buf: &mut Vec<u8>,
+    qual_buf: &mut Vec<u8>,
+) {
+    let need_5p = alignment_needs_indel_realign(&pa.mate_5p);
+    let need_3p = alignment_needs_indel_realign(&pa.mate_3p);
+    if !need_5p && !need_3p {
+        return;
+    }
+    let gene_id = pa.gene_id;
+    let is_pos_strand = idx.genes()[gene_id as usize].is_pos_strand();
+    let is_fwd_orient = pa.r1_is_5p == is_pos_strand;
+    let frag_hash = pa
+        .mate_5p
+        .start_offset_in_first_node()
+        .wrapping_mul(0x9E37_79B1)
+        ^ pa.mate_3p.end_offset_in_last_node().rotate_left(16);
+
+    let (raw_5p, q_5p, raw_3p, q_3p) = if pa.r1_is_5p {
+        (r1_raw, r1_qual, r2_raw, r2_qual)
+    } else {
+        (r2_raw, r2_qual, r1_raw, r1_qual)
+    };
+
+    let mut seen_keys: SmallVec<[IndelKey; 2]> = SmallVec::new();
+
+    if need_5p {
+        let (oseq, oqual) =
+            orient_seq_and_qual(raw_5p, q_5p, pa.mate_5p.read_is_sense, seq_buf, qual_buf);
+        record_alignment_clips(
+            idx,
+            &pa.mate_5p,
+            oseq,
+            oqual,
+            is_fwd_orient,
+            frag_hash,
+            min_bq,
+            chunk_clips,
+        );
+        if let Some((nid, noff, rpos)) = anchor_from_alignment(&pa.mate_5p) {
+            if let Some((_, hits)) = realign_oriented_read_for_indels(
+                idx,
+                gene_id,
+                nid,
+                noff,
+                rpos,
+                oseq,
+                oqual,
+                cfg,
+                indel_scratch,
+            ) {
+                for h in hits {
+                    if !seen_keys.contains(&h.key) {
+                        seen_keys.push(h.key.clone());
+                        record_indel_hit(
+                            h.key,
+                            h.mean_bq,
+                            h.end_dist,
+                            h.homopolymer_len,
+                            is_fwd_orient,
+                            frag_hash,
+                            overlapping_gene_tie,
+                            min_bq,
+                            &mut acc.indel_obs,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if need_3p {
+        let (oseq, oqual) =
+            orient_seq_and_qual(raw_3p, q_3p, pa.mate_3p.read_is_sense, seq_buf, qual_buf);
+        record_alignment_clips(
+            idx,
+            &pa.mate_3p,
+            oseq,
+            oqual,
+            is_fwd_orient,
+            frag_hash,
+            min_bq,
+            chunk_clips,
+        );
+        if let Some((nid, noff, rpos)) = anchor_from_alignment(&pa.mate_3p) {
+            if let Some((_, hits)) = realign_oriented_read_for_indels(
+                idx,
+                gene_id,
+                nid,
+                noff,
+                rpos,
+                oseq,
+                oqual,
+                cfg,
+                indel_scratch,
+            ) {
+                for h in hits {
+                    if !seen_keys.contains(&h.key) {
+                        seen_keys.push(h.key.clone());
+                        record_indel_hit(
+                            h.key,
+                            h.mean_bq,
+                            h.end_dist,
+                            h.homopolymer_len,
+                            is_fwd_orient,
+                            frag_hash,
+                            overlapping_gene_tie,
+                            min_bq,
+                            &mut acc.indel_obs,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Path B: Rescue `Unmapped` PE pairs carrying mid-read `15-36 bp` indels (e.g., *EGFR* `E746_A750del`
+/// on 101 bp reads) using fresh `scratch.seed.gene_candidates` + `scratch.seed_r2.gene_candidates`.
+#[allow(clippy::too_many_arguments)]
+fn rescue_unmapped_pair_indels(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    scratch: &AlignScratch,
+    r1_raw: &[u8],
+    r1_qual: &[u8],
+    r2_raw: &[u8],
+    r2_qual: &[u8],
+    cfg: &AlignConfig,
+    min_bq: u8,
+    acc: &mut ChunkAccum,
+    chunk_clips: &mut FxHashMap<ClipBreakKey, ClipCluster>,
+    indel_scratch: &mut IndelScratch,
+    seq_buf: &mut Vec<u8>,
+    qual_buf: &mut Vec<u8>,
+) {
+    // Require a clear concordant gene candidate with >= 2 seed hits on at least one mate
+    let cands1 = &scratch.seed.gene_candidates;
+    let cands2 = &scratch.seed_r2.gene_candidates;
+    if cands1.is_empty() && cands2.is_empty() {
+        return;
+    }
+
+    type Anchor3 = (u16, u32, u32);
+    // Find best concordant `(gene_id, r1_sense)` across cands1 & cands2 (or strong unique single-mate >= 4 hits)
+    let mut chosen: Option<(u32, bool, Option<Anchor3>, Option<Anchor3>)> = None;
+
+    for c1 in cands1.iter().take(4) {
+        let gid = c1.gene_id();
+        let r1_sense = c1.read_is_sense();
+        let want_r2_sense = if cfg.pair_is_rc { !r1_sense } else { r1_sense };
+        if let Some(c2) = cands2
+            .iter()
+            .take(6)
+            .find(|c| c.gene_id() == gid && c.read_is_sense() == want_r2_sense)
+        {
+            if c1.hit_count() + c2.hit_count() >= 4 {
+                let a1 = scratch.seed.candidate_anchors(c1).find_map(|a| match a {
+                    GeneAnchor::CsgNode {
+                        node_id,
+                        node_offset,
+                        oriented_read_pos,
+                    } => Some((node_id, node_offset, oriented_read_pos)),
+                    GeneAnchor::AnnoJunction { .. } => None,
+                });
+                let a2 = scratch.seed_r2.candidate_anchors(c2).find_map(|a| match a {
+                    GeneAnchor::CsgNode {
+                        node_id,
+                        node_offset,
+                        oriented_read_pos,
+                    } => Some((node_id, node_offset, oriented_read_pos)),
+                    GeneAnchor::AnnoJunction { .. } => None,
+                });
+                if a1.is_some() || a2.is_some() {
+                    chosen = Some((gid, r1_sense, a1, a2));
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some((gene_id, r1_sense, anc1, anc2)) = chosen else {
+        return;
+    };
+    let g = &idx.genes()[gene_id as usize];
+    let node_base = g.node_offset as usize;
+    // Conservative pseudogene guard on Unmapped rescues: skip if anchor node touches a decoy
+    if let Some((nid, _, _)) = anc1 {
+        if decoy_mask.node_has_decoy[node_base + (nid as usize)] {
+            return;
+        }
+    }
+    if let Some((nid, _, _)) = anc2 {
+        if decoy_mask.node_has_decoy[node_base + (nid as usize)] {
+            return;
+        }
+    }
+
+    let is_pos_strand = g.is_pos_strand();
+    let is_fwd_orient = r1_sense == is_pos_strand;
+    let r2_sense = if cfg.pair_is_rc { !r1_sense } else { r1_sense };
+    let frag_hash = anc1.map(|a| a.1).unwrap_or(0).wrapping_mul(0x9E37_79B1)
+        ^ anc2.map(|a| a.1).unwrap_or(0).rotate_left(16);
+
+    let mut seen_keys: SmallVec<[IndelKey; 2]> = SmallVec::new();
+    let min_rescue_r1 = ((r1_raw.len() as f32) * (cfg.match_score as f32) * 0.68).floor() as i32;
+    let min_rescue_r2 = ((r2_raw.len() as f32) * (cfg.match_score as f32) * 0.68).floor() as i32;
+
+    if let Some((nid, noff, rpos)) = anc1 {
+        let (oseq, oqual) = orient_seq_and_qual(r1_raw, r1_qual, r1_sense, seq_buf, qual_buf);
+        let mut rescued_gotoh = false;
+        if let Some((sc, hits)) = realign_oriented_read_for_indels(
+            idx,
+            gene_id,
+            nid,
+            noff,
+            rpos,
+            oseq,
+            oqual,
+            cfg,
+            indel_scratch,
+        ) {
+            if sc >= min_rescue_r1 {
+                rescued_gotoh = true;
+                for h in hits {
+                    if !seen_keys.contains(&h.key) {
+                        seen_keys.push(h.key.clone());
+                        record_indel_hit(
+                            h.key,
+                            h.mean_bq,
+                            h.end_dist,
+                            h.homopolymer_len,
+                            is_fwd_orient,
+                            frag_hash,
+                            false,
+                            min_bq,
+                            &mut acc.indel_obs,
+                        );
+                    }
+                }
+            }
+        }
+        if !rescued_gotoh {
+            record_seeded_unmapped_clip(
+                idx,
+                gene_id,
+                nid,
+                noff,
+                rpos,
+                oseq,
+                oqual,
+                is_fwd_orient,
+                frag_hash,
+                min_bq,
+                chunk_clips,
+            );
+        }
+    }
+    if let Some((nid, noff, rpos)) = anc2 {
+        let (oseq, oqual) = orient_seq_and_qual(r2_raw, r2_qual, r2_sense, seq_buf, qual_buf);
+        let mut rescued_gotoh = false;
+        if let Some((sc, hits)) = realign_oriented_read_for_indels(
+            idx,
+            gene_id,
+            nid,
+            noff,
+            rpos,
+            oseq,
+            oqual,
+            cfg,
+            indel_scratch,
+        ) {
+            if sc >= min_rescue_r2 {
+                rescued_gotoh = true;
+                for h in hits {
+                    if !seen_keys.contains(&h.key) {
+                        seen_keys.push(h.key.clone());
+                        record_indel_hit(
+                            h.key,
+                            h.mean_bq,
+                            h.end_dist,
+                            h.homopolymer_len,
+                            is_fwd_orient,
+                            frag_hash,
+                            false,
+                            min_bq,
+                            &mut acc.indel_obs,
+                        );
+                    }
+                }
+            }
+        }
+        if !rescued_gotoh {
+            record_seeded_unmapped_clip(
+                idx,
+                gene_id,
+                nid,
+                noff,
+                rpos,
+                oseq,
+                oqual,
+                is_fwd_orient,
+                frag_hash,
+                min_bq,
+                chunk_clips,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_mapped_single_indels(
+    idx: &MmapIndex,
+    aln: &ReadAlignment,
+    overlapping_gene_tie: bool,
+    raw_seq: &[u8],
+    raw_qual: &[u8],
+    cfg: &AlignConfig,
+    min_bq: u8,
+    acc: &mut ChunkAccum,
+    chunk_clips: &mut FxHashMap<ClipBreakKey, ClipCluster>,
+    indel_scratch: &mut IndelScratch,
+    seq_buf: &mut Vec<u8>,
+    qual_buf: &mut Vec<u8>,
+) {
+    if !alignment_needs_indel_realign(aln) {
+        return;
+    }
+    let Some((nid, noff, rpos)) = anchor_from_alignment(aln) else {
+        return;
+    };
+    let gene_id = aln.gene_id;
+    let is_pos_strand = idx.genes()[gene_id as usize].is_pos_strand();
+    let is_fwd_orient = aln.read_is_sense == is_pos_strand;
+    let frag_hash = aln.start_offset_in_first_node().wrapping_mul(0x9E37_79B1)
+        ^ aln.end_offset_in_last_node().rotate_left(16);
+    let (oseq, oqual) = orient_seq_and_qual(raw_seq, raw_qual, aln.read_is_sense, seq_buf, qual_buf);
+    record_alignment_clips(
+        idx,
+        aln,
+        oseq,
+        oqual,
+        is_fwd_orient,
+        frag_hash,
+        min_bq,
+        chunk_clips,
+    );
+    if let Some((_, hits)) = realign_oriented_read_for_indels(
+        idx,
+        gene_id,
+        nid,
+        noff,
+        rpos,
+        oseq,
+        oqual,
+        cfg,
+        indel_scratch,
+    ) {
+        for h in hits {
+            record_indel_hit(
+                h.key,
+                h.mean_bq,
+                h.end_dist,
+                h.homopolymer_len,
+                is_fwd_orient,
+                frag_hash,
+                overlapping_gene_tie,
+                min_bq,
+                &mut acc.indel_obs,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rescue_unmapped_single_indels(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    scratch: &AlignScratch,
+    raw_seq: &[u8],
+    raw_qual: &[u8],
+    cfg: &AlignConfig,
+    min_bq: u8,
+    acc: &mut ChunkAccum,
+    chunk_clips: &mut FxHashMap<ClipBreakKey, ClipCluster>,
+    indel_scratch: &mut IndelScratch,
+    seq_buf: &mut Vec<u8>,
+    qual_buf: &mut Vec<u8>,
+) {
+    let Some(top) = scratch.seed.gene_candidates.first() else {
+        return;
+    };
+    if top.hit_count() < 3 {
+        return;
+    }
+    if let Some(second) = scratch.seed.gene_candidates.get(1) {
+        if second.gene_id() != top.gene_id() && second.hit_count() * 2 > top.hit_count() {
+            return;
+        }
+    }
+    let Some((nid, noff, rpos)) = scratch.seed.candidate_anchors(top).find_map(|a| match a {
+        GeneAnchor::CsgNode {
+            node_id,
+            node_offset,
+            oriented_read_pos,
+        } => Some((node_id, node_offset, oriented_read_pos)),
+        GeneAnchor::AnnoJunction { .. } => None,
+    }) else {
+        return;
+    };
+    let gene_id = top.gene_id();
+    let g = &idx.genes()[gene_id as usize];
+    if decoy_mask.node_has_decoy[(g.node_offset as usize) + (nid as usize)] {
+        return;
+    }
+    let is_fwd_orient = top.read_is_sense() == g.is_pos_strand();
+    let frag_hash = noff.wrapping_mul(0x9E37_79B1) ^ (rpos.rotate_left(16));
+    let min_rescue = ((raw_seq.len() as f32) * (cfg.match_score as f32) * 0.68).floor() as i32;
+    let (oseq, oqual) = orient_seq_and_qual(raw_seq, raw_qual, top.read_is_sense(), seq_buf, qual_buf);
+    let mut rescued_gotoh = false;
+    if let Some((sc, hits)) = realign_oriented_read_for_indels(
+        idx,
+        gene_id,
+        nid,
+        noff,
+        rpos,
+        oseq,
+        oqual,
+        cfg,
+        indel_scratch,
+    ) {
+        if sc >= min_rescue {
+            rescued_gotoh = true;
+            for h in hits {
+                record_indel_hit(
+                    h.key,
+                    h.mean_bq,
+                    h.end_dist,
+                    h.homopolymer_len,
+                    is_fwd_orient,
+                    frag_hash,
+                    false,
+                    min_bq,
+                    &mut acc.indel_obs,
+                );
+            }
+        }
+    }
+    if !rescued_gotoh {
+        record_seeded_unmapped_clip(
+            idx,
+            gene_id,
+            nid,
+            noff,
+            rpos,
+            oseq,
+            oqual,
+            is_fwd_orient,
+            frag_hash,
+            min_bq,
+            chunk_clips,
+        );
+    }
+}
+
+/// Reusable per-worker state persisted across all streamed chunks on one Rayon thread.
+struct WorkerState {
+    acc: ChunkAccum,
+    chunk_clips: FxHashMap<ClipBreakKey, ClipCluster>,
+    scratch: AlignScratch,
+    indel_scratch: IndelScratch,
+    buf_a: Vec<u8>,
+    buf_b: Vec<u8>,
+}
+
+impl WorkerState {
+    fn new(align_cfg: &AlignConfig, num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
+        Self {
+            acc: ChunkAccum::new(num_fp_snps, num_microbial_taxa),
+            chunk_clips: FxHashMap::default(),
+            scratch: AlignScratch::new(align_cfg),
+            indel_scratch: IndelScratch::default(),
+            buf_a: Vec::with_capacity(256),
+            buf_b: Vec::with_capacity(256),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_paired_chunk(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    depths: &GeneDepthStore,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
+    align_cfg: &AlignConfig,
+    cfg: &ProfileConfig,
+    c1: &QualFastqChunk,
+    c2: &QualFastqChunk,
+    ws: &mut WorkerState,
+) {
+    let n = c1.len();
+    ws.acc.total_reads += n as u64;
+    for i in 0..n {
+        let s1 = c1.seq(i);
+        let q1 = c1.qual(i);
+        let s2 = c2.seq(i);
+        let q2 = c2.qual(i);
+        ws.acc.read_len_sum += (s1.len() + s2.len()) as u64;
+
+        let outcome = align_paired_reads(idx, s1, s2, align_cfg, &mut ws.scratch);
+        if let PairedAlignOutcome::Mapped(ref pairs) = outcome {
+            ws.acc.mapped_reads += 1;
+            record_paired_ec(pairs, &mut ws.acc);
+        }
+
+        match filter_paired_for_variants(
+            idx,
+            decoy_mask,
+            outcome,
+            s1,
+            s2,
+            align_cfg,
+            cfg.paralog_margin,
+            cfg.decoy_margin,
+            &mut ws.scratch,
+        ) {
+            VariantFilterOutcome::Pass {
+                primary,
+                overlapping_gene_tie,
+            } => {
+                ws.acc.variant_pass_reads += 1;
+                if overlapping_gene_tie {
+                    ws.acc.overlapping_gene_tie_reads += 1;
+                }
+                record_paired_pileup(
+                    idx,
+                    tracked,
+                    depths,
+                    &primary,
+                    overlapping_gene_tie,
+                    s1,
+                    q1,
+                    s2,
+                    q2,
+                    cfg.min_bq,
+                    cfg.min_overlap_diff_q,
+                    &mut ws.acc,
+                    &mut ws.buf_a,
+                    &mut ws.buf_b,
+                );
+                record_cis_junctions_for_pair(
+                    idx,
+                    &primary,
+                    s1,
+                    q1,
+                    s2,
+                    q2,
+                    cfg.min_bq,
+                    &mut ws.acc,
+                    &mut ws.buf_a,
+                    &mut ws.buf_b,
+                );
+                record_mapped_pair_indels(
+                    idx,
+                    &primary,
+                    overlapping_gene_tie,
+                    s1,
+                    q1,
+                    s2,
+                    q2,
+                    align_cfg,
+                    cfg.min_bq,
+                    &mut ws.acc,
+                    &mut ws.chunk_clips,
+                    &mut ws.indel_scratch,
+                    &mut ws.buf_a,
+                    &mut ws.buf_b,
+                );
+                let (seq_5p, seq_3p) = if primary.r1_is_5p { (s1, s2) } else { (s2, s1) };
+                if primary.mate_5p.soft_left >= 20 || primary.mate_5p.soft_right >= 20 {
+                    screen_clipped_mapped_read_for_fusion(
+                        idx,
+                        decoy_mask,
+                        &primary.mate_5p,
+                        seq_5p,
+                        align_cfg,
+                        &mut ws.scratch,
+                        &mut ws.buf_a,
+                        &mut ws.acc.fusions,
+                    );
+                }
+                if primary.mate_3p.soft_left >= 20 || primary.mate_3p.soft_right >= 20 {
+                    screen_clipped_mapped_read_for_fusion(
+                        idx,
+                        decoy_mask,
+                        &primary.mate_3p,
+                        seq_3p,
+                        align_cfg,
+                        &mut ws.scratch,
+                        &mut ws.buf_b,
+                        &mut ws.acc.fusions,
+                    );
+                }
+            }
+            VariantFilterOutcome::ParalogAmbiguous => {
+                ws.acc.paralog_filtered_reads += 1;
+            }
+            VariantFilterOutcome::DecoyAmbiguous => {
+                ws.acc.decoy_filtered_reads += 1;
+            }
+            VariantFilterOutcome::Unmapped => {
+                rescue_unmapped_pair_indels(
+                    idx,
+                    decoy_mask,
+                    &ws.scratch,
+                    s1,
+                    q1,
+                    s2,
+                    q2,
+                    align_cfg,
+                    cfg.min_bq,
+                    &mut ws.acc,
+                    &mut ws.chunk_clips,
+                    &mut ws.indel_scratch,
+                    &mut ws.buf_a,
+                    &mut ws.buf_b,
+                );
+                screen_unmapped_pair_for_fusions(
+                    idx,
+                    decoy_mask,
+                    &mut ws.scratch,
+                    s1,
+                    s2,
+                    align_cfg,
+                    cfg.paralog_margin,
+                    cfg.decoy_margin,
+                    &mut ws.buf_a,
+                    &mut ws.acc.fusions,
+                );
+                if let Some(ms) = microbial {
+                    if !ms.is_empty() {
+                        ms.classify_pair(s1, s2, &mut ws.acc.microbial);
+                    }
+                }
+            }
+        }
+    }
+    if !ws.chunk_clips.is_empty() {
+        flush_chunk_clips(&mut ws.chunk_clips, &mut ws.acc.clip_clusters);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_single_chunk(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    depths: &GeneDepthStore,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
+    align_cfg: &AlignConfig,
+    cfg: &ProfileConfig,
+    ch: &QualFastqChunk,
+    ws: &mut WorkerState,
+) {
+    let n = ch.len();
+    ws.acc.total_reads += n as u64;
+    for i in 0..n {
+        let s = ch.seq(i);
+        let q = ch.qual(i);
+        ws.acc.read_len_sum += s.len() as u64;
+
+        let outcome = align_single_read(idx, s, align_cfg, &mut ws.scratch);
+        if let SingleAlignOutcome::Mapped(ref alns) = outcome {
+            ws.acc.mapped_reads += 1;
+            record_single_ec(idx, alns, &mut ws.acc);
+        }
+
+        match filter_single_for_variants(
+            idx,
+            decoy_mask,
+            outcome,
+            s,
+            align_cfg,
+            cfg.paralog_margin,
+            cfg.decoy_margin,
+            &mut ws.scratch,
+        ) {
+            VariantFilterOutcome::Pass {
+                primary,
+                overlapping_gene_tie,
+            } => {
+                ws.acc.variant_pass_reads += 1;
+                if overlapping_gene_tie {
+                    ws.acc.overlapping_gene_tie_reads += 1;
+                }
+                record_single_pileup(
+                    idx,
+                    tracked,
+                    depths,
+                    &primary,
+                    overlapping_gene_tie,
+                    s,
+                    q,
+                    cfg.min_bq,
+                    &mut ws.acc,
+                    &mut ws.buf_a,
+                );
+                record_cis_junctions_for_single(
+                    idx,
+                    &primary,
+                    s,
+                    q,
+                    cfg.min_bq,
+                    &mut ws.acc,
+                    &mut ws.buf_a,
+                );
+                record_mapped_single_indels(
+                    idx,
+                    &primary,
+                    overlapping_gene_tie,
+                    s,
+                    q,
+                    align_cfg,
+                    cfg.min_bq,
+                    &mut ws.acc,
+                    &mut ws.chunk_clips,
+                    &mut ws.indel_scratch,
+                    &mut ws.buf_a,
+                    &mut ws.buf_b,
+                );
+                if primary.soft_left >= 20 || primary.soft_right >= 20 {
+                    screen_clipped_mapped_read_for_fusion(
+                        idx,
+                        decoy_mask,
+                        &primary,
+                        s,
+                        align_cfg,
+                        &mut ws.scratch,
+                        &mut ws.buf_a,
+                        &mut ws.acc.fusions,
+                    );
+                }
+            }
+            VariantFilterOutcome::ParalogAmbiguous => {
+                ws.acc.paralog_filtered_reads += 1;
+            }
+            VariantFilterOutcome::DecoyAmbiguous => {
+                ws.acc.decoy_filtered_reads += 1;
+            }
+            VariantFilterOutcome::Unmapped => {
+                rescue_unmapped_single_indels(
+                    idx,
+                    decoy_mask,
+                    &ws.scratch,
+                    s,
+                    q,
+                    align_cfg,
+                    cfg.min_bq,
+                    &mut ws.acc,
+                    &mut ws.chunk_clips,
+                    &mut ws.indel_scratch,
+                    &mut ws.buf_a,
+                    &mut ws.buf_b,
+                );
+                screen_unmapped_single_for_fusions(
+                    idx,
+                    decoy_mask,
+                    &ws.scratch,
+                    s,
+                    &mut ws.buf_a,
+                    &mut ws.acc.fusions,
+                );
+                if let Some(ms) = microbial {
+                    if !ms.is_empty() {
+                        ms.classify_single(s, &mut ws.acc.microbial);
+                    }
+                }
+            }
+        }
+    }
+    if !ws.chunk_clips.is_empty() {
+        flush_chunk_clips(&mut ws.chunk_clips, &mut ws.acc.clip_clusters);
+    }
+}
+
+/// Run the single-pass zero-BAM Loris profiling engine on one sample (PE or SE),
+/// overlapping background FASTQ gzip decompression with parallel Rayon alignment & indel rescue.
+pub fn run_single_pass_profile(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    cfg: &ProfileConfig,
+) -> Result<ProfileResult> {
+    run_single_pass_profile_with_screen(idx, decoy_mask, tracked, None, cfg)
+}
+
+/// Run the single-pass zero-BAM Loris profiling engine with optional unmapped-read
+/// Mycoplasma, viral, and cross-species contamination screening.
+pub fn run_single_pass_profile_with_screen(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
+    cfg: &ProfileConfig,
+) -> Result<ProfileResult> {
+    let t0 = Instant::now();
+    let depths = GeneDepthStore::new(idx);
+    let num_microbial_taxa = microbial.map(|m| m.num_taxa()).unwrap_or(0);
+    let mut align_cfg = cfg.align.clone();
+    align_cfg.allow_circ = false;
+
+    let is_paired = cfg.r2.is_some();
+    let n_threads = rayon::current_num_threads().max(1);
+    let chunk_size = cfg.chunk_size.max(256);
+    let pool_cap = (n_threads * 2).max(cfg.chunks_per_wave).max(4);
+
+    let worker_accs: Vec<ChunkAccum> = if let Some(ref r2_path) = cfg.r2 {
+        let mut reader = PairedQualFastqReader::open(&cfg.r1, r2_path, cfg.force_gz)?;
+        let make_chunk = || {
+            (
+                QualFastqChunk::with_capacity(chunk_size),
+                QualFastqChunk::with_capacity(chunk_size),
+            )
+        };
+
+        let mut initial_chunks: Vec<(QualFastqChunk, QualFastqChunk)> = Vec::new();
+        let mut eof_reached = false;
+        if align_cfg.strand_mode == StrandMode::Auto {
+            let mut buffered = 0usize;
+            while buffered < AUTO_STRAND_PROBE_READS {
+                let mut pair = make_chunk();
+                reader.fill_chunks(&mut pair.0, &mut pair.1, chunk_size)?;
+                if pair.0.is_empty() {
+                    eof_reached = true;
+                    break;
+                }
+                buffered += pair.0.len();
+                initial_chunks.push(pair);
+            }
+        }
+
+        if eof_reached {
+            if initial_chunks.is_empty() {
+                Vec::new()
+            } else {
+                if align_cfg.strand_mode == StrandMode::Auto {
+                    align_cfg.strand_mode = probe_strand_paired(idx, &initial_chunks, &align_cfg);
+                }
+                let initial_queue = Mutex::new(VecDeque::from(initial_chunks));
+                let align_cfg_ref = &align_cfg;
+                rayon::broadcast(|_| {
+                    let mut state: Option<WorkerState> = None;
+                    while let Some((c1, c2)) = initial_queue.lock().unwrap().pop_front() {
+                        let ws = state.get_or_insert_with(|| {
+                            WorkerState::new(
+                                align_cfg_ref,
+                                tracked.num_fp_snps,
+                                num_microbial_taxa,
+                            )
+                        });
+                        process_paired_chunk(
+                            idx,
+                            decoy_mask,
+                            tracked,
+                            &depths,
+                            microbial,
+                            align_cfg_ref,
+                            cfg,
+                            &c1,
+                            &c2,
+                            ws,
+                        );
+                    }
+                    state.map(|ws| ws.acc)
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+            }
+        } else {
+            let (filled_tx, filled_rx) =
+                mpsc::sync_channel::<Result<(QualFastqChunk, QualFastqChunk)>>(pool_cap);
+            let pre_seed = pool_cap.saturating_sub(initial_chunks.len()).max(4);
+            let free_cap = pool_cap.max(pre_seed);
+            let (free_tx, free_rx) =
+                mpsc::sync_channel::<(QualFastqChunk, QualFastqChunk)>(free_cap);
+            for _ in 0..pre_seed {
+                let _ = free_tx.send(make_chunk());
+            }
+
+            let accs_res: Result<Vec<ChunkAccum>> = std::thread::scope(|scope| {
+                let producer = scope.spawn(move || {
+                    while let Ok(mut pair) = free_rx.recv() {
+                        match reader.fill_chunks(&mut pair.0, &mut pair.1, chunk_size) {
+                            Ok(()) => {
+                                if pair.0.is_empty() {
+                                    break;
+                                }
+                                if filled_tx.send(Ok(pair)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = filled_tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                if align_cfg.strand_mode == StrandMode::Auto {
+                    align_cfg.strand_mode = probe_strand_paired(idx, &initial_chunks, &align_cfg);
+                }
+
+                let has_initial = !initial_chunks.is_empty();
+                let initial_queue = Mutex::new(VecDeque::from(initial_chunks));
+                let rx_lock = Mutex::new(filled_rx);
+                let producer_err: Mutex<Option<LorisError>> = Mutex::new(None);
+                let abort = AtomicBool::new(false);
+                let align_cfg_ref = &align_cfg;
+
+                let worker_opts = rayon::broadcast(|_| {
+                    let mut state: Option<WorkerState> = None;
+                    let mut initial_done = !has_initial;
+                    loop {
+                        if abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let pair = if !initial_done {
+                            match initial_queue.lock().unwrap().pop_front() {
+                                Some(p) => p,
+                                None => {
+                                    initial_done = true;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let msg = {
+                                let guard = rx_lock.lock().unwrap();
+                                guard.recv()
+                            };
+                            match msg {
+                                Ok(Ok(p)) => p,
+                                Ok(Err(e)) => {
+                                    let mut eg = producer_err.lock().unwrap();
+                                    if eg.is_none() {
+                                        *eg = Some(e);
+                                    }
+                                    abort.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        };
+
+                        let ws = state.get_or_insert_with(|| {
+                            WorkerState::new(
+                                align_cfg_ref,
+                                tracked.num_fp_snps,
+                                num_microbial_taxa,
+                            )
+                        });
+                        process_paired_chunk(
+                            idx,
+                            decoy_mask,
+                            tracked,
+                            &depths,
+                            microbial,
+                            align_cfg_ref,
+                            cfg,
+                            &pair.0,
+                            &pair.1,
+                            ws,
+                        );
+                        let _ = free_tx.try_send(pair);
+                    }
+                    state.map(|ws| ws.acc)
+                });
+
+                drop(free_tx);
+                drop(rx_lock);
+                let _ = producer.join();
+
+                if let Some(e) = producer_err.into_inner().unwrap() {
+                    return Err(e);
+                }
+                Ok(worker_opts.into_iter().flatten().collect())
+            });
+            accs_res?
+        }
+    } else {
+        let mut reader = QualFastqReader::open(&cfg.r1, cfg.force_gz)?;
+        let make_chunk = || QualFastqChunk::with_capacity(chunk_size);
+
+        let mut initial_chunks: Vec<QualFastqChunk> = Vec::new();
+        let mut eof_reached = false;
+        if align_cfg.strand_mode == StrandMode::Auto {
+            let mut buffered = 0usize;
+            while buffered < AUTO_STRAND_PROBE_READS {
+                let mut ch = make_chunk();
+                reader.fill_chunk(&mut ch, chunk_size)?;
+                if ch.is_empty() {
+                    eof_reached = true;
+                    break;
+                }
+                buffered += ch.len();
+                initial_chunks.push(ch);
+            }
+        }
+
+        if eof_reached {
+            if initial_chunks.is_empty() {
+                Vec::new()
+            } else {
+                if align_cfg.strand_mode == StrandMode::Auto {
+                    align_cfg.strand_mode = probe_strand_single(idx, &initial_chunks, &align_cfg);
+                }
+                let initial_queue = Mutex::new(VecDeque::from(initial_chunks));
+                let align_cfg_ref = &align_cfg;
+                rayon::broadcast(|_| {
+                    let mut state: Option<WorkerState> = None;
+                    while let Some(ch) = initial_queue.lock().unwrap().pop_front() {
+                        let ws = state.get_or_insert_with(|| {
+                            WorkerState::new(
+                                align_cfg_ref,
+                                tracked.num_fp_snps,
+                                num_microbial_taxa,
+                            )
+                        });
+                        process_single_chunk(
+                            idx,
+                            decoy_mask,
+                            tracked,
+                            &depths,
+                            microbial,
+                            align_cfg_ref,
+                            cfg,
+                            &ch,
+                            ws,
+                        );
+                    }
+                    state.map(|ws| ws.acc)
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+            }
+        } else {
+            let (filled_tx, filled_rx) = mpsc::sync_channel::<Result<QualFastqChunk>>(pool_cap);
+            let pre_seed = pool_cap.saturating_sub(initial_chunks.len()).max(4);
+            let free_cap = pool_cap.max(pre_seed);
+            let (free_tx, free_rx) = mpsc::sync_channel::<QualFastqChunk>(free_cap);
+            for _ in 0..pre_seed {
+                let _ = free_tx.send(make_chunk());
+            }
+
+            let accs_res: Result<Vec<ChunkAccum>> = std::thread::scope(|scope| {
+                let producer = scope.spawn(move || {
+                    while let Ok(mut ch) = free_rx.recv() {
+                        match reader.fill_chunk(&mut ch, chunk_size) {
+                            Ok(()) => {
+                                if ch.is_empty() {
+                                    break;
+                                }
+                                if filled_tx.send(Ok(ch)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = filled_tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                if align_cfg.strand_mode == StrandMode::Auto {
+                    align_cfg.strand_mode = probe_strand_single(idx, &initial_chunks, &align_cfg);
+                }
+
+                let has_initial = !initial_chunks.is_empty();
+                let initial_queue = Mutex::new(VecDeque::from(initial_chunks));
+                let rx_lock = Mutex::new(filled_rx);
+                let producer_err: Mutex<Option<LorisError>> = Mutex::new(None);
+                let abort = AtomicBool::new(false);
+                let align_cfg_ref = &align_cfg;
+
+                let worker_opts = rayon::broadcast(|_| {
+                    let mut state: Option<WorkerState> = None;
+                    let mut initial_done = !has_initial;
+                    loop {
+                        if abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let ch = if !initial_done {
+                            match initial_queue.lock().unwrap().pop_front() {
+                                Some(c) => c,
+                                None => {
+                                    initial_done = true;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let msg = {
+                                let guard = rx_lock.lock().unwrap();
+                                guard.recv()
+                            };
+                            match msg {
+                                Ok(Ok(c)) => c,
+                                Ok(Err(e)) => {
+                                    let mut eg = producer_err.lock().unwrap();
+                                    if eg.is_none() {
+                                        *eg = Some(e);
+                                    }
+                                    abort.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        };
+
+                        let ws = state.get_or_insert_with(|| {
+                            WorkerState::new(
+                                align_cfg_ref,
+                                tracked.num_fp_snps,
+                                num_microbial_taxa,
+                            )
+                        });
+                        process_single_chunk(
+                            idx,
+                            decoy_mask,
+                            tracked,
+                            &depths,
+                            microbial,
+                            align_cfg_ref,
+                            cfg,
+                            &ch,
+                            ws,
+                        );
+                        let _ = free_tx.try_send(ch);
+                    }
+                    state.map(|ws| ws.acc)
+                });
+
+                drop(free_tx);
+                drop(rx_lock);
+                let _ = producer.join();
+
+                if let Some(e) = producer_err.into_inner().unwrap() {
+                    return Err(e);
+                }
+                Ok(worker_opts.into_iter().flatten().collect())
+            });
+            accs_res?
+        }
+    };
+
+    let global_acc = reduce_chunk_accums(worker_accs)
+        .unwrap_or_else(|| ChunkAccum::new(tracked.num_fp_snps, num_microbial_taxa));
+
+    let mean_read_len = if global_acc.total_reads > 0 {
+        let denom = if is_paired {
+            (global_acc.total_reads * 2) as f64
+        } else {
+            global_acc.total_reads as f64
+        };
+        (global_acc.read_len_sum as f64) / denom
+    } else {
+        100.0
+    };
+
+    let (mean_frag_len, tx_eff_len) = if is_paired {
+        let fld = global_acc.fld.finalize(200.0, 50.0);
+        let eff: Vec<f64> = idx
+            .transcripts()
+            .iter()
+            .map(|t| fld.effective_length(t.seq_len))
+            .collect();
+        (Some(fld.mean), eff)
+    } else {
+        let eff: Vec<f64> = idx
+            .transcripts()
+            .iter()
+            .map(|t| single_end_effective_length(t.seq_len, mean_read_len))
+            .collect();
+        (None, eff)
+    };
+
+    let mut ecs: Vec<(SmallVec<[u32; 4]>, f64)> = global_acc.ec_counts.into_iter().collect();
+    ecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let vbem = solve_cc_vbem(idx, &ecs, tx_eff_len, &cfg.vbem, None);
+    let reconstructed = depths.finalize_depths();
+
+    Ok(ProfileResult {
+        total_reads: global_acc.total_reads,
+        mapped_reads: global_acc.mapped_reads,
+        variant_pass_reads: global_acc.variant_pass_reads,
+        paralog_filtered_reads: global_acc.paralog_filtered_reads,
+        decoy_filtered_reads: global_acc.decoy_filtered_reads,
+        overlapping_gene_tie_reads: global_acc.overlapping_gene_tie_reads,
+        resolved_strand_mode: align_cfg.strand_mode,
+        mean_read_len,
+        mean_frag_len,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+        allele_obs: global_acc.allele_obs,
+        indel_obs: global_acc.indel_obs,
+        jnc_reach: global_acc.jnc_reach,
+        cis_alt_jnc: global_acc.cis_alt_jnc,
+        clip_clusters: global_acc.clip_clusters,
+        fp_counts: global_acc.fp_counts,
+        microbial: global_acc.microbial,
+        fusions: global_acc.fusions,
+        depths: reconstructed,
+        vbem,
+    })
+}

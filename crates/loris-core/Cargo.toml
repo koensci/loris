@@ -1,0 +1,29 @@
+[package]
+name = "loris-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories = ["science::bioinformatics"]
+readme = "../../README.md"
+exclude = [".DS_Store"]
+description = "Core zero-BAM single-pass RNA-seq genomic profiling, variant calling, fusion detection, cell-line fingerprinting, ASE, CNV/cnLOH, and microbial screening engine for Loris"
+
+[dependencies]
+bytemuck.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+langur-core.workspace = true
+memchr.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+statrs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
