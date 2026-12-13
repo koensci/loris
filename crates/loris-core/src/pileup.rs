@@ -22,7 +22,7 @@ use crate::cis_splice::{CisAltObs, JncReachHist, SpliceJncKey};
 use crate::error::{LorisError, Result};
 use crate::fusion::{
     screen_clipped_mapped_read_for_fusion, screen_unmapped_pair_for_fusions,
-    screen_unmapped_single_for_fusions, FusionAccum,
+    screen_unmapped_single_for_fusions, FusionAccum, FusionSpanObs, FusionSplitKey, FusionSplitObs,
 };
 use crate::indel::{
     alignment_needs_indel_realign, anchor_from_alignment, realign_oriented_read_for_indels,
@@ -51,9 +51,10 @@ use langur_core::quant::{
 };
 use langur_core::seq::{append_normalized, append_revcomp_normalized, is_clean_upper_acgt};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -650,77 +651,67 @@ impl CompactAlleleObsMap {
         }
     }
 
-    pub(crate) fn merge_from(&mut self, mut other: Self) {
-        if other.slots.len() > self.slots.len() {
-            std::mem::swap(&mut self.slots, &mut other.slots);
-            std::mem::swap(&mut self.multi, &mut other.multi);
-        }
-        let Self {
-            slots: other_slots,
-            multi: mut other_multi,
-        } = other;
+    #[inline]
+    fn merge_singleton(&mut self, k: u64, other_val: u64) {
         use std::collections::hash_map::Entry;
-        for (k, other_val) in other_slots {
-            match self.slots.entry(k) {
-                Entry::Vacant(v) => {
-                    if (other_val & MULTI_ALLELE_TAG) == 0 {
-                        v.insert(other_val);
-                    } else {
-                        let oidx = (other_val & !MULTI_ALLELE_TAG) as usize;
-                        let m = std::mem::take(&mut other_multi[oidx]);
-                        let new_idx = self.multi.len() as u64;
-                        self.multi.push(m);
-                        v.insert(MULTI_ALLELE_TAG | new_idx);
+        match self.slots.entry(k) {
+            Entry::Vacant(v) => {
+                v.insert(other_val);
+            }
+            Entry::Occupied(mut o) => {
+                let self_val = *o.get();
+                if (self_val & MULTI_ALLELE_TAG) == 0 {
+                    let (r2, a0, q0, ed0, fwd0, h0, ov0) = unpack_singleton_obs(self_val);
+                    let (_, a1, q1, ed1, fwd1, h1, ov1) = unpack_singleton_obs(other_val);
+                    let mut m = CompactMultiAllele::from_single(
+                        decode_base_2bit(r2),
+                        a0,
+                        q0,
+                        ed0,
+                        fwd0,
+                        h0,
+                        ov0,
+                    );
+                    m.record_obs(a1, q1, ed1, fwd1, h1, ov1);
+                    let new_idx = self.multi.len() as u64;
+                    self.multi.push(m);
+                    o.insert(MULTI_ALLELE_TAG | new_idx);
+                } else {
+                    let sidx = (self_val & !MULTI_ALLELE_TAG) as usize;
+                    let (r1, a1, q1, ed1, fwd1, h1, ov1) = unpack_singleton_obs(other_val);
+                    let m = &mut self.multi[sidx];
+                    if m.ref_base == 0 {
+                        m.ref_base = decode_base_2bit(r1);
                     }
+                    m.record_obs(a1, q1, ed1, fwd1, h1, ov1);
                 }
-                Entry::Occupied(mut o) => {
-                    let self_val = *o.get();
-                    match (
-                        (self_val & MULTI_ALLELE_TAG) != 0,
-                        (other_val & MULTI_ALLELE_TAG) != 0,
-                    ) {
-                        (false, false) => {
-                            let (r2, a0, q0, ed0, fwd0, h0, ov0) = unpack_singleton_obs(self_val);
-                            let (_, a1, q1, ed1, fwd1, h1, ov1) = unpack_singleton_obs(other_val);
-                            let mut m = CompactMultiAllele::from_single(
-                                decode_base_2bit(r2),
-                                a0,
-                                q0,
-                                ed0,
-                                fwd0,
-                                h0,
-                                ov0,
-                            );
-                            m.record_obs(a1, q1, ed1, fwd1, h1, ov1);
-                            let new_idx = self.multi.len() as u64;
-                            self.multi.push(m);
-                            o.insert(MULTI_ALLELE_TAG | new_idx);
-                        }
-                        (true, false) => {
-                            let sidx = (self_val & !MULTI_ALLELE_TAG) as usize;
-                            let (r1, a1, q1, ed1, fwd1, h1, ov1) = unpack_singleton_obs(other_val);
-                            let m = &mut self.multi[sidx];
-                            if m.ref_base == 0 {
-                                m.ref_base = decode_base_2bit(r1);
-                            }
-                            m.record_obs(a1, q1, ed1, fwd1, h1, ov1);
-                        }
-                        (false, true) => {
-                            let (r0, a0, q0, ed0, fwd0, h0, ov0) = unpack_singleton_obs(self_val);
-                            let oidx = (other_val & !MULTI_ALLELE_TAG) as usize;
-                            let mut m = std::mem::take(&mut other_multi[oidx]);
-                            m.ref_base = decode_base_2bit(r0);
-                            m.record_obs(a0, q0, ed0, fwd0, h0, ov0);
-                            let new_idx = self.multi.len() as u64;
-                            self.multi.push(m);
-                            o.insert(MULTI_ALLELE_TAG | new_idx);
-                        }
-                        (true, true) => {
-                            let sidx = (self_val & !MULTI_ALLELE_TAG) as usize;
-                            let oidx = (other_val & !MULTI_ALLELE_TAG) as usize;
-                            self.multi[sidx].merge_from(&other_multi[oidx]);
-                        }
+            }
+        }
+    }
+
+    #[inline]
+    fn merge_multi(&mut self, k: u64, mut other_m: CompactMultiAllele) {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(k) {
+            Entry::Vacant(v) => {
+                let new_idx = self.multi.len() as u64;
+                self.multi.push(other_m);
+                v.insert(MULTI_ALLELE_TAG | new_idx);
+            }
+            Entry::Occupied(mut o) => {
+                let self_val = *o.get();
+                if (self_val & MULTI_ALLELE_TAG) == 0 {
+                    let (r0, a0, q0, ed0, fwd0, h0, ov0) = unpack_singleton_obs(self_val);
+                    if other_m.ref_base == 0 {
+                        other_m.ref_base = decode_base_2bit(r0);
                     }
+                    other_m.record_obs(a0, q0, ed0, fwd0, h0, ov0);
+                    let new_idx = self.multi.len() as u64;
+                    self.multi.push(other_m);
+                    o.insert(MULTI_ALLELE_TAG | new_idx);
+                } else {
+                    let sidx = (self_val & !MULTI_ALLELE_TAG) as usize;
+                    self.multi[sidx].merge_from(&other_m);
                 }
             }
         }
@@ -1260,7 +1251,66 @@ pub const fn unpack_genomic_key(key: u64) -> (u32, u32) {
     ((key >> 32) as u32, key as u32)
 }
 
-/// Per-chunk worker accumulator merged deterministically in wave order.
+/// Number of independent lock-striped shards in `ShardedGlobalAccum` (power of two).
+const NUM_ACCUM_SHARDS: usize = 64;
+
+/// Per-worker local accumulator flush thresholds chosen below each map's power-of-2
+/// hashbrown growth trigger (`7/8 * buckets`) so multi-threaded workers stay bounded (~3-4 MB each).
+const CLIP_FLUSH_THRESHOLD: usize = 1_024;
+const JNC_FLUSH_THRESHOLD: usize = 4_096;
+const EC_FLUSH_THRESHOLD: usize = 8_192;
+const ALLELE_SLOTS_FLUSH_THRESHOLD: usize = 8_192;
+const ALLELE_MULTI_FLUSH_THRESHOLD: usize = 2_048;
+const CIS_FLUSH_THRESHOLD: usize = 4_096;
+const INDEL_FLUSH_THRESHOLD: usize = 2_048;
+const FUSION_FLUSH_THRESHOLD: usize = 2_048;
+const MICROBIAL_FLUSH_THRESHOLD: usize = 4_096;
+const MICROBIAL_CHECK_CHUNK_MASK: usize = 7;
+
+/// Independent SplitMix64 mixer mapping any 64-bit value uniformly to `0..NUM_ACCUM_SHARDS`,
+/// uncorrelated with both hashbrown's low bucket-index bits and top-7 H2 control-byte bits.
+#[inline]
+const fn shard_from_u64(mut x: u64) -> usize {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((x ^ (x >> 31)) as usize) & (NUM_ACCUM_SHARDS - 1)
+}
+
+#[inline]
+fn shard_from_fxhash<K: Hash>(key: &K) -> usize {
+    let mut h = FxHasher::default();
+    key.hash(&mut h);
+    shard_from_u64(h.finish())
+}
+
+#[inline]
+const fn shard_for_jnc(k: &SpliceJncKey) -> usize {
+    shard_from_u64(
+        ((k.gene_id as u64) << 32) | ((k.src_node as u64) << 16) | (k.dst_node as u64),
+    )
+}
+
+#[inline]
+const fn shard_for_clip(k: &ClipBreakKey) -> usize {
+    shard_from_u64(
+        ((k.gene_id as u64) << 33) | ((k.csg_pos as u64) << 1) | (k.is_right_clip as u64),
+    )
+}
+
+#[inline]
+const fn shard_for_cis(k: &(u64, u8, SpliceJncKey)) -> usize {
+    let j = ((k.2.gene_id as u64) << 32) | ((k.2.src_node as u64) << 16) | (k.2.dst_node as u64);
+    shard_from_u64(k.0 ^ j.rotate_left(17) ^ ((k.1 as u64) << 61))
+}
+
+#[inline]
+const fn shard_for_fusion_span(k: &(u32, u32)) -> usize {
+    shard_from_u64(((k.0 as u64) << 32) | (k.1 as u64))
+}
+
+/// Per-worker bounded local accumulator flushed periodically into `ShardedGlobalAccum` (when
+/// `n_threads > 1`) or accumulated directly (when `n_threads == 1`).
 struct ChunkAccum {
     total_reads: u64,
     mapped_reads: u64,
@@ -1303,90 +1353,411 @@ impl ChunkAccum {
             fusions: FusionAccum::default(),
         }
     }
+}
 
-    fn merge_from(&mut self, mut other: Self) {
-        self.total_reads += other.total_reads;
-        self.mapped_reads += other.mapped_reads;
-        self.variant_pass_reads += other.variant_pass_reads;
-        self.paralog_filtered_reads += other.paralog_filtered_reads;
-        self.decoy_filtered_reads += other.decoy_filtered_reads;
-        self.overlapping_gene_tie_reads += other.overlapping_gene_tie_reads;
-        self.read_len_sum += other.read_len_sum;
-        self.fld.merge_from(&other.fld);
-        if other.ec_counts.len() > self.ec_counts.len() {
-            std::mem::swap(&mut self.ec_counts, &mut other.ec_counts);
+/// One key-partitioned shard inside `ShardedGlobalAccum`.
+#[derive(Default)]
+struct AccumShard {
+    ec_counts: FxHashMap<SmallVec<[u32; 4]>, f64>,
+    allele_obs: CompactAlleleObsMap,
+    indel_obs: FxHashMap<IndelKey, IndelObs>,
+    jnc_reach: FxHashMap<SpliceJncKey, JncReachHist>,
+    cis_alt_jnc: FxHashMap<(u64, u8, SpliceJncKey), CisAltObs>,
+    clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
+    fusion_spanning: FxHashMap<(u32, u32), FusionSpanObs>,
+    fusion_splits: FxHashMap<FusionSplitKey, FusionSplitObs>,
+}
+
+/// Small fixed-size / scalar global accumulators merged on worker exit (and periodic microbial flush).
+struct GlobalScalars {
+    total_reads: u64,
+    mapped_reads: u64,
+    variant_pass_reads: u64,
+    paralog_filtered_reads: u64,
+    decoy_filtered_reads: u64,
+    overlapping_gene_tie_reads: u64,
+    read_len_sum: u64,
+    fld: FragLenAccum,
+    fp_counts: Vec<TrackedSiteCounts>,
+    microbial: MicrobialAccum,
+}
+
+impl GlobalScalars {
+    fn new(num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
+        Self {
+            total_reads: 0,
+            mapped_reads: 0,
+            variant_pass_reads: 0,
+            paralog_filtered_reads: 0,
+            decoy_filtered_reads: 0,
+            overlapping_gene_tie_reads: 0,
+            read_len_sum: 0,
+            fld: FragLenAccum::default(),
+            fp_counts: vec![TrackedSiteCounts::default(); num_fp_snps],
+            microbial: MicrobialAccum::new(num_microbial_taxa),
         }
-        for (ec, cnt) in other.ec_counts {
-            *self.ec_counts.entry(ec).or_insert(0.0) += cnt;
-        }
-        self.allele_obs.merge_from(other.allele_obs);
-        if other.indel_obs.len() > self.indel_obs.len() {
-            std::mem::swap(&mut self.indel_obs, &mut other.indel_obs);
-        }
-        for (k, v) in other.indel_obs {
-            self.indel_obs
-                .entry(k)
-                .and_modify(|e| e.merge_from(&v))
-                .or_insert(v);
-        }
-        if other.jnc_reach.len() > self.jnc_reach.len() {
-            std::mem::swap(&mut self.jnc_reach, &mut other.jnc_reach);
-        }
-        for (k, v) in other.jnc_reach {
-            self.jnc_reach
-                .entry(k)
-                .and_modify(|e| e.merge_from(&v))
-                .or_insert(v);
-        }
-        if other.cis_alt_jnc.len() > self.cis_alt_jnc.len() {
-            std::mem::swap(&mut self.cis_alt_jnc, &mut other.cis_alt_jnc);
-        }
-        for (k, v) in other.cis_alt_jnc {
-            self.cis_alt_jnc
-                .entry(k)
-                .and_modify(|e| e.merge_from(&v))
-                .or_insert(v);
-        }
-        if other.clip_clusters.len() > self.clip_clusters.len() {
-            std::mem::swap(&mut self.clip_clusters, &mut other.clip_clusters);
-        }
-        for (k, v) in other.clip_clusters {
-            self.clip_clusters
-                .entry(k)
-                .and_modify(|e| e.merge_from(&v))
-                .or_insert(v);
-        }
-        for (dst, src) in self.fp_counts.iter_mut().zip(other.fp_counts.iter()) {
-            dst.merge_from(src);
-        }
-        self.microbial.merge_from(other.microbial);
-        self.fusions.merge_from(other.fusions);
     }
 }
 
-/// Deterministic parallel pairwise tree reduction of per-worker `ChunkAccum`s.
-fn reduce_chunk_accums(mut accs: Vec<ChunkAccum>) -> Option<ChunkAccum> {
-    if accs.is_empty() {
-        return None;
+/// Shared 64-shard global accumulator eliminating `N`-worker HashMap replication and merge spikes.
+struct ShardedGlobalAccum {
+    shards: [Mutex<AccumShard>; NUM_ACCUM_SHARDS],
+    scalars: Mutex<GlobalScalars>,
+    num_microbial_taxa: usize,
+}
+
+fn flush_fxmap_to_shards<K, V>(
+    local: &mut FxHashMap<K, V>,
+    max_retained_cap: usize,
+    worker_id: usize,
+    shards: &[Mutex<AccumShard>; NUM_ACCUM_SHARDS],
+    mut key_shard: impl FnMut(&K) -> usize,
+    mut shard_map: impl FnMut(&mut AccumShard) -> &mut FxHashMap<K, V>,
+    mut merge_val: impl FnMut(&mut V, V),
+) where
+    K: Eq + Hash,
+{
+    if local.is_empty() {
+        return;
     }
-    while accs.len() > 1 {
-        let mut pairs: Vec<(ChunkAccum, Option<ChunkAccum>)> =
-            Vec::with_capacity(accs.len().div_ceil(2));
-        let mut it = accs.into_iter();
-        while let Some(a) = it.next() {
-            pairs.push((a, it.next()));
+    let est_per_shard = if local.len() >= NUM_ACCUM_SHARDS * 2 {
+        (local.len() / NUM_ACCUM_SHARDS) + (local.len() / (NUM_ACCUM_SHARDS * 4)).max(2)
+    } else {
+        0
+    };
+    let mut buckets: [Vec<(K, V)>; NUM_ACCUM_SHARDS] =
+        std::array::from_fn(|_| Vec::with_capacity(est_per_shard));
+    for (k, v) in local.drain() {
+        let sh = key_shard(&k);
+        buckets[sh].push((k, v));
+    }
+    if max_retained_cap == 0 || local.capacity() > max_retained_cap {
+        *local = FxHashMap::default();
+    }
+    let start_shard = (worker_id.wrapping_mul(8)) & (NUM_ACCUM_SHARDS - 1);
+    for step in 0..NUM_ACCUM_SHARDS {
+        let sh = (start_shard + step) & (NUM_ACCUM_SHARDS - 1);
+        let bucket = std::mem::take(&mut buckets[sh]);
+        if bucket.is_empty() {
+            continue;
         }
-        accs = pairs
-            .into_par_iter()
-            .map(|(mut a, b_opt)| {
-                if let Some(b) = b_opt {
-                    a.merge_from(b);
+        let mut guard = shards[sh].lock().unwrap();
+        let dst = shard_map(&mut guard);
+        for (k, v) in bucket {
+            use std::collections::hash_map::Entry;
+            match dst.entry(k) {
+                Entry::Occupied(mut o) => merge_val(o.get_mut(), v),
+                Entry::Vacant(vac) => {
+                    vac.insert(v);
                 }
-                a
-            })
-            .collect();
+            }
+        }
     }
-    accs.pop()
+}
+
+fn flush_allele_obs_to_shards(
+    local: &mut CompactAlleleObsMap,
+    keep_cap: bool,
+    worker_id: usize,
+    shards: &[Mutex<AccumShard>; NUM_ACCUM_SHARDS],
+) {
+    if local.is_empty() {
+        return;
+    }
+    let est_single = if local.slots.len() >= NUM_ACCUM_SHARDS * 2 {
+        (local.slots.len() / NUM_ACCUM_SHARDS) + (local.slots.len() / (NUM_ACCUM_SHARDS * 4)).max(2)
+    } else {
+        0
+    };
+    let est_multi = if local.multi.len() >= NUM_ACCUM_SHARDS * 2 {
+        (local.multi.len() / NUM_ACCUM_SHARDS) + 2
+    } else {
+        0
+    };
+    let mut single_buckets: [Vec<(u64, u64)>; NUM_ACCUM_SHARDS] =
+        std::array::from_fn(|_| Vec::with_capacity(est_single));
+    let mut multi_buckets: [Vec<(u64, CompactMultiAllele)>; NUM_ACCUM_SHARDS] =
+        std::array::from_fn(|_| Vec::with_capacity(est_multi));
+
+    let mut multi = std::mem::take(&mut local.multi);
+    for (k, v) in local.slots.drain() {
+        let sh = shard_from_u64(k);
+        if (v & MULTI_ALLELE_TAG) == 0 {
+            single_buckets[sh].push((k, v));
+        } else {
+            let idx = (v & !MULTI_ALLELE_TAG) as usize;
+            let m = std::mem::take(&mut multi[idx]);
+            multi_buckets[sh].push((k, m));
+        }
+    }
+    multi.clear();
+    if keep_cap && multi.capacity() <= ALLELE_MULTI_FLUSH_THRESHOLD * 2 {
+        local.multi = multi;
+    } else {
+        drop(multi);
+    }
+    if !keep_cap || local.slots.capacity() > ALLELE_SLOTS_FLUSH_THRESHOLD * 2 {
+        local.slots = FxHashMap::default();
+    }
+
+    let start_shard = (worker_id.wrapping_mul(8)) & (NUM_ACCUM_SHARDS - 1);
+    for step in 0..NUM_ACCUM_SHARDS {
+        let sh = (start_shard + step) & (NUM_ACCUM_SHARDS - 1);
+        let singles = std::mem::take(&mut single_buckets[sh]);
+        let multis = std::mem::take(&mut multi_buckets[sh]);
+        if singles.is_empty() && multis.is_empty() {
+            continue;
+        }
+        let mut guard = shards[sh].lock().unwrap();
+        for (k, v) in singles {
+            guard.allele_obs.merge_singleton(k, v);
+        }
+        for (k, m) in multis {
+            guard.allele_obs.merge_multi(k, m);
+        }
+    }
+}
+
+fn assemble_disjoint_map<K, V>(
+    shards: &mut [AccumShard],
+    mut take_map: impl FnMut(&mut AccumShard) -> FxHashMap<K, V>,
+) -> FxHashMap<K, V>
+where
+    K: Eq + Hash,
+{
+    let mut total = 0usize;
+    let mut parts: Vec<FxHashMap<K, V>> = Vec::with_capacity(shards.len());
+    for s in shards.iter_mut() {
+        let m = take_map(s);
+        total += m.len();
+        parts.push(m);
+    }
+    let mut out = FxHashMap::with_capacity_and_hasher(total, Default::default());
+    for m in parts {
+        out.extend(m);
+    }
+    out
+}
+
+fn assemble_disjoint_allele_obs(shards: &mut [AccumShard]) -> CompactAlleleObsMap {
+    let total_slots: usize = shards.iter().map(|s| s.allele_obs.slots.len()).sum();
+    let total_multi: usize = shards.iter().map(|s| s.allele_obs.multi.len()).sum();
+    let mut slots = FxHashMap::with_capacity_and_hasher(total_slots, Default::default());
+    let mut multi = Vec::with_capacity(total_multi);
+    for s in shards.iter_mut() {
+        let part = std::mem::take(&mut s.allele_obs);
+        let base = multi.len() as u64;
+        multi.extend(part.multi);
+        for (k, v) in part.slots {
+            let mapped = if (v & MULTI_ALLELE_TAG) != 0 {
+                MULTI_ALLELE_TAG | ((v & !MULTI_ALLELE_TAG) + base)
+            } else {
+                v
+            };
+            slots.insert(k, mapped);
+        }
+    }
+    CompactAlleleObsMap { slots, multi }
+}
+
+impl ShardedGlobalAccum {
+    fn new(num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(AccumShard::default())),
+            scalars: Mutex::new(GlobalScalars::new(num_fp_snps, num_microbial_taxa)),
+            num_microbial_taxa,
+        }
+    }
+
+    fn maybe_flush_worker(&self, ws: &mut WorkerState, worker_id: usize) {
+        ws.chunks_processed += 1;
+        let acc = &mut ws.acc;
+        if acc.clip_clusters.len() >= CLIP_FLUSH_THRESHOLD {
+            flush_fxmap_to_shards(
+                &mut acc.clip_clusters,
+                CLIP_FLUSH_THRESHOLD * 2,
+                worker_id,
+                &self.shards,
+                shard_for_clip,
+                |s| &mut s.clip_clusters,
+                |e, v| e.merge_from(&v),
+            );
+        }
+        if acc.jnc_reach.len() >= JNC_FLUSH_THRESHOLD {
+            flush_fxmap_to_shards(
+                &mut acc.jnc_reach,
+                JNC_FLUSH_THRESHOLD * 2,
+                worker_id,
+                &self.shards,
+                shard_for_jnc,
+                |s| &mut s.jnc_reach,
+                |e, v| e.merge_from(&v),
+            );
+        }
+        if acc.ec_counts.len() >= EC_FLUSH_THRESHOLD {
+            flush_fxmap_to_shards(
+                &mut acc.ec_counts,
+                EC_FLUSH_THRESHOLD * 2,
+                worker_id,
+                &self.shards,
+                shard_from_fxhash,
+                |s| &mut s.ec_counts,
+                |e, v| *e += v,
+            );
+        }
+        if acc.allele_obs.slots.len() >= ALLELE_SLOTS_FLUSH_THRESHOLD
+            || acc.allele_obs.multi.len() >= ALLELE_MULTI_FLUSH_THRESHOLD
+        {
+            flush_allele_obs_to_shards(&mut acc.allele_obs, true, worker_id, &self.shards);
+        }
+        if acc.cis_alt_jnc.len() >= CIS_FLUSH_THRESHOLD {
+            flush_fxmap_to_shards(
+                &mut acc.cis_alt_jnc,
+                CIS_FLUSH_THRESHOLD * 2,
+                worker_id,
+                &self.shards,
+                shard_for_cis,
+                |s| &mut s.cis_alt_jnc,
+                |e, v| e.merge_from(&v),
+            );
+        }
+        if acc.indel_obs.len() >= INDEL_FLUSH_THRESHOLD {
+            flush_fxmap_to_shards(
+                &mut acc.indel_obs,
+                INDEL_FLUSH_THRESHOLD * 2,
+                worker_id,
+                &self.shards,
+                shard_from_fxhash,
+                |s| &mut s.indel_obs,
+                |e, v| e.merge_from(&v),
+            );
+        }
+        if acc.fusions.spanning.len() >= FUSION_FLUSH_THRESHOLD {
+            flush_fxmap_to_shards(
+                &mut acc.fusions.spanning,
+                FUSION_FLUSH_THRESHOLD * 2,
+                worker_id,
+                &self.shards,
+                shard_for_fusion_span,
+                |s| &mut s.fusion_spanning,
+                |e, v| e.merge_from(&v),
+            );
+        }
+        if acc.fusions.splits.len() >= FUSION_FLUSH_THRESHOLD {
+            flush_fxmap_to_shards(
+                &mut acc.fusions.splits,
+                FUSION_FLUSH_THRESHOLD * 2,
+                worker_id,
+                &self.shards,
+                shard_from_fxhash,
+                |s| &mut s.fusion_splits,
+                |e, v| e.merge_from(&v),
+            );
+        }
+        if self.num_microbial_taxa > 0 && (ws.chunks_processed & MICROBIAL_CHECK_CHUNK_MASK) == 0 {
+            let kmer_cnt: usize = acc
+                .microbial
+                .taxon_unique_kmers
+                .iter()
+                .map(FxHashSet::len)
+                .sum::<usize>()
+                + acc
+                    .microbial
+                    .shared_unique_kmers
+                    .iter()
+                    .map(FxHashSet::len)
+                    .sum::<usize>();
+            if kmer_cnt >= MICROBIAL_FLUSH_THRESHOLD {
+                let m = std::mem::replace(
+                    &mut acc.microbial,
+                    MicrobialAccum::new(self.num_microbial_taxa),
+                );
+                let mut sg = self.scalars.lock().unwrap();
+                sg.microbial.merge_from(m);
+            }
+        }
+    }
+
+    fn flush_all_worker(&self, mut acc: ChunkAccum, worker_id: usize) {
+        flush_fxmap_to_shards(
+            &mut acc.clip_clusters,
+            0,
+            worker_id,
+            &self.shards,
+            shard_for_clip,
+            |s| &mut s.clip_clusters,
+            |e, v| e.merge_from(&v),
+        );
+        flush_fxmap_to_shards(
+            &mut acc.jnc_reach,
+            0,
+            worker_id,
+            &self.shards,
+            shard_for_jnc,
+            |s| &mut s.jnc_reach,
+            |e, v| e.merge_from(&v),
+        );
+        flush_fxmap_to_shards(
+            &mut acc.ec_counts,
+            0,
+            worker_id,
+            &self.shards,
+            shard_from_fxhash,
+            |s| &mut s.ec_counts,
+            |e, v| *e += v,
+        );
+        flush_allele_obs_to_shards(&mut acc.allele_obs, false, worker_id, &self.shards);
+        flush_fxmap_to_shards(
+            &mut acc.cis_alt_jnc,
+            0,
+            worker_id,
+            &self.shards,
+            shard_for_cis,
+            |s| &mut s.cis_alt_jnc,
+            |e, v| e.merge_from(&v),
+        );
+        flush_fxmap_to_shards(
+            &mut acc.indel_obs,
+            0,
+            worker_id,
+            &self.shards,
+            shard_from_fxhash,
+            |s| &mut s.indel_obs,
+            |e, v| e.merge_from(&v),
+        );
+        flush_fxmap_to_shards(
+            &mut acc.fusions.spanning,
+            0,
+            worker_id,
+            &self.shards,
+            shard_for_fusion_span,
+            |s| &mut s.fusion_spanning,
+            |e, v| e.merge_from(&v),
+        );
+        flush_fxmap_to_shards(
+            &mut acc.fusions.splits,
+            0,
+            worker_id,
+            &self.shards,
+            shard_from_fxhash,
+            |s| &mut s.fusion_splits,
+            |e, v| e.merge_from(&v),
+        );
+
+        let mut sg = self.scalars.lock().unwrap();
+        sg.total_reads += acc.total_reads;
+        sg.mapped_reads += acc.mapped_reads;
+        sg.variant_pass_reads += acc.variant_pass_reads;
+        sg.paralog_filtered_reads += acc.paralog_filtered_reads;
+        sg.decoy_filtered_reads += acc.decoy_filtered_reads;
+        sg.overlapping_gene_tie_reads += acc.overlapping_gene_tie_reads;
+        sg.read_len_sum += acc.read_len_sum;
+        sg.fld.merge_from(&acc.fld);
+        for (dst, src) in sg.fp_counts.iter_mut().zip(acc.fp_counts.iter()) {
+            dst.merge_from(src);
+        }
+        sg.microbial.merge_from(acc.microbial);
+    }
 }
 
 /// Drain per-chunk soft-clip clusters into the persistent worker accumulator, preserving the exact
@@ -1400,6 +1771,9 @@ fn flush_chunk_clips(
         dst.entry(k)
             .and_modify(|e| e.merge_from(&v))
             .or_insert(v);
+    }
+    if chunk_clips.capacity() > CLIP_FLUSH_THRESHOLD * 2 {
+        *chunk_clips = FxHashMap::default();
     }
 }
 
@@ -3140,6 +3514,7 @@ struct WorkerState {
     indel_scratch: IndelScratch,
     buf_a: Vec<u8>,
     buf_b: Vec<u8>,
+    chunks_processed: usize,
 }
 
 impl WorkerState {
@@ -3151,6 +3526,30 @@ impl WorkerState {
             indel_scratch: IndelScratch::default(),
             buf_a: Vec::with_capacity(256),
             buf_b: Vec::with_capacity(256),
+            chunks_processed: 0,
+        }
+    }
+
+    fn finish_into(
+        self,
+        sharded: Option<&ShardedGlobalAccum>,
+        worker_id: usize,
+    ) -> Option<ChunkAccum> {
+        let Self {
+            acc,
+            chunk_clips,
+            scratch,
+            indel_scratch,
+            buf_a,
+            buf_b,
+            ..
+        } = self;
+        drop((chunk_clips, scratch, indel_scratch, buf_a, buf_b));
+        if let Some(sh) = sharded {
+            sh.flush_all_worker(acc, worker_id);
+            None
+        } else {
+            Some(acc)
         }
     }
 }
@@ -3529,6 +3928,9 @@ pub fn run_single_pass_profile_compact(
     let n_threads = rayon::current_num_threads().max(1);
     let chunk_size = cfg.chunk_size.max(256);
     let pool_cap = (n_threads * 2).max(cfg.chunks_per_wave).max(4);
+    let sharded = (n_threads > 1)
+        .then(|| ShardedGlobalAccum::new(tracked.num_fp_snps, num_microbial_taxa));
+    let sharded_ref = sharded.as_ref();
 
     let worker_accs: Vec<ChunkAccum> = if is_paired {
         let mut reader = if cfg.interleaved {
@@ -3572,7 +3974,8 @@ pub fn run_single_pass_profile_compact(
                 }
                 let initial_queue = Mutex::new(VecDeque::from(initial_chunks));
                 let align_cfg_ref = &align_cfg;
-                rayon::broadcast(|_| {
+                rayon::broadcast(|ctx| {
+                    let worker_id = ctx.index();
                     let mut state: Option<WorkerState> = None;
                     while let Some((c1, c2)) = initial_queue.lock().unwrap().pop_front() {
                         let ws = state.get_or_insert_with(|| {
@@ -3594,8 +3997,11 @@ pub fn run_single_pass_profile_compact(
                             &c2,
                             ws,
                         );
+                        if let Some(sh) = sharded_ref {
+                            sh.maybe_flush_worker(ws, worker_id);
+                        }
                     }
-                    state.map(|ws| ws.acc)
+                    state.and_then(|ws| ws.finish_into(sharded_ref, worker_id))
                 })
                 .into_iter()
                 .flatten()
@@ -3643,7 +4049,8 @@ pub fn run_single_pass_profile_compact(
                 let abort = AtomicBool::new(false);
                 let align_cfg_ref = &align_cfg;
 
-                let worker_opts = rayon::broadcast(|_| {
+                let worker_opts = rayon::broadcast(|ctx| {
+                    let worker_id = ctx.index();
                     let mut state: Option<WorkerState> = None;
                     let mut initial_done = !has_initial;
                     loop {
@@ -3697,8 +4104,15 @@ pub fn run_single_pass_profile_compact(
                             ws,
                         );
                         let _ = free_tx.try_send(pair);
+                        if let Some(sh) = sharded_ref {
+                            sh.maybe_flush_worker(ws, worker_id);
+                        }
                     }
-                    state.map(|ws| ws.acc)
+                    if abort.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        state.and_then(|ws| ws.finish_into(sharded_ref, worker_id))
+                    }
                 });
 
                 drop(free_tx);
@@ -3743,7 +4157,8 @@ pub fn run_single_pass_profile_compact(
                 }
                 let initial_queue = Mutex::new(VecDeque::from(initial_chunks));
                 let align_cfg_ref = &align_cfg;
-                rayon::broadcast(|_| {
+                rayon::broadcast(|ctx| {
+                    let worker_id = ctx.index();
                     let mut state: Option<WorkerState> = None;
                     while let Some(ch) = initial_queue.lock().unwrap().pop_front() {
                         let ws = state.get_or_insert_with(|| {
@@ -3764,8 +4179,11 @@ pub fn run_single_pass_profile_compact(
                             &ch,
                             ws,
                         );
+                        if let Some(sh) = sharded_ref {
+                            sh.maybe_flush_worker(ws, worker_id);
+                        }
                     }
-                    state.map(|ws| ws.acc)
+                    state.and_then(|ws| ws.finish_into(sharded_ref, worker_id))
                 })
                 .into_iter()
                 .flatten()
@@ -3811,7 +4229,8 @@ pub fn run_single_pass_profile_compact(
                 let abort = AtomicBool::new(false);
                 let align_cfg_ref = &align_cfg;
 
-                let worker_opts = rayon::broadcast(|_| {
+                let worker_opts = rayon::broadcast(|ctx| {
+                    let worker_id = ctx.index();
                     let mut state: Option<WorkerState> = None;
                     let mut initial_done = !has_initial;
                     loop {
@@ -3864,8 +4283,15 @@ pub fn run_single_pass_profile_compact(
                             ws,
                         );
                         let _ = free_tx.try_send(ch);
+                        if let Some(sh) = sharded_ref {
+                            sh.maybe_flush_worker(ws, worker_id);
+                        }
                     }
-                    state.map(|ws| ws.acc)
+                    if abort.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        state.and_then(|ws| ws.finish_into(sharded_ref, worker_id))
+                    }
                 });
 
                 drop(free_tx);
@@ -3883,7 +4309,98 @@ pub fn run_single_pass_profile_compact(
         }
     };
 
-    let global_acc = reduce_chunk_accums(worker_accs)
+    if let Some(sharded) = sharded {
+        let scalars = sharded.scalars.into_inner().unwrap();
+        let mut shards: Vec<AccumShard> = sharded
+            .shards
+            .into_iter()
+            .map(|m| m.into_inner().unwrap())
+            .collect();
+
+        let mean_read_len = if scalars.total_reads > 0 {
+            let denom = if is_paired {
+                (scalars.total_reads * 2) as f64
+            } else {
+                scalars.total_reads as f64
+            };
+            (scalars.read_len_sum as f64) / denom
+        } else {
+            100.0
+        };
+
+        let (mean_frag_len, tx_eff_len) = if is_paired {
+            let fld = scalars.fld.finalize(200.0, 50.0);
+            let eff: Vec<f64> = idx
+                .transcripts()
+                .iter()
+                .map(|t| fld.effective_length(t.seq_len))
+                .collect();
+            (Some(fld.mean), eff)
+        } else {
+            let eff: Vec<f64> = idx
+                .transcripts()
+                .iter()
+                .map(|t| single_end_effective_length(t.seq_len, mean_read_len))
+                .collect();
+            (None, eff)
+        };
+
+        let total_ecs: usize = shards.iter().map(|s| s.ec_counts.len()).sum();
+        let mut ecs: Vec<(SmallVec<[u32; 4]>, f64)> = Vec::with_capacity(total_ecs);
+        for s in &mut shards {
+            ecs.extend(std::mem::take(&mut s.ec_counts));
+        }
+        ecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let vbem = solve_cc_vbem(idx, &ecs, tx_eff_len, &cfg.vbem, None);
+        drop(ecs);
+        let reconstructed = depths.finalize_depths();
+
+        // Assemble each disjoint map sequentially so at most one map's target table overlaps with
+        // its draining shards, after worker state, FASTQ pool, and ec_counts are already freed.
+        let fusion_spanning =
+            assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.fusion_spanning));
+        let fusion_splits =
+            assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.fusion_splits));
+        let indel_obs = assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.indel_obs));
+        let cis_alt_jnc =
+            assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.cis_alt_jnc));
+        let allele_obs = assemble_disjoint_allele_obs(&mut shards);
+        let jnc_reach = assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.jnc_reach));
+        let clip_clusters =
+            assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.clip_clusters));
+        drop(shards);
+
+        return Ok(ProfileResult {
+            total_reads: scalars.total_reads,
+            mapped_reads: scalars.mapped_reads,
+            variant_pass_reads: scalars.variant_pass_reads,
+            paralog_filtered_reads: scalars.paralog_filtered_reads,
+            decoy_filtered_reads: scalars.decoy_filtered_reads,
+            overlapping_gene_tie_reads: scalars.overlapping_gene_tie_reads,
+            resolved_strand_mode: align_cfg.strand_mode,
+            mean_read_len,
+            mean_frag_len,
+            elapsed_secs: t0.elapsed().as_secs_f64(),
+            allele_obs,
+            indel_obs,
+            jnc_reach,
+            cis_alt_jnc,
+            clip_clusters,
+            fp_counts: scalars.fp_counts,
+            microbial: scalars.microbial,
+            fusions: FusionAccum {
+                spanning: fusion_spanning,
+                splits: fusion_splits,
+            },
+            depths: reconstructed,
+            vbem,
+        });
+    }
+
+    let global_acc = worker_accs
+        .into_iter()
+        .next()
         .unwrap_or_else(|| ChunkAccum::new(tracked.num_fp_snps, num_microbial_taxa));
 
     let mean_read_len = if global_acc.total_reads > 0 {
