@@ -34,49 +34,117 @@ pub struct ClipBreakKey {
     pub is_right_clip: bool,
 }
 
+/// Full per-breakpoint base-vote table allocated only once a breakpoint sees `>= 2` clips.
+#[derive(Clone, Debug)]
+struct FullClipCluster {
+    total_clips: u32,
+    fwd_clips: u32,
+    rev_clips: u32,
+    bq_sum: u32,
+    unique_starts: UniqueStartTracker,
+    /// `[A, C, G, T]` vote counts at distance `d in 0..MAX_RESCUE_CLIP_LEN` from breakpoint.
+    pos_votes: [[u16; 4]; MAX_RESCUE_CLIP_LEN],
+}
+
+#[derive(Copy, Clone)]
+struct SingleClipData {
+    is_fwd: bool,
+    mean_bq: u8,
+    valid_hi: u16,
+    frag_hash: u32,
+    valid_lo: u32,
+    seq_hi: u32,
+    seq_lo: u64,
+}
+
+#[derive(Clone, Debug)]
+enum ClipClusterRepr {
+    Empty,
+    SingleFwd {
+        mean_bq: u8,
+        valid_hi: u16,
+        frag_hash: u32,
+        valid_lo: u32,
+        seq_hi: u32,
+        seq_lo: u64,
+    },
+    SingleRev {
+        mean_bq: u8,
+        valid_hi: u16,
+        frag_hash: u32,
+        valid_lo: u32,
+        seq_hi: u32,
+        seq_lo: u64,
+    },
+    Multi(Box<FullClipCluster>),
+}
+
 /// Compact per-breakpoint base-vote table for building a soft-clip consensus overhang.
 ///
-/// For `is_right_clip == true`, `pos_votes[d]` votes for the base `d` bp downstream of `csg_pos`.
-/// For `is_right_clip == false`, `pos_votes[d]` votes for the base `d + 1` bp upstream of `csg_pos`
+/// Singleton breakpoints (`~88%` of breakpoints) are stored inline in 24 bytes using 2-bit
+/// base encoding plus a 48-bit valid-base mask (`A/C/G/T` vs absent/`N`), allocating
+/// `Box<FullClipCluster>` only upon a breakpoint's 2nd clip or merge.
+///
+/// For `is_right_clip == true`, position `d` votes for the nucleotide `d` bp downstream of `csg_pos`.
+/// For `is_right_clip == false`, position `d` votes for the nucleotide `d + 1` bp upstream of `csg_pos`
 /// (i.e., moving outward away from the aligned exon into the left soft-clip!).
 #[derive(Clone, Debug)]
 pub struct ClipCluster {
-    pub total_clips: u32,
-    pub fwd_clips: u32,
-    pub rev_clips: u32,
-    pub bq_sum: u32,
-    pub unique_starts: UniqueStartTracker,
-    /// `[A, C, G, T]` vote counts at distance `d in 0..MAX_RESCUE_CLIP_LEN` from breakpoint.
-    pub pos_votes: [[u16; 4]; MAX_RESCUE_CLIP_LEN],
+    repr: ClipClusterRepr,
 }
+
+const _: () = assert!(MAX_RESCUE_CLIP_LEN == 48);
+const _: () = assert!(std::mem::size_of::<ClipCluster>() <= 24);
 
 impl Default for ClipCluster {
     fn default() -> Self {
         Self {
-            total_clips: 0,
-            fwd_clips: 0,
-            rev_clips: 0,
-            bq_sum: 0,
-            unique_starts: UniqueStartTracker::default(),
-            pos_votes: [[0u16; 4]; MAX_RESCUE_CLIP_LEN],
+            repr: ClipClusterRepr::Empty,
         }
     }
 }
 
-impl ClipCluster {
-    #[inline]
-    fn base_idx(b: u8) -> Option<usize> {
-        match b {
-            b'A' | b'a' => Some(0),
-            b'C' | b'c' => Some(1),
-            b'G' | b'g' => Some(2),
-            b'T' | b't' => Some(3),
-            _ => None,
-        }
+#[inline]
+fn add_single_votes_to(
+    pos_votes: &mut [[u16; 4]; MAX_RESCUE_CLIP_LEN],
+    seq_lo: u64,
+    seq_hi: u32,
+    valid_lo: u32,
+    valid_hi: u16,
+) {
+    let mut v = valid_lo;
+    while v != 0 {
+        let d = v.trailing_zeros() as usize;
+        v &= v - 1;
+        let bi = ((seq_lo >> (2 * d)) & 3) as usize;
+        pos_votes[d][bi] = pos_votes[d][bi].saturating_add(1);
+    }
+    let mut vh = valid_hi;
+    while vh != 0 {
+        let j = vh.trailing_zeros() as usize;
+        vh &= vh - 1;
+        let bi = ((seq_hi >> (2 * j)) & 3) as usize;
+        pos_votes[32 + j][bi] = pos_votes[32 + j][bi].saturating_add(1);
+    }
+}
+
+impl FullClipCluster {
+    fn from_single(s: SingleClipData) -> Box<Self> {
+        let mut unique_starts = UniqueStartTracker::default();
+        unique_starts.record(s.frag_hash);
+        let mut pos_votes = [[0u16; 4]; MAX_RESCUE_CLIP_LEN];
+        add_single_votes_to(&mut pos_votes, s.seq_lo, s.seq_hi, s.valid_lo, s.valid_hi);
+        Box::new(Self {
+            total_clips: 1,
+            fwd_clips: u32::from(s.is_fwd),
+            rev_clips: u32::from(!s.is_fwd),
+            bq_sum: s.mean_bq as u32,
+            unique_starts,
+            pos_votes,
+        })
     }
 
-    /// Record one oriented clipped sequence (`outward` order: index 0 is immediately adjacent to breakpoint).
-    pub fn record_outward_clip(
+    fn record_outward_clip(
         &mut self,
         outward_seq: &[u8],
         mean_bq: u8,
@@ -94,14 +162,32 @@ impl ClipCluster {
 
         if self.total_clips <= MAX_CLIPS_PER_BREAKPOINT {
             for (d, &b) in outward_seq.iter().take(MAX_RESCUE_CLIP_LEN).enumerate() {
-                if let Some(bi) = Self::base_idx(b) {
+                if let Some(bi) = ClipCluster::base_idx(b) {
                     self.pos_votes[d][bi] = self.pos_votes[d][bi].saturating_add(1);
                 }
             }
         }
     }
 
-    pub fn merge_from(&mut self, other: &Self) {
+    fn merge_single(&mut self, s: SingleClipData) {
+        self.total_clips = self.total_clips.saturating_add(1);
+        if s.is_fwd {
+            self.fwd_clips = self.fwd_clips.saturating_add(1);
+        } else {
+            self.rev_clips = self.rev_clips.saturating_add(1);
+        }
+        self.bq_sum = self.bq_sum.saturating_add(s.mean_bq as u32);
+        self.unique_starts.record(s.frag_hash);
+        add_single_votes_to(
+            &mut self.pos_votes,
+            s.seq_lo,
+            s.seq_hi,
+            s.valid_lo,
+            s.valid_hi,
+        );
+    }
+
+    fn merge_full(&mut self, other: &Self) {
         self.total_clips = self.total_clips.saturating_add(other.total_clips);
         self.fwd_clips = self.fwd_clips.saturating_add(other.fwd_clips);
         self.rev_clips = self.rev_clips.saturating_add(other.rev_clips);
@@ -113,30 +199,393 @@ impl ClipCluster {
             }
         }
     }
+}
+
+impl ClipCluster {
+    #[inline]
+    fn base_idx(b: u8) -> Option<usize> {
+        match b {
+            b'A' | b'a' => Some(0),
+            b'C' | b'c' => Some(1),
+            b'G' | b'g' => Some(2),
+            b'T' | b't' => Some(3),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn encode_single_seq(outward_seq: &[u8]) -> (u64, u32, u32, u16) {
+        let len = outward_seq.len().min(MAX_RESCUE_CLIP_LEN);
+        let lo_len = len.min(32);
+        let mut seq_lo = 0u64;
+        let mut valid_lo = 0u32;
+        for (d, &b) in outward_seq[..lo_len].iter().enumerate() {
+            if let Some(bi) = Self::base_idx(b) {
+                valid_lo |= 1u32 << d;
+                seq_lo |= (bi as u64) << (2 * d);
+            }
+        }
+        let mut seq_hi = 0u32;
+        let mut valid_hi = 0u16;
+        if len > 32 {
+            for (j, &b) in outward_seq[32..len].iter().enumerate() {
+                if let Some(bi) = Self::base_idx(b) {
+                    valid_hi |= 1u16 << j;
+                    seq_hi |= (bi as u32) << (2 * j);
+                }
+            }
+        }
+        (seq_lo, seq_hi, valid_lo, valid_hi)
+    }
+
+    #[inline]
+    fn as_single(&self) -> Option<SingleClipData> {
+        match self.repr {
+            ClipClusterRepr::SingleFwd {
+                mean_bq,
+                valid_hi,
+                frag_hash,
+                valid_lo,
+                seq_hi,
+                seq_lo,
+            } => Some(SingleClipData {
+                is_fwd: true,
+                mean_bq,
+                valid_hi,
+                frag_hash,
+                valid_lo,
+                seq_hi,
+                seq_lo,
+            }),
+            ClipClusterRepr::SingleRev {
+                mean_bq,
+                valid_hi,
+                frag_hash,
+                valid_lo,
+                seq_hi,
+                seq_lo,
+            } => Some(SingleClipData {
+                is_fwd: false,
+                mean_bq,
+                valid_hi,
+                frag_hash,
+                valid_lo,
+                seq_hi,
+                seq_lo,
+            }),
+            ClipClusterRepr::Empty | ClipClusterRepr::Multi(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn total_clips(&self) -> u32 {
+        match &self.repr {
+            ClipClusterRepr::Empty => 0,
+            ClipClusterRepr::SingleFwd { .. } | ClipClusterRepr::SingleRev { .. } => 1,
+            ClipClusterRepr::Multi(full) => full.total_clips,
+        }
+    }
+
+    #[inline]
+    pub fn fwd_clips(&self) -> u32 {
+        match &self.repr {
+            ClipClusterRepr::Empty | ClipClusterRepr::SingleRev { .. } => 0,
+            ClipClusterRepr::SingleFwd { .. } => 1,
+            ClipClusterRepr::Multi(full) => full.fwd_clips,
+        }
+    }
+
+    #[inline]
+    pub fn rev_clips(&self) -> u32 {
+        match &self.repr {
+            ClipClusterRepr::Empty | ClipClusterRepr::SingleFwd { .. } => 0,
+            ClipClusterRepr::SingleRev { .. } => 1,
+            ClipClusterRepr::Multi(full) => full.rev_clips,
+        }
+    }
+
+    #[inline]
+    pub fn bq_sum(&self) -> u32 {
+        match &self.repr {
+            ClipClusterRepr::Empty => 0,
+            ClipClusterRepr::SingleFwd { mean_bq, .. }
+            | ClipClusterRepr::SingleRev { mean_bq, .. } => *mean_bq as u32,
+            ClipClusterRepr::Multi(full) => full.bq_sum,
+        }
+    }
+
+    #[inline]
+    pub fn unique_starts_count(&self) -> u32 {
+        match &self.repr {
+            ClipClusterRepr::Empty => 0,
+            ClipClusterRepr::SingleFwd { .. } | ClipClusterRepr::SingleRev { .. } => 1,
+            ClipClusterRepr::Multi(full) => full.unique_starts.count(),
+        }
+    }
+
+    #[inline]
+    pub fn pos_votes_at(&self, d: usize) -> [u16; 4] {
+        let mut out = [0u16; 4];
+        if d >= MAX_RESCUE_CLIP_LEN {
+            return out;
+        }
+        match &self.repr {
+            ClipClusterRepr::Empty => out,
+            ClipClusterRepr::SingleFwd {
+                seq_lo,
+                seq_hi,
+                valid_lo,
+                valid_hi,
+                ..
+            }
+            | ClipClusterRepr::SingleRev {
+                seq_lo,
+                seq_hi,
+                valid_lo,
+                valid_hi,
+                ..
+            } => {
+                if d < 32 {
+                    if (*valid_lo & (1u32 << d)) != 0 {
+                        let bi = ((*seq_lo >> (2 * d)) & 3) as usize;
+                        out[bi] = 1;
+                    }
+                } else {
+                    let j = d - 32;
+                    if (*valid_hi & (1u16 << j)) != 0 {
+                        let bi = ((*seq_hi >> (2 * j)) & 3) as usize;
+                        out[bi] = 1;
+                    }
+                }
+                out
+            }
+            ClipClusterRepr::Multi(full) => full.pos_votes[d],
+        }
+    }
+
+    pub(crate) fn from_single_clip(
+        outward_seq: &[u8],
+        mean_bq: u8,
+        is_fwd: bool,
+        frag_hash: u32,
+    ) -> Self {
+        let (seq_lo, seq_hi, valid_lo, valid_hi) = Self::encode_single_seq(outward_seq);
+        let repr = if is_fwd {
+            ClipClusterRepr::SingleFwd {
+                mean_bq,
+                valid_hi,
+                frag_hash,
+                valid_lo,
+                seq_hi,
+                seq_lo,
+            }
+        } else {
+            ClipClusterRepr::SingleRev {
+                mean_bq,
+                valid_hi,
+                frag_hash,
+                valid_lo,
+                seq_hi,
+                seq_lo,
+            }
+        };
+        Self { repr }
+    }
+
+    /// Record one oriented clipped sequence (`outward` order: index 0 is immediately adjacent to breakpoint).
+    pub fn record_outward_clip(
+        &mut self,
+        outward_seq: &[u8],
+        mean_bq: u8,
+        is_fwd: bool,
+        frag_hash: u32,
+    ) {
+        match &mut self.repr {
+            ClipClusterRepr::Empty => {
+                *self = Self::from_single_clip(outward_seq, mean_bq, is_fwd, frag_hash);
+            }
+            ClipClusterRepr::Multi(full) => {
+                full.record_outward_clip(outward_seq, mean_bq, is_fwd, frag_hash);
+            }
+            ClipClusterRepr::SingleFwd {
+                mean_bq: sm,
+                valid_hi,
+                frag_hash: sf,
+                valid_lo,
+                seq_hi,
+                seq_lo,
+            } => {
+                let mut full = FullClipCluster::from_single(SingleClipData {
+                    is_fwd: true,
+                    mean_bq: *sm,
+                    valid_hi: *valid_hi,
+                    frag_hash: *sf,
+                    valid_lo: *valid_lo,
+                    seq_hi: *seq_hi,
+                    seq_lo: *seq_lo,
+                });
+                full.record_outward_clip(outward_seq, mean_bq, is_fwd, frag_hash);
+                self.repr = ClipClusterRepr::Multi(full);
+            }
+            ClipClusterRepr::SingleRev {
+                mean_bq: sm,
+                valid_hi,
+                frag_hash: sf,
+                valid_lo,
+                seq_hi,
+                seq_lo,
+            } => {
+                let mut full = FullClipCluster::from_single(SingleClipData {
+                    is_fwd: false,
+                    mean_bq: *sm,
+                    valid_hi: *valid_hi,
+                    frag_hash: *sf,
+                    valid_lo: *valid_lo,
+                    seq_hi: *seq_hi,
+                    seq_lo: *seq_lo,
+                });
+                full.record_outward_clip(outward_seq, mean_bq, is_fwd, frag_hash);
+                self.repr = ClipClusterRepr::Multi(full);
+            }
+        }
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if matches!(other.repr, ClipClusterRepr::Empty) {
+            return;
+        }
+        if matches!(self.repr, ClipClusterRepr::Empty) {
+            self.repr = other.repr.clone();
+            return;
+        }
+        if let Some(self_s) = self.as_single() {
+            let mut full = FullClipCluster::from_single(self_s);
+            if let Some(other_s) = other.as_single() {
+                full.merge_single(other_s);
+            } else if let ClipClusterRepr::Multi(other_full) = &other.repr {
+                full.merge_full(other_full);
+            }
+            self.repr = ClipClusterRepr::Multi(full);
+            return;
+        }
+        if let ClipClusterRepr::Multi(dst) = &mut self.repr {
+            if let Some(other_s) = other.as_single() {
+                dst.merge_single(other_s);
+            } else if let ClipClusterRepr::Multi(other_full) = &other.repr {
+                dst.merge_full(other_full);
+            }
+        }
+    }
+
+    /// Consume and merge `other` into `self`, reusing `other`'s heap `FullClipCluster` when
+    /// `self` is a singleton and `other` is already multi-clip.
+    pub(crate) fn merge_owned(&mut self, other: Self) {
+        if matches!(other.repr, ClipClusterRepr::Empty) {
+            return;
+        }
+        if matches!(self.repr, ClipClusterRepr::Empty) {
+            self.repr = other.repr;
+            return;
+        }
+        if let Some(self_s) = self.as_single() {
+            match other.repr {
+                ClipClusterRepr::Multi(mut other_full) => {
+                    other_full.merge_single(self_s);
+                    self.repr = ClipClusterRepr::Multi(other_full);
+                }
+                _ => {
+                    let mut full = FullClipCluster::from_single(self_s);
+                    if let Some(other_s) = other.as_single() {
+                        full.merge_single(other_s);
+                    }
+                    self.repr = ClipClusterRepr::Multi(full);
+                }
+            }
+            return;
+        }
+        if let ClipClusterRepr::Multi(dst) = &mut self.repr {
+            if let Some(other_s) = other.as_single() {
+                dst.merge_single(other_s);
+            } else if let ClipClusterRepr::Multi(other_full) = &other.repr {
+                dst.merge_full(other_full);
+            }
+        }
+    }
 
     /// Build consensus sequence outward from the breakpoint, stopping once coverage drops below
     /// `min_pos_cov` or consensus agreement drops below 70%.
     pub fn build_consensus(&self, min_pos_cov: u16) -> Vec<u8> {
         const BASES: [u8; 4] = *b"ACGT";
-        let mut out = Vec::with_capacity(MAX_RESCUE_CLIP_LEN);
-        for votes in self.pos_votes.iter().take(MAX_RESCUE_CLIP_LEN) {
-            let tot: u32 = votes.iter().map(|&v| v as u32).sum();
-            if tot < (min_pos_cov as u32) {
-                break;
-            }
-            let (mut best_b, mut best_v) = (0usize, 0u16);
-            for (b, &v) in votes.iter().enumerate() {
-                if v > best_v {
-                    best_v = v;
-                    best_b = b;
+        match &self.repr {
+            ClipClusterRepr::Empty => {
+                if min_pos_cov == 0 {
+                    vec![b'A'; MAX_RESCUE_CLIP_LEN]
+                } else {
+                    Vec::new()
                 }
             }
-            if (best_v as u32) * 10 < tot * 7 {
-                break;
+            ClipClusterRepr::SingleFwd {
+                seq_lo,
+                seq_hi,
+                valid_lo,
+                valid_hi,
+                ..
             }
-            out.push(BASES[best_b]);
+            | ClipClusterRepr::SingleRev {
+                seq_lo,
+                seq_hi,
+                valid_lo,
+                valid_hi,
+                ..
+            } => {
+                if min_pos_cov > 1 {
+                    return Vec::new();
+                }
+                let mut out = Vec::with_capacity(MAX_RESCUE_CLIP_LEN);
+                for d in 0..32usize {
+                    if (*valid_lo & (1u32 << d)) != 0 {
+                        let bi = ((*seq_lo >> (2 * d)) & 3) as usize;
+                        out.push(BASES[bi]);
+                    } else if min_pos_cov == 0 {
+                        out.push(b'A');
+                    } else {
+                        return out;
+                    }
+                }
+                for j in 0..16usize {
+                    if (*valid_hi & (1u16 << j)) != 0 {
+                        let bi = ((*seq_hi >> (2 * j)) & 3) as usize;
+                        out.push(BASES[bi]);
+                    } else if min_pos_cov == 0 {
+                        out.push(b'A');
+                    } else {
+                        return out;
+                    }
+                }
+                out
+            }
+            ClipClusterRepr::Multi(full) => {
+                let mut out = Vec::with_capacity(MAX_RESCUE_CLIP_LEN);
+                for votes in full.pos_votes.iter().take(MAX_RESCUE_CLIP_LEN) {
+                    let tot: u32 = votes.iter().map(|&v| v as u32).sum();
+                    if tot < (min_pos_cov as u32) {
+                        break;
+                    }
+                    let (mut best_b, mut best_v) = (0usize, 0u16);
+                    for (b, &v) in votes.iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_b = b;
+                        }
+                    }
+                    if (best_v as u32) * 10 < tot * 7 {
+                        break;
+                    }
+                    out.push(BASES[best_b]);
+                }
+                out
+            }
         }
-        out
     }
 }
 
@@ -251,10 +700,21 @@ pub fn record_seeded_unmapped_clip(
                 csg_pos: last_good_rc as u32,
                 is_right_clip: true,
             };
-            clusters
-                .entry(key)
-                .or_default()
-                .record_outward_clip(&oseq[last_good_rq..], mean_q, is_fwd, frag_hash);
+            use std::collections::hash_map::Entry;
+            match clusters.entry(key) {
+                Entry::Occupied(mut o) => {
+                    o.get_mut()
+                        .record_outward_clip(&oseq[last_good_rq..], mean_q, is_fwd, frag_hash);
+                }
+                Entry::Vacant(vac) => {
+                    vac.insert(ClipCluster::from_single_clip(
+                        &oseq[last_good_rq..],
+                        mean_q,
+                        is_fwd,
+                        frag_hash,
+                    ));
+                }
+            }
         }
     }
 
@@ -275,10 +735,21 @@ pub fn record_seeded_unmapped_clip(
             for (d, slot) in rev_out.iter_mut().take(take_n).enumerate() {
                 *slot = oseq[sl - 1 - d];
             }
-            clusters
-                .entry(key)
-                .or_default()
-                .record_outward_clip(&rev_out[..take_n], mean_q, is_fwd, frag_hash);
+            use std::collections::hash_map::Entry;
+            match clusters.entry(key) {
+                Entry::Occupied(mut o) => {
+                    o.get_mut()
+                        .record_outward_clip(&rev_out[..take_n], mean_q, is_fwd, frag_hash);
+                }
+                Entry::Vacant(vac) => {
+                    vac.insert(ClipCluster::from_single_clip(
+                        &rev_out[..take_n],
+                        mean_q,
+                        is_fwd,
+                        frag_hash,
+                    ));
+                }
+            }
         }
     }
 }
@@ -324,10 +795,12 @@ pub fn detect_long_itds_from_clips(
 
     for key in keys {
         let cl = &clusters[&key];
-        if cl.total_clips < min_clips || cl.unique_starts.count() < min_unique_starts {
+        let total_clips = cl.total_clips();
+        let unique_starts = cl.unique_starts_count();
+        if total_clips < min_clips || unique_starts < min_unique_starts {
             continue;
         }
-        let min_pos_cov = (cl.total_clips.min(MAX_CLIPS_PER_BREAKPOINT) / 3).max(3) as u16;
+        let min_pos_cov = (total_clips.min(MAX_CLIPS_PER_BREAKPOINT) / 3).max(3) as u16;
         let cons = cl.build_consensus(min_pos_cov);
         if cons.len() < MIN_RESCUE_CLIP_LEN {
             continue;
@@ -478,11 +951,11 @@ pub fn detect_long_itds_from_clips(
             gene_id: key.gene_id,
             dup_len,
             spacer_len,
-            alt_count: cl.total_clips,
-            alt_fwd: cl.fwd_clips,
-            alt_rev: cl.rev_clips,
-            mean_bq: (cl.bq_sum as f64) / (cl.total_clips.max(1) as f64),
-            unique_starts: cl.unique_starts.count(),
+            alt_count: total_clips,
+            alt_fwd: cl.fwd_clips(),
+            alt_rev: cl.rev_clips(),
+            mean_bq: (cl.bq_sum() as f64) / (total_clips.max(1) as f64),
+            unique_starts,
             consensus_len: matched_len,
             match_identity: identity,
         });
@@ -654,7 +1127,8 @@ pub fn call_splice_flank_mutations(
         let Some(cl) = clusters.get(&key) else {
             continue;
         };
-        if cl.total_clips < min_clips || cl.unique_starts.count() < min_unique_starts {
+        let unique_starts = cl.unique_starts_count();
+        if cl.total_clips() < min_clips || unique_starts < min_unique_starts {
             continue;
         }
         let cmp_len = site.outward_intron_ref.len().min(MAX_RESCUE_CLIP_LEN);
@@ -681,7 +1155,7 @@ pub fn call_splice_flank_mutations(
         // Scan intronic positions `d in 0..ov` for clean single-base substitutions
         for d in 0..ov {
             let ref_sense = site.outward_intron_ref[d];
-            let votes = &cl.pos_votes[d];
+            let votes = cl.pos_votes_at(d);
             let tot: u32 = votes.iter().map(|&v| v as u32).sum();
             if tot < min_clips {
                 continue;
@@ -720,7 +1194,7 @@ pub fn call_splice_flank_mutations(
                     intron_offset: signed_off,
                     alt_count: vc as u32,
                     total_flank_clips: tot,
-                    unique_starts: cl.unique_starts.count(),
+                    unique_starts,
                     is_canonical_gt_ag: d < 2,
                 });
             }

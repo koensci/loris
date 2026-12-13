@@ -1838,7 +1838,7 @@ impl ShardedGlobalAccum {
                 &self.shards,
                 shard_for_clip,
                 |s| &mut s.clip_clusters,
-                |e, v| e.merge_from(&v),
+                |e, v| e.merge_owned(v),
             );
         }
         if acc.jnc_reach.len() >= JNC_FLUSH_THRESHOLD {
@@ -1944,7 +1944,7 @@ impl ShardedGlobalAccum {
             &self.shards,
             shard_for_clip,
             |s| &mut s.clip_clusters,
-            |e, v| e.merge_from(&v),
+            |e, v| e.merge_owned(v),
         );
         flush_fxmap_to_shards(
             &mut acc.jnc_reach,
@@ -2025,10 +2025,14 @@ fn flush_chunk_clips(
     chunk_clips: &mut FxHashMap<ClipBreakKey, ClipCluster>,
     dst: &mut FxHashMap<ClipBreakKey, ClipCluster>,
 ) {
+    use std::collections::hash_map::Entry;
     for (k, v) in chunk_clips.drain() {
-        dst.entry(k)
-            .and_modify(|e| e.merge_from(&v))
-            .or_insert(v);
+        match dst.entry(k) {
+            Entry::Occupied(mut o) => o.get_mut().merge_owned(v),
+            Entry::Vacant(vac) => {
+                vac.insert(v);
+            }
+        }
     }
     if chunk_clips.capacity() > CLIP_FLUSH_THRESHOLD * 2 {
         *chunk_clips = FxHashMap::default();
@@ -3250,10 +3254,21 @@ fn record_alignment_clips(
                 csg_pos: csg_break,
                 is_right_clip: true,
             };
-            clip_clusters
-                .entry(key)
-                .or_default()
-                .record_outward_clip(&oseq[clip_s..], mean_q, is_fwd, frag_hash);
+            use std::collections::hash_map::Entry;
+            match clip_clusters.entry(key) {
+                Entry::Occupied(mut o) => {
+                    o.get_mut()
+                        .record_outward_clip(&oseq[clip_s..], mean_q, is_fwd, frag_hash);
+                }
+                Entry::Vacant(vac) => {
+                    vac.insert(ClipCluster::from_single_clip(
+                        &oseq[clip_s..],
+                        mean_q,
+                        is_fwd,
+                        frag_hash,
+                    ));
+                }
+            }
         }
     }
 
@@ -3275,10 +3290,21 @@ fn record_alignment_clips(
             for (d, slot) in rev_out.iter_mut().take(take_n).enumerate() {
                 *slot = oseq[sl - 1 - d];
             }
-            clip_clusters
-                .entry(key)
-                .or_default()
-                .record_outward_clip(&rev_out[..take_n], mean_q, is_fwd, frag_hash);
+            use std::collections::hash_map::Entry;
+            match clip_clusters.entry(key) {
+                Entry::Occupied(mut o) => {
+                    o.get_mut()
+                        .record_outward_clip(&rev_out[..take_n], mean_q, is_fwd, frag_hash);
+                }
+                Entry::Vacant(vac) => {
+                    vac.insert(ClipCluster::from_single_clip(
+                        &rev_out[..take_n],
+                        mean_q,
+                        is_fwd,
+                        frag_hash,
+                    ));
+                }
+            }
         }
     }
 }
