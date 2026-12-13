@@ -1,9 +1,9 @@
 //! Single-pass variant-grade pileup & gene expression engine.
 //!
 //! Architecture highlights (verified against the Phase 0 audit):
-//! - **Shared `OnceLock<Box<[AtomicI32]>>` prefix-sum difference arrays** per gene (allocated
-//!   lazily once a gene reaches `>= 5` reads), keeping total depth RSS flat at `~100-180 MB`
-//!   independent of thread count with bit-for-bit deterministic reconstruction.
+//! - **Paged lazy `AtomicI16` (with lock-free `AtomicI32` promotion) prefix-sum difference
+//!   blocks** per gene, allocating only touched `DEPTH_BLOCK_LEN`-base windows at 2 B/base and
+//!   promoting hot blocks seamlessly to `AtomicI32` with bit-for-bit deterministic reconstruction.
 //! - **Exact canonical genomic-coordinate DNA pileups** (`(lidx_chrom_id, pos)`), merging reads
 //!   across overlapping sense/antisense genes (`TP53`/`WRAP53`, `EGFR`/`EGFR-AS1`) without
 //!   duplicate variant calls or lost coverage.
@@ -56,7 +56,7 @@ use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -961,13 +961,215 @@ impl TrackedSiteIndex {
     }
 }
 
-/// Shared, thread-safe, lazily-allocated prefix-sum difference arrays per gene.
+/// Block size (in CSG bases, power of 2) for lazy paged per-gene depth arrays.
+const DEPTH_BLOCK_SHIFT: usize = 8;
+const DEPTH_BLOCK_LEN: usize = 1 << DEPTH_BLOCK_SHIFT;
+const DEPTH_BLOCK_MASK: usize = DEPTH_BLOCK_LEN - 1;
+
+/// Per-block write-op threshold before promoting a narrow `AtomicI16` block to `AtomicI32`.
+/// Strictly below `i16::MAX` (32,767) so neither any individual difference slot nor any
+/// intra-block prefix sum can overflow `i16` before promotion.
+const DEPTH_PROMOTE_OPS: u32 = 15_000;
+
+struct DepthBlock {
+    wide: OnceLock<Box<[AtomicI32; DEPTH_BLOCK_LEN]>>,
+    narrow: Box<[AtomicI16]>,
+    ops: AtomicU32,
+}
+
+impl DepthBlock {
+    #[inline]
+    fn new(block_len: usize) -> Self {
+        let narrow = (0..block_len)
+            .map(|_| AtomicI16::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            wide: OnceLock::new(),
+            narrow,
+            ops: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn alloc_wide() -> Box<[AtomicI32; DEPTH_BLOCK_LEN]> {
+        let slice: Box<[AtomicI32]> = (0..DEPTH_BLOCK_LEN)
+            .map(|_| AtomicI32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        slice
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("wide depth block length matches DEPTH_BLOCK_LEN"))
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.narrow.len()
+    }
+
+    #[inline]
+    fn add_local_i32(
+        wide: &[AtomicI32; DEPTH_BLOCK_LEN],
+        l_start: usize,
+        l_end: usize,
+        len: usize,
+    ) {
+        wide[l_start].fetch_add(1, Ordering::Relaxed);
+        if l_end < len {
+            wide[l_end].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn add_local_i16(narrow: &[AtomicI16], l_start: usize, l_end: usize) {
+        narrow[l_start].fetch_add(1, Ordering::Relaxed);
+        if l_end < narrow.len() {
+            narrow[l_end].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn resolve_wide_for_op(&self) -> Option<&[AtomicI32; DEPTH_BLOCK_LEN]> {
+        if let Some(wide) = self.wide.get() {
+            return Some(wide);
+        }
+        if self.ops.fetch_add(1, Ordering::Relaxed) >= DEPTH_PROMOTE_OPS {
+            Some(self.wide.get_or_init(Self::alloc_wide))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn add_local(&self, l_start: usize, l_end: usize) {
+        if let Some(wide) = self.resolve_wide_for_op() {
+            Self::add_local_i32(wide, l_start, l_end, self.len());
+        } else {
+            Self::add_local_i16(&self.narrow, l_start, l_end);
+        }
+    }
+}
+
+type DepthBlockSlot = OnceLock<Box<DepthBlock>>;
+
+#[derive(Copy, Clone)]
+struct GeneDepthView<'a> {
+    blocks: &'a [DepthBlockSlot],
+    seq_len: usize,
+}
+
+impl<'a> GeneDepthView<'a> {
+    #[inline]
+    fn get_or_alloc_block(&self, bi: usize, block_len: usize) -> &'a DepthBlock {
+        self.blocks[bi].get_or_init(|| Box::new(DepthBlock::new(block_len)))
+    }
+
+    #[inline]
+    fn add_interval(&self, start: usize, end: usize) {
+        if start >= end || end > self.seq_len {
+            return;
+        }
+        let mut cur = start;
+        while cur < end {
+            let bi = cur >> DEPTH_BLOCK_SHIFT;
+            let block_start = bi << DEPTH_BLOCK_SHIFT;
+            let block_end = (block_start + DEPTH_BLOCK_LEN).min(self.seq_len);
+            let hi = end.min(block_end);
+            let block = self.get_or_alloc_block(bi, block_end - block_start);
+            block.add_local(cur - block_start, hi - block_start);
+            cur = hi;
+        }
+    }
+
+    /// Record `+1` depth for all bases in CSG `[start, end)` whose Phred quality `>= min_bq`,
+    /// emitting maximal contiguous high-BQ runs per block so low-BQ tails/bases require zero
+    /// per-base notching and at most one `ops` check/increment per touched block.
+    #[inline]
+    fn add_interval_filtered_by_bq(
+        &self,
+        start: usize,
+        end: usize,
+        read: &OrientedRead<'_>,
+        r0: usize,
+        min_bq: u8,
+    ) {
+        if start >= end || end > self.seq_len || min_bq > 222 {
+            return;
+        }
+        if min_bq == 0 {
+            self.add_interval(start, end);
+            return;
+        }
+        let min_q_ascii = min_bq + 33;
+        let qlen = read.qual.len();
+
+        let mut cur = start;
+        while cur < end {
+            let bi = cur >> DEPTH_BLOCK_SHIFT;
+            let block_start = bi << DEPTH_BLOCK_SHIFT;
+            let block_end = (block_start + DEPTH_BLOCK_LEN).min(self.seq_len);
+            let hi = end.min(block_end);
+            let l_start = cur - block_start;
+            let l_end = hi - block_start;
+            let read_off = r0 + (cur - start);
+            let seg_len = hi - cur;
+
+            let q_slice = if read.is_rev {
+                &read.qual[qlen - read_off - seg_len..qlen - read_off]
+            } else {
+                &read.qual[read_off..read_off + seg_len]
+            };
+
+            if q_slice.iter().all(|&q| q >= min_q_ascii) {
+                let block = self.get_or_alloc_block(bi, block_end - block_start);
+                block.add_local(l_start, l_end);
+            } else if q_slice.iter().any(|&q| q >= min_q_ascii) {
+                let block = self.get_or_alloc_block(bi, block_end - block_start);
+                // Disjoint maximal high-BQ runs have >= 1 low-BQ base between them, so each
+                // diff slot changes by at most +-1 and each prefix sum by 0 or +1; a single
+                // `ops` check/increment guarantees `narrow` cannot overflow `i16`.
+                let wide_opt = block.resolve_wide_for_op();
+                let blen = block.len();
+                let mut run_start: Option<usize> = None;
+                for i in 0..seg_len {
+                    let q_raw = if read.is_rev {
+                        q_slice[seg_len - 1 - i]
+                    } else {
+                        q_slice[i]
+                    };
+                    if q_raw >= min_q_ascii {
+                        if run_start.is_none() {
+                            run_start = Some(i);
+                        }
+                    } else if let Some(rs) = run_start.take() {
+                        if let Some(wide) = wide_opt {
+                            DepthBlock::add_local_i32(wide, l_start + rs, l_start + i, blen);
+                        } else {
+                            DepthBlock::add_local_i16(&block.narrow, l_start + rs, l_start + i);
+                        }
+                    }
+                }
+                if let Some(rs) = run_start {
+                    if let Some(wide) = wide_opt {
+                        DepthBlock::add_local_i32(wide, l_start + rs, l_end, blen);
+                    } else {
+                        DepthBlock::add_local_i16(&block.narrow, l_start + rs, l_end);
+                    }
+                }
+            }
+            cur = hi;
+        }
+    }
+}
+
+/// Shared, thread-safe, lazily-allocated paged prefix-sum difference blocks per gene.
 ///
-/// Allocated on the first variant-passing read hitting a gene (`Box<[AtomicI32]>` of length
-/// `gene.seq_len + 1`), guaranteeing 100% exact coverage from read #1 and bit-for-bit
-/// `-t 1` vs `-t N` determinism while keeping depth memory flat across thread counts.
+/// Each gene's CSG sequence is partitioned into self-contained `DEPTH_BLOCK_LEN`-base blocks
+/// backed by `AtomicI16` (2 B/base) that lazily allocate only on touched windows and promote
+/// lock-free to `AtomicI32` once a block reaches `DEPTH_PROMOTE_OPS` writes, guaranteeing
+/// 100% exact coverage from read #1 and bit-for-bit `-t 1` vs `-t N` determinism.
 pub struct GeneDepthStore {
-    gene_diff: Vec<OnceLock<Box<[AtomicI32]>>>,
+    gene_blocks: Vec<OnceLock<Box<[DepthBlockSlot]>>>,
     gene_seq_lens: Vec<u32>,
 }
 
@@ -975,91 +1177,94 @@ impl GeneDepthStore {
     pub fn new(idx: &MmapIndex) -> Self {
         let genes = idx.genes();
         let n = genes.len();
-        let mut gene_diff = Vec::with_capacity(n);
+        let mut gene_blocks = Vec::with_capacity(n);
         let mut gene_seq_lens = Vec::with_capacity(n);
         for g in genes {
-            gene_diff.push(OnceLock::new());
+            gene_blocks.push(OnceLock::new());
             gene_seq_lens.push(g.seq_len);
         }
         Self {
-            gene_diff,
+            gene_blocks,
             gene_seq_lens,
         }
     }
 
-    /// Return `gene_id`'s prefix-sum difference array, allocating lazily on first access.
+    /// Return `gene_id`'s paged block directory, allocating lazily on first access.
     #[inline]
-    fn get_or_alloc_diff(&self, gene_id: u32) -> Option<&[AtomicI32]> {
+    fn get_or_alloc_gene(&self, gene_id: u32) -> Option<GeneDepthView<'_>> {
         let gid = gene_id as usize;
         let seq_len = self.gene_seq_lens[gid] as usize;
         if seq_len == 0 {
             return None;
         }
-        let len = seq_len + 1;
-        let boxed = self.gene_diff[gid].get_or_init(|| {
-            (0..len).map(|_| AtomicI32::new(0)).collect::<Vec<_>>().into_boxed_slice()
+        let n_blocks = seq_len.div_ceil(DEPTH_BLOCK_LEN);
+        let blocks = self.gene_blocks[gid].get_or_init(|| {
+            (0..n_blocks)
+                .map(|_| OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
         });
-        Some(boxed)
-    }
-
-    #[inline]
-    fn add_interval(diff: &[AtomicI32], start: usize, end: usize) {
-        if start < end && end < diff.len() {
-            diff[start].fetch_add(1, Ordering::Relaxed);
-            diff[end].fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    fn notch_single_base(diff: &[AtomicI32], pos: usize) {
-        if pos + 1 < diff.len() {
-            diff[pos].fetch_sub(1, Ordering::Relaxed);
-            diff[pos + 1].fetch_add(1, Ordering::Relaxed);
-        }
+        Some(GeneDepthView { blocks, seq_len })
     }
 
     /// Add `+1` coverage across half-open CSG interval `[start, end)` for `gene_id`.
     #[inline]
     pub fn add_csg_interval(&self, gene_id: u32, start: usize, end: usize) {
-        if let Some(diff) = self.get_or_alloc_diff(gene_id) {
-            Self::add_interval(diff, start, end);
+        if let Some(view) = self.get_or_alloc_gene(gene_id) {
+            view.add_interval(start, end);
         }
     }
 
-    /// Reconstruct exact per-base total coverage for every allocated gene in-place via linear prefix sums.
+    /// Reconstruct exact per-base total coverage for every allocated block in-place via prefix sums.
     pub fn finalize_depths(self) -> ReconstructedDepths {
-        let per_gene: Vec<Option<Box<[AtomicI32]>>> = self
-            .gene_diff
+        let gene_seq_lens = self.gene_seq_lens;
+        let per_gene: Vec<Option<Box<[DepthBlockSlot]>>> = self
+            .gene_blocks
             .into_par_iter()
-            .zip(self.gene_seq_lens.into_par_iter())
-            .map(|(cell, seq_len)| {
-                let mut diff = cell.into_inner()?;
-                let seq_len = seq_len as usize;
-                let mut running: i32 = 0;
-                for slot in &mut diff[..seq_len] {
-                    let val = slot.get_mut();
-                    running += *val;
-                    *val = running.max(0);
+            .map(|cell| {
+                let mut blocks = cell.into_inner()?;
+                for bcell in blocks.iter_mut() {
+                    let Some(block) = bcell.get_mut() else {
+                        continue;
+                    };
+                    let block_len = block.narrow.len();
+                    if let Some(wide) = block.wide.get_mut() {
+                        let mut running: i32 = 0;
+                        for (w_slot, n_slot) in
+                            wide[..block_len].iter_mut().zip(block.narrow.iter_mut())
+                        {
+                            let w = w_slot.get_mut();
+                            let n = *n_slot.get_mut() as i32;
+                            running += *w + n;
+                            *w = running.max(0);
+                        }
+                        block.narrow = Box::new([]);
+                    } else {
+                        let mut running: i32 = 0;
+                        for slot in block.narrow.iter_mut() {
+                            let val = slot.get_mut();
+                            running += *val as i32;
+                            *val = running.max(0) as i16;
+                        }
+                    }
                 }
-                if let Some(sentinel) = diff.get_mut(seq_len) {
-                    *sentinel.get_mut() = 0;
-                }
-                Some(diff)
+                Some(blocks)
             })
             .collect();
         let allocated_genes = per_gene.iter().filter(|x| x.is_some()).count();
         ReconstructedDepths {
             per_gene,
+            gene_seq_lens,
             allocated_genes,
         }
     }
 }
 
-/// Finalized exact per-base total depth arrays for all expressed genes.
+/// Finalized exact per-base total depth blocks for all expressed genes.
 pub struct ReconstructedDepths {
-    /// Per-gene depth arrays reused in-place from `GeneDepthStore` (`len == seq_len + 1`,
-    /// where `0..seq_len` store non-negative per-base coverage and `seq_len` is zeroed).
-    per_gene: Vec<Option<Box<[AtomicI32]>>>,
+    /// Per-gene paged depth blocks reused completely in-place from `GeneDepthStore`.
+    per_gene: Vec<Option<Box<[DepthBlockSlot]>>>,
+    gene_seq_lens: Vec<u32>,
     pub allocated_genes: usize,
 }
 
@@ -1092,10 +1297,10 @@ impl ReconstructedDepths {
             if g.genomic_end < pos {
                 continue;
             }
-            let Some(ref cov) = self.per_gene[gid] else {
+            let Some(ref blocks) = self.per_gene[gid] else {
                 continue;
             };
-            let seq_len = cov.len().saturating_sub(1);
+            let seq_len = self.gene_seq_lens[gid] as usize;
             let is_pos = g.is_pos_strand();
             for nd in idx.gene_nodes(gid as u32) {
                 if nd.len == 0 {
@@ -1110,7 +1315,16 @@ impl ReconstructedDepths {
                     };
                     let csg_off = (nd.gene_seq_offset + off) as usize;
                     if csg_off < seq_len {
-                        total = total.saturating_add(cov[csg_off].load(Ordering::Relaxed) as u32);
+                        let bi = csg_off >> DEPTH_BLOCK_SHIFT;
+                        let boff = csg_off & DEPTH_BLOCK_MASK;
+                        if let Some(block) = blocks.get(bi).and_then(OnceLock::get) {
+                            let dp = if let Some(wide) = block.wide.get() {
+                                wide[boff].load(Ordering::Relaxed) as u32
+                            } else {
+                                block.narrow[boff].load(Ordering::Relaxed) as u32
+                            };
+                            total = total.saturating_add(dp);
+                        }
                     }
                     break;
                 }
@@ -1124,20 +1338,64 @@ impl ReconstructedDepths {
         let per_gene = self
             .per_gene
             .iter()
-            .map(|opt| {
-                let cov = opt.as_ref()?;
-                let cov = &cov[..cov.len().saturating_sub(1)];
-                if !cov
-                    .iter()
-                    .any(|d| (d.load(Ordering::Relaxed) as u32) >= min_dp)
-                {
+            .zip(self.gene_seq_lens.iter().copied())
+            .map(|(opt, seq_len)| {
+                let blocks = opt.as_ref()?;
+                let seq_len = seq_len as usize;
+                if seq_len == 0 {
                     return None;
                 }
-                let n_words = cov.len().div_ceil(64);
+                if min_dp == 0 {
+                    let n_words = seq_len.div_ceil(64);
+                    let mut words = vec![!0u64; n_words].into_boxed_slice();
+                    let rem = seq_len & 63;
+                    if rem != 0 {
+                        words[n_words - 1] = (1u64 << rem) - 1;
+                    }
+                    return Some(words);
+                }
+                let any_cov = blocks.iter().enumerate().any(|(bi, bcell)| {
+                    let Some(block) = bcell.get() else {
+                        return false;
+                    };
+                    let base = bi << DEPTH_BLOCK_SHIFT;
+                    let blk_len = (seq_len - base).min(DEPTH_BLOCK_LEN);
+                    if let Some(wide) = block.wide.get() {
+                        wide[..blk_len]
+                            .iter()
+                            .any(|d| (d.load(Ordering::Relaxed) as u32) >= min_dp)
+                    } else {
+                        min_dp <= i16::MAX as u32
+                            && block.narrow[..blk_len]
+                                .iter()
+                                .any(|d| (d.load(Ordering::Relaxed) as u32) >= min_dp)
+                    }
+                });
+                if !any_cov {
+                    return None;
+                }
+                let n_words = seq_len.div_ceil(64);
                 let mut words = vec![0u64; n_words].into_boxed_slice();
-                for (i, d) in cov.iter().enumerate() {
-                    if (d.load(Ordering::Relaxed) as u32) >= min_dp {
-                        words[i >> 6] |= 1u64 << (i & 63);
+                for (bi, bcell) in blocks.iter().enumerate() {
+                    let Some(block) = bcell.get() else {
+                        continue;
+                    };
+                    let base = bi << DEPTH_BLOCK_SHIFT;
+                    let blk_len = (seq_len - base).min(DEPTH_BLOCK_LEN);
+                    if let Some(wide) = block.wide.get() {
+                        for (j, d) in wide[..blk_len].iter().enumerate() {
+                            if (d.load(Ordering::Relaxed) as u32) >= min_dp {
+                                let i = base + j;
+                                words[i >> 6] |= 1u64 << (i & 63);
+                            }
+                        }
+                    } else if min_dp <= i16::MAX as u32 {
+                        for (j, d) in block.narrow[..blk_len].iter().enumerate() {
+                            if (d.load(Ordering::Relaxed) as u32) >= min_dp {
+                                let i = base + j;
+                                words[i >> 6] |= 1u64 << (i & 63);
+                            }
+                        }
                     }
                 }
                 Some(words)
@@ -1926,7 +2184,7 @@ fn process_nonoverlap_span(
     gene_seq: &[u8],
     read: &OrientedRead<'_>,
     tracked_sites: &[GeneTrackedSite],
-    diff: Option<&[AtomicI32]>,
+    diff: Option<GeneDepthView<'_>>,
     min_bq: u8,
     frag_hash: u32,
     overlapping_gene_tie: bool,
@@ -1939,16 +2197,8 @@ fn process_nonoverlap_span(
     let csg_hi = (span.csg_start + sub_end_rel) as usize;
 
     if let Some(d) = diff {
-        GeneDepthStore::add_interval(d, csg_lo, csg_hi);
-        // Notch any low-BQ bases so total coverage matches Q>=min_bq exactly.
         let r0 = (span.read_start + sub_start_rel) as usize;
-        let len = (sub_end_rel - sub_start_rel) as usize;
-        for i in 0..len {
-            let (_, q) = read.base_and_q(r0 + i);
-            if q < min_bq {
-                GeneDepthStore::notch_single_base(d, csg_lo + i);
-            }
-        }
+        d.add_interval_filtered_by_bq(csg_lo, csg_hi, read, r0, min_bq);
     }
 
     // Tracked .lann fingerprint SNPs inside [csg_lo..csg_hi) via O(log k) binary search
@@ -2023,7 +2273,7 @@ fn record_paired_pileup(
     let nodes = idx.gene_nodes(gene_id);
     let gene_seq = idx.gene_seq(gene_id);
     let tracked_sites = tracked.gene_sites(gene_id);
-    let diff = depths.get_or_alloc_diff(gene_id);
+    let diff = depths.get_or_alloc_gene(gene_id);
 
     // Orient mate_5p and mate_3p sequences to the gene's 5'->3' CSG strand
     let (raw_5p, qual_5p, raw_3p, qual_3p) = if pa.r1_is_5p {
@@ -2255,10 +2505,6 @@ fn record_paired_pileup(
             let ov_hi = sp5.csg_end.min(sp3.csg_end);
             let nd = &nodes[sp5.node_id as usize];
 
-            if let Some(d) = diff {
-                GeneDepthStore::add_interval(d, ov_lo as usize, ov_hi as usize);
-            }
-
             let mut ti = if !tracked_sites.is_empty() {
                 tracked_sites.partition_point(|s| s.csg_off < ov_lo)
             } else {
@@ -2269,6 +2515,7 @@ fn record_paired_pileup(
             let r5_base = (sp5.read_start + (ov_lo - sp5.csg_start)) as usize;
             let r3_base = (sp3.read_start + (ov_lo - sp3.csg_start)) as usize;
             let check_mm = sp5.mismatches > 0 || sp3.mismatches > 0;
+            let mut ov_run_start: Option<usize> = None;
 
             for k in 0..ov_len {
                 let csg_pos = (ov_lo as usize) + k;
@@ -2297,11 +2544,16 @@ fn record_paired_pileup(
                 };
 
                 let Some((qb, q_eff, end_dist)) = merged else {
-                    if let Some(d) = diff {
-                        GeneDepthStore::notch_single_base(d, csg_pos);
+                    if let Some(rs) = ov_run_start.take() {
+                        if let Some(d) = diff {
+                            d.add_interval(rs, csg_pos);
+                        }
                     }
                     continue;
                 };
+                if ov_run_start.is_none() {
+                    ov_run_start = Some(csg_pos);
+                }
 
                 while ti < tracked_sites.len() && (tracked_sites[ti].csg_off as usize) < csg_pos {
                     ti += 1;
@@ -2332,6 +2584,11 @@ fn record_paired_pileup(
                             &mut acc.allele_obs,
                         );
                     }
+                }
+            }
+            if let Some(rs) = ov_run_start {
+                if let Some(d) = diff {
+                    d.add_interval(rs, ov_hi as usize);
                 }
             }
 
@@ -2374,7 +2631,7 @@ fn record_single_pileup(
     let nodes = idx.gene_nodes(gene_id);
     let gene_seq = idx.gene_seq(gene_id);
     let tracked_sites = tracked.gene_sites(gene_id);
-    let diff = depths.get_or_alloc_diff(gene_id);
+    let diff = depths.get_or_alloc_gene(gene_id);
 
     let seq: &[u8] = if aln.read_is_sense {
         if is_clean_upper_acgt(raw_seq) {
