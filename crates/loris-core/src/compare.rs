@@ -307,8 +307,8 @@ fn lookup_profile_allele_counts<A: AlleleObsStore>(
         let ikey = IndelKey {
             chrom_id: call.chrom_id,
             pos: call.pos,
-            ref_seq: call.ref_seq.clone(),
-            alt_seq: call.alt_seq.clone(),
+            ref_seq: call.ref_seq.as_str().into(),
+            alt_seq: call.alt_seq.as_str().into(),
         };
         if let Some(obs) = prof.indel_obs.get(&ikey) {
             return (dp.max(obs.alt_cnt), obs.alt_cnt);

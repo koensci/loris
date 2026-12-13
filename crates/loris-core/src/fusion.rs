@@ -92,7 +92,21 @@ impl FusionSpanObs {
         self.spanning_pairs = self.spanning_pairs.saturating_add(other.spanning_pairs);
         self.unique_starts.merge_from(&other.unique_starts);
     }
+
+    pub(crate) fn merge_owned(&mut self, other: Self) {
+        if self.spanning_pairs == 0 {
+            self.a_max_csg_off = other.a_max_csg_off;
+            self.b_min_csg_off = other.b_min_csg_off;
+        } else if other.spanning_pairs > 0 {
+            self.a_max_csg_off = self.a_max_csg_off.max(other.a_max_csg_off);
+            self.b_min_csg_off = self.b_min_csg_off.min(other.b_min_csg_off);
+        }
+        self.spanning_pairs = self.spanning_pairs.saturating_add(other.spanning_pairs);
+        self.unique_starts.merge_owned(other.unique_starts);
+    }
 }
+
+const _: () = assert!(std::mem::size_of::<FusionSpanObs>() == 32);
 
 /// Breakpoint key for split-junction fusion reads: `(gene_5p, gene_3p, genomic_bp_5p, genomic_bp_3p)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -127,7 +141,22 @@ impl FusionSplitObs {
             self.b_csg_off = other.b_csg_off;
         }
     }
+
+    pub(crate) fn merge_owned(&mut self, other: Self) {
+        self.split_reads = self.split_reads.saturating_add(other.split_reads);
+        self.unique_starts.merge_owned(other.unique_starts);
+        self.max_min_anchor = self.max_min_anchor.max(other.max_min_anchor);
+        self.is_exon_boundary |= other.is_exon_boundary;
+        if self.a_csg_off == 0 {
+            self.a_csg_off = other.a_csg_off;
+        }
+        if self.b_csg_off == 0 {
+            self.b_csg_off = other.b_csg_off;
+        }
+    }
 }
+
+const _: () = assert!(std::mem::size_of::<FusionSplitObs>() == 32);
 
 /// Per-chunk / global deterministic accumulator for fusion evidence.
 #[derive(Clone, Debug, Default)]

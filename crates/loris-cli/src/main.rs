@@ -11,7 +11,8 @@ use langur_core::index::MmapIndex;
 use loris_core::align_filter::DecoyNodeMask;
 use loris_core::ase::{call_ase, write_ase_genes_tsv_gz, write_ase_snps_tsv_gz, AseConfig};
 use loris_core::cis_splice::{
-    call_cis_splice_variants, write_cis_splice_tsv_gz, CisSpliceConfig,
+    call_cis_splice_variants, call_cis_splice_variants_with_jnc, write_cis_splice_tsv_gz,
+    CisSpliceConfig,
 };
 use loris_core::cnv::{
     call_cnv_and_amplicons, write_cnv_amplicons_tsv, write_cnv_arms_tsv, write_cnv_segments_tsv,
@@ -40,8 +41,8 @@ use loris_core::microbial::{
 };
 use loris_core::orf::OrfAnnotator;
 use loris_core::pileup::{
-    run_single_pass_profile_compact, AlleleObsStore, ProfileConfig, ProfileResult,
-    TrackedSiteIndex,
+    run_single_pass_profile_compact, run_single_pass_profile_compact_deferred, CompactAlleleObsMap,
+    PendingPostPass, ProfileConfig, ProfileResult, TrackedSiteIndex,
 };
 use loris_core::variants::{
     extract_variant_candidates, finalize_variant_candidates, write_variants_tsv_gz,
@@ -53,6 +54,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
@@ -464,7 +466,7 @@ fn drop_profile_parallel<A: Send>(profile: ProfileResult<A>) {
 /// staging raw variant and fusion candidates so the caller can drop `ProfileResult` before
 /// loading `OrfAnnotator` from `--gtf`.
 #[allow(clippy::too_many_arguments)]
-fn stage_non_orf_profile_outputs<A: AlleleObsStore>(
+fn stage_non_orf_profile_outputs(
     out_prefix: &Path,
     idx: &MmapIndex,
     ann: Option<&MmapAnn>,
@@ -472,7 +474,8 @@ fn stage_non_orf_profile_outputs<A: AlleleObsStore>(
     normal_set: Option<&VariantSiteSet>,
     pon_set: Option<&VariantSiteSet>,
     cnv_baseline: Option<&CnvBaseline>,
-    profile: &mut ProfileResult<A>,
+    profile: &mut ProfileResult<CompactAlleleObsMap>,
+    mut pending: Option<PendingPostPass>,
     var_cfg: &VariantCallConfig,
     eager_release: bool,
 ) -> Result<StagedProfileOutputs> {
@@ -482,49 +485,17 @@ fn stage_non_orf_profile_outputs<A: AlleleObsStore>(
         }
     }
 
-    let metrics = ProfileQcMetrics::from_profile(profile);
+    let mut metrics = ProfileQcMetrics::from_profile(profile);
 
-    // 1. Write `<prefix>.gene.tpm.tsv.gz`
-    let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", out_prefix.display()));
-    {
-        let f = File::create(&tpm_path)?;
-        let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
-        writeln!(w, "Gene_ID\tGene_Name\tChrom\tStrand\tCounts\tTPM")?;
-        let chroms = idx.chroms();
-        for (gid, g) in idx.genes().iter().enumerate() {
-            let strand = if g.is_pos_strand() { '+' } else { '-' };
-            let cname = idx.get_str(chroms[g.chrom_id as usize].name);
-            writeln!(
-                w,
-                "{}\t{}\t{}\t{}\t{:.3}\t{:.4}",
-                idx.get_str(g.gene_id),
-                idx.get_str(g.gene_name),
-                cname,
-                strand,
-                profile.vbem.gene_counts[gid],
-                profile.vbem.gene_tpm[gid]
-            )?;
-        }
-        w.flush()?;
+    // 1. Solve deferred VBEM first (right after streaming-only indices were dropped and before
+    //    assembling any large post-pass hash maps) so `ec_shards` and `ecs` are freed early.
+    if let Some(ref mut p) = pending {
+        let t_vbem = Instant::now();
+        profile.vbem = p.solve_vbem(idx);
+        metrics.elapsed_secs += t_vbem.elapsed().as_secs_f64();
     }
 
-    // 2. Fingerprinting / genetic sex inference + compact genotype sidecar (`<prefix>.fp_sites.tsv.gz`)
-    let mut eff_var_cfg = var_cfg.clone();
-    let (fp_rep_opt, sex_opt) = if let Some(a) = ann {
-        let fp = fingerprint_sample(idx, a, profile, &FingerprintConfig::default());
-        eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
-        (Some(fp), None)
-    } else {
-        (None, Some(infer_genetic_sex(idx, profile, None)))
-    };
-
-    let fp_sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", out_prefix.display()));
-    write_fp_sites_tsv_gz(&fp_sites_path, idx, ann, profile, 10)?;
-    if eager_release {
-        profile.fp_counts = Vec::new();
-    }
-
-    // 2a. Optional Mycoplasma, Viral, and Cross-Species contamination QC (`<prefix>.microbial.tsv`)
+    // 1a. Optional Mycoplasma, Viral, and Cross-Species contamination QC (`<prefix>.microbial.tsv`)
     let micro_rep_opt = ann.and_then(|a| {
         if a.microbial_taxa().is_empty() || a.microbial_kmers().is_empty() {
             None
@@ -564,14 +535,27 @@ fn stage_non_orf_profile_outputs<A: AlleleObsStore>(
         profile.microbial = Default::default();
     }
 
-    // 2b. Extract fusion candidates before freeing `profile.fusions`
+    // 1b. Assemble `fusions` just-in-time, extract fusion candidates, and free immediately.
+    if let Some(ref mut p) = pending {
+        profile.fusions = p.take_fusions();
+    }
     let staged_fusions = extract_fusion_candidates(idx, &profile.fusions, &FusionConfig::default());
     if eager_release {
         profile.fusions = Default::default();
     }
 
-    // 2c. Single-pass cis-linked splice-altering / ASTS variants -> `.cis_splice.tsv.gz`
-    let cis_calls = call_cis_splice_variants(idx, profile, &CisSpliceConfig::default());
+    // 1c. Assemble `allele_obs` + `cis_alt_jnc`, query sharded `jnc_reach` directly without copying,
+    //     and drop both `cis_alt_jnc` and `jnc_reach` immediately afterwards.
+    if let Some(ref mut p) = pending {
+        profile.allele_obs = p.take_allele_obs();
+        profile.cis_alt_jnc = p.take_cis_alt();
+    }
+    let cis_calls = if let Some(ref p) = pending {
+        let jnc_lookup = p.jnc_reach_lookup();
+        call_cis_splice_variants_with_jnc(idx, profile, &jnc_lookup, &CisSpliceConfig::default())
+    } else {
+        call_cis_splice_variants(idx, profile, &CisSpliceConfig::default())
+    };
     let cis_path = PathBuf::from(format!("{}.cis_splice.tsv.gz", out_prefix.display()));
     write_cis_splice_tsv_gz(&cis_path, &cis_calls)?;
     let cis_calls_len = cis_calls.len();
@@ -580,6 +564,49 @@ fn stage_non_orf_profile_outputs<A: AlleleObsStore>(
     if eager_release {
         profile.cis_alt_jnc = Default::default();
         profile.jnc_reach = Default::default();
+        if let Some(ref mut p) = pending {
+            p.drop_jnc_reach();
+        }
+    }
+
+    // 2a. Write `<prefix>.gene.tpm.tsv.gz`
+    let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", out_prefix.display()));
+    {
+        let f = File::create(&tpm_path)?;
+        let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+        writeln!(w, "Gene_ID\tGene_Name\tChrom\tStrand\tCounts\tTPM")?;
+        let chroms = idx.chroms();
+        for (gid, g) in idx.genes().iter().enumerate() {
+            let strand = if g.is_pos_strand() { '+' } else { '-' };
+            let cname = idx.get_str(chroms[g.chrom_id as usize].name);
+            writeln!(
+                w,
+                "{}\t{}\t{}\t{}\t{:.3}\t{:.4}",
+                idx.get_str(g.gene_id),
+                idx.get_str(g.gene_name),
+                cname,
+                strand,
+                profile.vbem.gene_counts[gid],
+                profile.vbem.gene_tpm[gid]
+            )?;
+        }
+        w.flush()?;
+    }
+
+    // 2b. Fingerprinting / genetic sex inference + compact genotype sidecar (`<prefix>.fp_sites.tsv.gz`)
+    let mut eff_var_cfg = var_cfg.clone();
+    let (fp_rep_opt, sex_opt) = if let Some(a) = ann {
+        let fp = fingerprint_sample(idx, a, profile, &FingerprintConfig::default());
+        eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
+        (Some(fp), None)
+    } else {
+        (None, Some(infer_genetic_sex(idx, profile, None)))
+    };
+
+    let fp_sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", out_prefix.display()));
+    write_fp_sites_tsv_gz(&fp_sites_path, idx, ann, profile, 10)?;
+    if eager_release {
+        profile.fp_counts = Vec::new();
     }
 
     // 2d. Allele-Specific Expression (ASE) -> `.ase.snps.tsv.gz` & `.ase.genes.tsv.gz`
@@ -625,7 +652,14 @@ fn stage_non_orf_profile_outputs<A: AlleleObsStore>(
     drop(cnv_res);
     drop(ase_res);
 
-    // 2f. Extract raw SNV/indel/ITD/splice-flank candidates prior to dropping `ProfileResult`
+    // 2f. Assemble `indel_obs` + `clip_clusters` just-in-time for variant extraction, drop `pending`.
+    if let Some(mut p) = pending {
+        profile.indel_obs = p.take_indel_obs();
+        profile.clip_clusters = p.take_clip_clusters();
+        drop(p);
+    }
+
+    // 2g. Extract raw SNV/indel/ITD/splice-flank candidates prior to dropping `ProfileResult`
     let staged_variants = extract_variant_candidates(
         idx,
         profile,
@@ -1063,7 +1097,7 @@ fn finish_orf_profile_outputs(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_profile_outputs<A: AlleleObsStore>(
+fn write_profile_outputs(
     out_prefix: &Path,
     sample_name_override: Option<&str>,
     idx: &MmapIndex,
@@ -1073,7 +1107,7 @@ fn write_profile_outputs<A: AlleleObsStore>(
     normal_set: Option<&VariantSiteSet>,
     pon_set: Option<&VariantSiteSet>,
     cnv_baseline: Option<&CnvBaseline>,
-    profile: &mut ProfileResult<A>,
+    profile: &mut ProfileResult<CompactAlleleObsMap>,
     var_cfg: &VariantCallConfig,
 ) -> Result<(CohortSampleSummary, String)> {
     let staged = stage_non_orf_profile_outputs(
@@ -1085,6 +1119,7 @@ fn write_profile_outputs<A: AlleleObsStore>(
         pon_set,
         cnv_baseline,
         profile,
+        None,
         var_cfg,
         false,
     )?;
@@ -1571,7 +1606,7 @@ fn run(cli: Cli) -> Result<()> {
             cfg.align.strand_mode = strand_mode;
 
             let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
-            let mut profile = run_single_pass_profile_compact(
+            let (mut profile, pending_vbem) = run_single_pass_profile_compact_deferred(
                 &idx,
                 &decoy_mask,
                 &tracked,
@@ -1613,6 +1648,7 @@ fn run(cli: Cli) -> Result<()> {
                 pon_opt.as_ref(),
                 cnv_base_opt.as_ref(),
                 &mut profile,
+                Some(pending_vbem),
                 &var_cfg,
                 true,
             )?;

@@ -513,8 +513,8 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
         candidates.push(stage_candidate(
             ikey.chrom_id,
             ikey.pos,
-            ikey.ref_seq.clone(),
-            ikey.alt_seq.clone(),
+            ikey.ref_seq.as_str().to_owned(),
+            ikey.alt_seq.as_str().to_owned(),
             true,
             dp,
             obs.alt_cnt,
@@ -547,8 +547,8 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
         candidates.push(stage_candidate(
             itd.key.chrom_id,
             itd.key.pos,
-            itd.key.ref_seq,
-            itd.key.alt_seq,
+            itd.key.ref_seq.as_str().to_owned(),
+            itd.key.alt_seq.as_str().to_owned(),
             true,
             dp,
             itd.alt_count,

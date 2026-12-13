@@ -9,7 +9,7 @@
 //!    flank reference sequences (from `.lann` `SpliceFlanks` or a supplied table) to recover
 //!    retained-intron / read-through canonical `±1–2 bp` splice donor/acceptor mutations.
 
-use crate::indel::IndelKey;
+use crate::indel::{CompactAlleleStr, IndelKey};
 use crate::lann::format::{complement_base, LannBinding, MmapAnn};
 use crate::pileup::UniqueStartTracker;
 use langur_core::index::MmapIndex;
@@ -945,8 +945,8 @@ pub fn detect_long_itds_from_clips(
             key: IndelKey {
                 chrom_id,
                 pos: g_pos,
-                ref_seq: (ref_b as char).to_string(),
-                alt_seq,
+                ref_seq: CompactAlleleStr::from_utf8_lossy_bytes(&[ref_b]),
+                alt_seq: CompactAlleleStr::from(alt_seq),
             },
             gene_id: key.gene_id,
             dup_len,

@@ -7,6 +7,10 @@ use crate::pileup::UniqueStartTracker;
 use langur_core::align::{AlignConfig, ReadAlignment};
 use langur_core::index::{MmapIndex, NodeRecord};
 use smallvec::SmallVec;
+use std::cmp::Ordering;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 
 /// Half-band width (`±40 bp`, band width `81`), cleanly capturing clinical indels up to ~36 bp
 /// (e.g., 15–24 bp *EGFR* ex19del `E746_A750del` / `S752_I759del` and 3–18 bp ex20ins).
@@ -23,6 +27,196 @@ pub const MIN_INDEL_FLANK_BP: usize = 8;
 /// Minimum soft-clip length on a mapped read to trigger local indel realignment.
 pub const MIN_SOFTCLIP_FOR_INDEL_RESCUE: u32 = 8;
 
+const INLINE_ALLELE_CAP: usize = 14;
+
+#[derive(Clone)]
+enum AlleleStrRepr {
+    Inline { len: u8, buf: [u8; INLINE_ALLELE_CAP] },
+    Heap(Box<Box<str>>),
+}
+
+/// Compact 16-byte inline-first allele string (zero heap allocation for `len <= 14`).
+#[derive(Clone)]
+pub struct CompactAlleleStr {
+    repr: AlleleStrRepr,
+}
+
+impl CompactAlleleStr {
+    #[inline]
+    pub fn from_utf8_lossy_bytes(bytes: &[u8]) -> Self {
+        if bytes.len() <= INLINE_ALLELE_CAP && (bytes.is_ascii() || std::str::from_utf8(bytes).is_ok()) {
+            let mut buf = [0u8; INLINE_ALLELE_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self {
+                repr: AlleleStrRepr::Inline {
+                    len: bytes.len() as u8,
+                    buf,
+                },
+            }
+        } else {
+            Self::from(String::from_utf8_lossy(bytes).into_owned())
+        }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match &self.repr {
+            AlleleStrRepr::Inline { len, buf } => &buf[..(*len as usize)],
+            AlleleStrRepr::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.repr {
+            AlleleStrRepr::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..(*len as usize)]).expect("CompactAlleleStr valid UTF-8")
+            }
+            AlleleStrRepr::Heap(s) => s.as_ref(),
+        }
+    }
+}
+
+impl Default for CompactAlleleStr {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            repr: AlleleStrRepr::Inline {
+                len: 0,
+                buf: [0u8; INLINE_ALLELE_CAP],
+            },
+        }
+    }
+}
+
+impl Deref for CompactAlleleStr {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CompactAlleleStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<[u8]> for CompactAlleleStr {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl From<&str> for CompactAlleleStr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= INLINE_ALLELE_CAP {
+            let mut buf = [0u8; INLINE_ALLELE_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self {
+                repr: AlleleStrRepr::Inline {
+                    len: bytes.len() as u8,
+                    buf,
+                },
+            }
+        } else {
+            Self {
+                repr: AlleleStrRepr::Heap(Box::new(s.to_owned().into_boxed_str())),
+            }
+        }
+    }
+}
+
+impl From<String> for CompactAlleleStr {
+    #[inline]
+    fn from(s: String) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= INLINE_ALLELE_CAP {
+            let mut buf = [0u8; INLINE_ALLELE_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self {
+                repr: AlleleStrRepr::Inline {
+                    len: bytes.len() as u8,
+                    buf,
+                },
+            }
+        } else {
+            Self {
+                repr: AlleleStrRepr::Heap(Box::new(s.into_boxed_str())),
+            }
+        }
+    }
+}
+
+impl PartialEq for CompactAlleleStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for CompactAlleleStr {}
+
+impl PartialEq<str> for CompactAlleleStr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl PartialEq<&str> for CompactAlleleStr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl PartialEq<String> for CompactAlleleStr {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl PartialOrd for CompactAlleleStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CompactAlleleStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl Hash for CompactAlleleStr {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl fmt::Debug for CompactAlleleStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for CompactAlleleStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
 /// Canonical genomic indel key (1-based left-normalized VCF coordinates on the `+` genomic strand).
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct IndelKey {
@@ -30,9 +224,9 @@ pub struct IndelKey {
     /// 1-based genomic position of the anchor base immediately preceding the indel (VCF POS).
     pub pos: u32,
     /// Uppercase `+`-strand REF allele (e.g., `"GGAATTAAGAGAAGCAA"` for a 16 bp del).
-    pub ref_seq: String,
+    pub ref_seq: CompactAlleleStr,
     /// Uppercase `+`-strand ALT allele (e.g., `"G"`).
-    pub alt_seq: String,
+    pub alt_seq: CompactAlleleStr,
 }
 
 /// Accumulated read evidence for one canonical genomic indel.
@@ -62,7 +256,24 @@ impl IndelObs {
             .overlapping_gene_obs
             .saturating_add(other.overlapping_gene_obs);
     }
+
+    pub(crate) fn merge_owned(&mut self, other: Self) {
+        self.alt_cnt = self.alt_cnt.saturating_add(other.alt_cnt);
+        self.alt_fwd = self.alt_fwd.saturating_add(other.alt_fwd);
+        self.alt_rev = self.alt_rev.saturating_add(other.alt_rev);
+        self.alt_bq_sum = self.alt_bq_sum.saturating_add(other.alt_bq_sum);
+        self.alt_end_dist_sum = self.alt_end_dist_sum.saturating_add(other.alt_end_dist_sum);
+        self.alt_starts.merge_owned(other.alt_starts);
+        self.homopolymer_len = self.homopolymer_len.max(other.homopolymer_len);
+        self.overlapping_gene_obs = self
+            .overlapping_gene_obs
+            .saturating_add(other.overlapping_gene_obs);
+    }
 }
+
+const _: () = assert!(std::mem::size_of::<CompactAlleleStr>() == 16);
+const _: () = assert!(std::mem::size_of::<IndelKey>() == 40);
+const _: () = assert!(std::mem::size_of::<IndelObs>() == 48);
 
 /// One indel extracted from local spliced Gotoh realignment of a read.
 #[derive(Clone, Debug)]
@@ -522,16 +733,13 @@ fn homopolymer_around(seq: &[u8], idx_pos: usize) -> u8 {
     best.min(u8::MAX as usize) as u8
 }
 
-/// Left-normalize a canonical genomic `+`-strand indel `(pos_1based, ref_alleles, alt_alleles)`
-/// inside a contiguous genomic `+`-strand reference slice `g_ref` whose index `0` corresponds to
-/// 1-based genomic coordinate `g_start` (Tan et al. 2015 parsimony + left-alignment).
-pub fn left_normalize_indel(
+fn left_normalize_indel_small(
     chrom_id: u32,
     g_start: u32,
     g_ref: &[u8],
     mut pos: u32,
-    mut ref_a: Vec<u8>,
-    mut alt_a: Vec<u8>,
+    ref_a: &mut SmallVec<[u8; 32]>,
+    alt_a: &mut SmallVec<[u8; 32]>,
 ) -> IndelKey {
     // Step 1: while alleles end with the same base, trim right; if either becomes empty, prepend left base
     loop {
@@ -564,9 +772,25 @@ pub fn left_normalize_indel(
     IndelKey {
         chrom_id,
         pos,
-        ref_seq: String::from_utf8_lossy(&ref_a).into_owned(),
-        alt_seq: String::from_utf8_lossy(&alt_a).into_owned(),
+        ref_seq: CompactAlleleStr::from_utf8_lossy_bytes(ref_a),
+        alt_seq: CompactAlleleStr::from_utf8_lossy_bytes(alt_a),
     }
+}
+
+/// Left-normalize a canonical genomic `+`-strand indel `(pos_1based, ref_alleles, alt_alleles)`
+/// inside a contiguous genomic `+`-strand reference slice `g_ref` whose index `0` corresponds to
+/// 1-based genomic coordinate `g_start` (Tan et al. 2015 parsimony + left-alignment).
+pub fn left_normalize_indel(
+    chrom_id: u32,
+    g_start: u32,
+    g_ref: &[u8],
+    pos: u32,
+    ref_a: Vec<u8>,
+    alt_a: Vec<u8>,
+) -> IndelKey {
+    let mut ref_s: SmallVec<[u8; 32]> = SmallVec::from_vec(ref_a);
+    let mut alt_s: SmallVec<[u8; 32]> = SmallVec::from_vec(alt_a);
+    left_normalize_indel_small(chrom_id, g_start, g_ref, pos, &mut ref_s, &mut alt_s)
 }
 
 /// Realign a read (oriented 5'->3' on `gene_id`'s CSG strand, with matching oriented qualities)
@@ -796,30 +1020,32 @@ fn canonicalize_transcript_indel(
         let g_ref = &ref_slice[lo..=hi];
         let anchor_pos = gpos_slice[rj - 1];
         let anchor_base = ref_slice[rj - 1];
-        let (ref_a, alt_a) = if del_len > 0 {
-            let mut r = Vec::with_capacity(1 + del_len);
-            r.push(anchor_base);
-            r.extend_from_slice(&ref_slice[rj..rj + del_len]);
-            (r, vec![anchor_base])
+        let mut ref_a: SmallVec<[u8; 32]> = SmallVec::new();
+        let mut alt_a: SmallVec<[u8; 32]> = SmallVec::new();
+        if del_len > 0 {
+            ref_a.push(anchor_base);
+            ref_a.extend_from_slice(&ref_slice[rj..rj + del_len]);
+            alt_a.push(anchor_base);
         } else {
-            let mut a = Vec::with_capacity(1 + ins_seq.len());
-            a.push(anchor_base);
-            a.extend_from_slice(ins_seq);
-            (vec![anchor_base], a)
-        };
-        let key = left_normalize_indel(chrom_id, g_start, g_ref, anchor_pos, ref_a, alt_a);
+            ref_a.push(anchor_base);
+            alt_a.push(anchor_base);
+            alt_a.extend_from_slice(ins_seq);
+        }
+        let key = left_normalize_indel_small(chrom_id, g_start, g_ref, anchor_pos, &mut ref_a, &mut alt_a);
         let hlen = homopolymer_around(g_ref, (key.pos - g_start) as usize);
         (key, hlen)
     } else {
         // On `-` strand, `ref_slice[lo..=hi]` runs in DESCENDING genomic order; reverse & complement
         // to produce exact `+`-strand genomic context!
         let g_start = gpos_slice[hi];
-        let g_ref: Vec<u8> = ref_slice[lo..=hi]
+        let g_ref: SmallVec<[u8; 256]> = ref_slice[lo..=hi]
             .iter()
             .rev()
             .map(|&b| complement_base(b))
             .collect();
 
+        let mut ref_a: SmallVec<[u8; 32]> = SmallVec::new();
+        let mut alt_a: SmallVec<[u8; 32]> = SmallVec::new();
         if del_len > 0 {
             // Deleted bases in transcript order are `ref_slice[rj .. rj + del_len]`.
             // In genomic `+` coordinates, their leftmost deleted base is at `gpos_slice[rj + del_len - 1]`.
@@ -827,13 +1053,12 @@ fn canonicalize_transcript_indel(
             let anchor_idx_tx = rj + del_len;
             let anchor_pos = gpos_slice[anchor_idx_tx];
             let anchor_base = complement_base(ref_slice[anchor_idx_tx]);
-            let mut ref_a = Vec::with_capacity(1 + del_len);
             ref_a.push(anchor_base);
             for &b in ref_slice[rj..rj + del_len].iter().rev() {
                 ref_a.push(complement_base(b));
             }
-            let alt_a = vec![anchor_base];
-            let key = left_normalize_indel(chrom_id, g_start, &g_ref, anchor_pos, ref_a, alt_a);
+            alt_a.push(anchor_base);
+            let key = left_normalize_indel_small(chrom_id, g_start, &g_ref, anchor_pos, &mut ref_a, &mut alt_a);
             let hlen = homopolymer_around(&g_ref, (key.pos - g_start) as usize);
             (key, hlen)
         } else {
@@ -841,13 +1066,12 @@ fn canonicalize_transcript_indel(
             // The genomic `+`-strand anchor base to the LEFT is at `rj` (`gpos_slice[rj]`)!
             let anchor_pos = gpos_slice[rj];
             let anchor_base = complement_base(ref_slice[rj]);
-            let mut alt_a = Vec::with_capacity(1 + ins_seq.len());
+            ref_a.push(anchor_base);
             alt_a.push(anchor_base);
             for &b in ins_seq.iter().rev() {
                 alt_a.push(complement_base(b));
             }
-            let ref_a = vec![anchor_base];
-            let key = left_normalize_indel(chrom_id, g_start, &g_ref, anchor_pos, ref_a, alt_a);
+            let key = left_normalize_indel_small(chrom_id, g_start, &g_ref, anchor_pos, &mut ref_a, &mut alt_a);
             let hlen = homopolymer_around(&g_ref, (key.pos - g_start) as usize);
             (key, hlen)
         }

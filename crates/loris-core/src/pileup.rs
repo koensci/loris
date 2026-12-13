@@ -18,7 +18,10 @@ use crate::align_filter::{
     filter_paired_for_variants, filter_single_for_variants, DecoyNodeMask, VariantFilterOutcome,
     DEFAULT_PARALOG_MARGIN,
 };
-use crate::cis_splice::{CisAltObs, JncReachHist, SpliceJncKey};
+use crate::cis_splice::{
+    CisAltKey, CisAltObs, CompactCisAltMap, CompactJncReachMap, JncReachHist, JncReachLookup,
+    NarrowJncReach, SpliceJncKey,
+};
 use crate::error::{LorisError, Result};
 use crate::fusion::{
     screen_clipped_mapped_read_for_fusion, screen_unmapped_pair_for_fusions,
@@ -45,7 +48,7 @@ use langur_core::align::{
 };
 use langur_core::index::MmapIndex;
 use langur_core::quant::{
-    fld::{single_end_effective_length, FragLenAccum},
+    fld::{single_end_effective_length, FragLenAccum, FragLenDist},
     shard::compatible_txs_for_single,
     solve_cc_vbem, VbemConfig, VbemResult,
 };
@@ -117,37 +120,177 @@ impl Default for ProfileConfig {
     }
 }
 
-/// Compact fixed-cap tracker of distinct fragment coordinate hashes (`<= 32` entries).
+#[derive(Clone, Debug, Default)]
+enum UniqueStartRepr {
+    #[default]
+    Empty,
+    One(u32),
+    Two(u32, u32),
+    Three(u32, u32, u32),
+    Small(u8, Box<[u32; 8]>),
+    Med(u8, Box<[u32; 16]>),
+    Large(u8, Box<[u32; MAX_UNIQUE_STARTS]>),
+}
+
+/// Compact 16-byte fixed-cap tracker of distinct fragment coordinate hashes (`<= 32` entries).
+///
+/// Stores `0..=3` distinct hashes inline with zero heap allocation and promotes lazily across
+/// single-allocation boxed tiers (`8`, `16`, `32`).
 #[derive(Clone, Debug, Default)]
 pub struct UniqueStartTracker {
-    hashes: SmallVec<[u32; 4]>,
+    repr: UniqueStartRepr,
 }
 
 impl UniqueStartTracker {
     #[inline]
-    pub fn record(&mut self, h: u32) {
-        if self.hashes.len() >= MAX_UNIQUE_STARTS || self.hashes.contains(&h) {
-            return;
+    pub(crate) const fn from_single(h: u32) -> Self {
+        Self {
+            repr: UniqueStartRepr::One(h),
         }
-        self.hashes.push(h);
+    }
+
+    #[inline]
+    pub fn record(&mut self, h: u32) {
+        match &mut self.repr {
+            UniqueStartRepr::Empty => {
+                self.repr = UniqueStartRepr::One(h);
+            }
+            UniqueStartRepr::One(a) => {
+                let a = *a;
+                if h != a {
+                    self.repr = UniqueStartRepr::Two(a, h);
+                }
+            }
+            UniqueStartRepr::Two(a, b) => {
+                let (a, b) = (*a, *b);
+                if h != a && h != b {
+                    self.repr = UniqueStartRepr::Three(a, b, h);
+                }
+            }
+            UniqueStartRepr::Three(a, b, c) => {
+                let (a, b, c) = (*a, *b, *c);
+                if h != a && h != b && h != c {
+                    self.repr = UniqueStartRepr::Small(4, Box::new([a, b, c, h, 0, 0, 0, 0]));
+                }
+            }
+            UniqueStartRepr::Small(len, arr) => {
+                let n = *len as usize;
+                if arr[..n].contains(&h) {
+                    return;
+                }
+                if n < 8 {
+                    arr[n] = h;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut next = Box::new([0u32; 16]);
+                    next[..8].copy_from_slice(&arr[..]);
+                    next[8] = h;
+                    self.repr = UniqueStartRepr::Med(9, next);
+                }
+            }
+            UniqueStartRepr::Med(len, arr) => {
+                let n = *len as usize;
+                if arr[..n].contains(&h) {
+                    return;
+                }
+                if n < 16 {
+                    arr[n] = h;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut next = Box::new([0u32; MAX_UNIQUE_STARTS]);
+                    next[..16].copy_from_slice(&arr[..]);
+                    next[16] = h;
+                    self.repr = UniqueStartRepr::Large(17, next);
+                }
+            }
+            UniqueStartRepr::Large(len, arr) => {
+                let n = *len as usize;
+                if n >= MAX_UNIQUE_STARTS || arr[..n].contains(&h) {
+                    return;
+                }
+                arr[n] = h;
+                *len = (n + 1) as u8;
+            }
+        }
     }
 
     pub fn merge_from(&mut self, other: &Self) {
-        for &h in &other.hashes {
-            if self.hashes.len() >= MAX_UNIQUE_STARTS {
-                break;
+        if self.count() >= MAX_UNIQUE_STARTS as u32 {
+            return;
+        }
+        match &other.repr {
+            UniqueStartRepr::Empty => {}
+            &UniqueStartRepr::One(a) => self.record(a),
+            &UniqueStartRepr::Two(a, b) => {
+                self.record(a);
+                self.record(b);
             }
-            if !self.hashes.contains(&h) {
-                self.hashes.push(h);
+            &UniqueStartRepr::Three(a, b, c) => {
+                self.record(a);
+                self.record(b);
+                self.record(c);
             }
+            UniqueStartRepr::Small(len, arr) => {
+                for &h in &arr[..(*len as usize)] {
+                    if self.count() >= MAX_UNIQUE_STARTS as u32 {
+                        break;
+                    }
+                    self.record(h);
+                }
+            }
+            UniqueStartRepr::Med(len, arr) => {
+                for &h in &arr[..(*len as usize)] {
+                    if self.count() >= MAX_UNIQUE_STARTS as u32 {
+                        break;
+                    }
+                    self.record(h);
+                }
+            }
+            UniqueStartRepr::Large(len, arr) => {
+                for &h in &arr[..(*len as usize)] {
+                    if self.count() >= MAX_UNIQUE_STARTS as u32 {
+                        break;
+                    }
+                    self.record(h);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn merge_owned(&mut self, other: Self) {
+        if matches!(other.repr, UniqueStartRepr::Empty) {
+            return;
+        }
+        if matches!(self.repr, UniqueStartRepr::Empty) {
+            *self = other;
+            return;
+        }
+        if self.count() >= MAX_UNIQUE_STARTS as u32 {
+            return;
+        }
+        if other.count() > self.count() {
+            let prev = std::mem::replace(self, other);
+            self.merge_from(&prev);
+        } else {
+            self.merge_from(&other);
         }
     }
 
     #[inline]
     pub fn count(&self) -> u32 {
-        self.hashes.len() as u32
+        match &self.repr {
+            UniqueStartRepr::Empty => 0,
+            UniqueStartRepr::One(_) => 1,
+            UniqueStartRepr::Two(_, _) => 2,
+            UniqueStartRepr::Three(_, _, _) => 3,
+            UniqueStartRepr::Small(len, _)
+            | UniqueStartRepr::Med(len, _)
+            | UniqueStartRepr::Large(len, _) => *len as u32,
+        }
     }
 }
+
+const _: () = assert!(std::mem::size_of::<UniqueStartTracker>() == 16);
 
 /// Sparse DNA-level non-REF allele observations at one canonical genomic coordinate `(chrom_id, pos)`.
 #[derive(Clone, Debug, Default)]
@@ -343,14 +486,12 @@ struct CompactSingleAllele {
 impl CompactSingleAllele {
     #[inline]
     fn from_single(q: u8, end_dist: u32, is_fwd: bool, frag_hash: u32) -> Self {
-        let mut starts = UniqueStartTracker::default();
-        starts.record(frag_hash);
         Self {
             alt_fwd: u32::from(is_fwd),
             alt_rev: u32::from(!is_fwd),
             alt_bq_sum: q as u32,
             alt_end_dist_sum: end_dist,
-            starts,
+            starts: UniqueStartTracker::from_single(frag_hash),
         }
     }
 
@@ -372,14 +513,16 @@ impl CompactSingleAllele {
     }
 
     #[inline]
-    fn merge_from(&mut self, other: &Self) {
+    fn merge_owned(&mut self, other: Self) {
         self.alt_fwd = self.alt_fwd.saturating_add(other.alt_fwd);
         self.alt_rev = self.alt_rev.saturating_add(other.alt_rev);
         self.alt_bq_sum = self.alt_bq_sum.saturating_add(other.alt_bq_sum);
         self.alt_end_dist_sum = self.alt_end_dist_sum.saturating_add(other.alt_end_dist_sum);
-        self.starts.merge_from(&other.starts);
+        self.starts.merge_owned(other.starts);
     }
 }
+
+const _: () = assert!(std::mem::size_of::<CompactSingleAllele>() == 32);
 
 #[derive(Clone, Debug, Default)]
 struct CompactMultiAllele {
@@ -435,31 +578,35 @@ impl CompactMultiAllele {
     }
 
     #[inline]
-    fn merge_allele(&mut self, alt_2b: u8, other: &CompactSingleAllele) {
+    fn merge_allele_owned(&mut self, alt_2b: u8, other: CompactSingleAllele) {
         if other.cnt() == 0 {
             return;
         }
         if alt_2b == self.primary_alt {
-            self.primary.merge_from(other);
+            self.primary.merge_owned(other);
         } else {
             let slot = extra_allele_slot(alt_2b, self.primary_alt);
             let extras = self
                 .extra
                 .get_or_insert_with(|| Box::new(std::array::from_fn(|_| CompactSingleAllele::default())));
-            extras[slot].merge_from(other);
+            extras[slot].merge_owned(other);
         }
     }
 
-    fn merge_from(&mut self, other: &Self) {
+    fn merge_owned(&mut self, other: Self) {
         if self.ref_base == 0 {
             self.ref_base = other.ref_base;
         }
-        self.merge_allele(other.primary_alt, &other.primary);
-        if let Some(ref other_extra) = other.extra {
-            for (slot, a) in other_extra.iter().enumerate() {
-                if a.cnt() > 0 {
-                    let b = extra_allele_base(slot, other.primary_alt) as u8;
-                    self.merge_allele(b, a);
+        self.merge_allele_owned(other.primary_alt, other.primary);
+        if let Some(other_extra) = other.extra {
+            if self.extra.is_none() && other.primary_alt == self.primary_alt {
+                self.extra = Some(other_extra);
+            } else {
+                for (slot, a) in other_extra.into_iter().enumerate() {
+                    if a.cnt() > 0 {
+                        let b = extra_allele_base(slot, other.primary_alt) as u8;
+                        self.merge_allele_owned(b, a);
+                    }
                 }
             }
         }
@@ -711,7 +858,7 @@ impl CompactAlleleObsMap {
                     o.insert(MULTI_ALLELE_TAG | new_idx);
                 } else {
                     let sidx = (self_val & !MULTI_ALLELE_TAG) as usize;
-                    self.multi[sidx].merge_from(&other_m);
+                    self.multi[sidx].merge_owned(other_m);
                 }
             }
         }
@@ -1484,7 +1631,7 @@ pub struct ProfileResult<A = FxHashMap<u64, AlleleObs>> {
     /// Per-junction distance-binned fragment reach histograms (`~15 MB` on human GRCh38).
     pub jnc_reach: FxHashMap<SpliceJncKey, JncReachHist>,
     /// Single-pass cis-phased ALT allele × splice-junction fragment observations.
-    pub cis_alt_jnc: FxHashMap<(u64, u8, SpliceJncKey), CisAltObs>,
+    pub cis_alt_jnc: CompactCisAltMap,
     /// Soft-clip consensus clusters (`>= 15 bp` clips) for long ITD (`24–180 bp`) & `±20 bp` splice-flank rescue.
     pub clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
     /// Exact overlap-deduplicated REF/ALT counts for every `.lann` fingerprint SNP (`len == num_fp_snps`).
@@ -1520,6 +1667,7 @@ const EC_FLUSH_THRESHOLD: usize = 8_192;
 const ALLELE_SLOTS_FLUSH_THRESHOLD: usize = 8_192;
 const ALLELE_MULTI_FLUSH_THRESHOLD: usize = 2_048;
 const CIS_FLUSH_THRESHOLD: usize = 4_096;
+const CIS_MULTI_FLUSH_THRESHOLD: usize = 1_024;
 const INDEL_FLUSH_THRESHOLD: usize = 2_048;
 const FUSION_FLUSH_THRESHOLD: usize = 2_048;
 const MICROBIAL_FLUSH_THRESHOLD: usize = 4_096;
@@ -1557,9 +1705,11 @@ const fn shard_for_clip(k: &ClipBreakKey) -> usize {
 }
 
 #[inline]
-const fn shard_for_cis(k: &(u64, u8, SpliceJncKey)) -> usize {
-    let j = ((k.2.gene_id as u64) << 32) | ((k.2.src_node as u64) << 16) | (k.2.dst_node as u64);
-    shard_from_u64(k.0 ^ j.rotate_left(17) ^ ((k.1 as u64) << 61))
+const fn shard_for_cis(k: &CisAltKey) -> usize {
+    let j = ((k.jnc.gene_id as u64) << 32)
+        | ((k.jnc.src_node as u64) << 16)
+        | (k.jnc.dst_node as u64);
+    shard_from_u64(k.var_key() ^ j.rotate_left(17) ^ ((k.alt_2b() as u64) << 61))
 }
 
 #[inline]
@@ -1581,8 +1731,8 @@ struct ChunkAccum {
     ec_counts: FxHashMap<SmallVec<[u32; 4]>, f64>,
     allele_obs: CompactAlleleObsMap,
     indel_obs: FxHashMap<IndelKey, IndelObs>,
-    jnc_reach: FxHashMap<SpliceJncKey, JncReachHist>,
-    cis_alt_jnc: FxHashMap<(u64, u8, SpliceJncKey), CisAltObs>,
+    jnc_reach: CompactJncReachMap,
+    cis_alt_jnc: CompactCisAltMap,
     clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
     fp_counts: Vec<TrackedSiteCounts>,
     microbial: MicrobialAccum,
@@ -1603,8 +1753,8 @@ impl ChunkAccum {
             ec_counts: FxHashMap::default(),
             allele_obs: CompactAlleleObsMap::default(),
             indel_obs: FxHashMap::default(),
-            jnc_reach: FxHashMap::default(),
-            cis_alt_jnc: FxHashMap::default(),
+            jnc_reach: CompactJncReachMap::default(),
+            cis_alt_jnc: CompactCisAltMap::default(),
             clip_clusters: FxHashMap::default(),
             fp_counts: vec![TrackedSiteCounts::default(); num_fp_snps],
             microbial: MicrobialAccum::new(num_microbial_taxa),
@@ -1619,8 +1769,8 @@ struct AccumShard {
     ec_counts: FxHashMap<SmallVec<[u32; 4]>, f64>,
     allele_obs: CompactAlleleObsMap,
     indel_obs: FxHashMap<IndelKey, IndelObs>,
-    jnc_reach: FxHashMap<SpliceJncKey, JncReachHist>,
-    cis_alt_jnc: FxHashMap<(u64, u8, SpliceJncKey), CisAltObs>,
+    jnc_reach: CompactJncReachMap,
+    cis_alt_jnc: CompactCisAltMap,
     clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
     fusion_spanning: FxHashMap<(u32, u32), FusionSpanObs>,
     fusion_splits: FxHashMap<FusionSplitKey, FusionSplitObs>,
@@ -1776,46 +1926,126 @@ fn flush_allele_obs_to_shards(
     }
 }
 
-fn assemble_disjoint_map<K, V>(
-    shards: &mut [AccumShard],
-    mut take_map: impl FnMut(&mut AccumShard) -> FxHashMap<K, V>,
-) -> FxHashMap<K, V>
-where
-    K: Eq + Hash,
-{
-    let mut total = 0usize;
-    let mut parts: Vec<FxHashMap<K, V>> = Vec::with_capacity(shards.len());
-    for s in shards.iter_mut() {
-        let m = take_map(s);
-        total += m.len();
-        parts.push(m);
+fn flush_cis_alt_to_shards(
+    local: &mut CompactCisAltMap,
+    keep_cap: bool,
+    worker_id: usize,
+    shards: &[Mutex<AccumShard>; NUM_ACCUM_SHARDS],
+) {
+    if local.is_empty() {
+        return;
     }
-    let mut out = FxHashMap::with_capacity_and_hasher(total, Default::default());
-    for m in parts {
-        out.extend(m);
-    }
-    out
-}
+    let est_single = if local.slots.len() >= NUM_ACCUM_SHARDS * 2 {
+        (local.slots.len() / NUM_ACCUM_SHARDS) + (local.slots.len() / (NUM_ACCUM_SHARDS * 4)).max(2)
+    } else {
+        0
+    };
+    let est_multi = if local.multi.len() >= NUM_ACCUM_SHARDS * 2 {
+        (local.multi.len() / NUM_ACCUM_SHARDS) + 2
+    } else {
+        0
+    };
+    let mut single_buckets: [Vec<(CisAltKey, u64)>; NUM_ACCUM_SHARDS] =
+        std::array::from_fn(|_| Vec::with_capacity(est_single));
+    let mut multi_buckets: [Vec<(CisAltKey, CisAltObs)>; NUM_ACCUM_SHARDS] =
+        std::array::from_fn(|_| Vec::with_capacity(est_multi));
 
-fn assemble_disjoint_allele_obs(shards: &mut [AccumShard]) -> CompactAlleleObsMap {
-    let total_slots: usize = shards.iter().map(|s| s.allele_obs.slots.len()).sum();
-    let total_multi: usize = shards.iter().map(|s| s.allele_obs.multi.len()).sum();
-    let mut slots = FxHashMap::with_capacity_and_hasher(total_slots, Default::default());
-    let mut multi = Vec::with_capacity(total_multi);
-    for s in shards.iter_mut() {
-        let part = std::mem::take(&mut s.allele_obs);
-        let base = multi.len() as u64;
-        multi.extend(part.multi);
-        for (k, v) in part.slots {
-            let mapped = if (v & MULTI_ALLELE_TAG) != 0 {
-                MULTI_ALLELE_TAG | ((v & !MULTI_ALLELE_TAG) + base)
-            } else {
-                v
-            };
-            slots.insert(k, mapped);
+    let mut multi = std::mem::take(&mut local.multi);
+    for (k, v) in local.slots.drain() {
+        let sh = shard_for_cis(&k);
+        if !CompactCisAltMap::is_multi_val(v) {
+            single_buckets[sh].push((k, v));
+        } else {
+            let idx = CompactCisAltMap::multi_index(v);
+            let m = std::mem::take(&mut multi[idx]);
+            multi_buckets[sh].push((k, m));
         }
     }
-    CompactAlleleObsMap { slots, multi }
+    multi.clear();
+    if keep_cap && multi.capacity() <= CIS_MULTI_FLUSH_THRESHOLD * 2 {
+        local.multi = multi;
+    } else {
+        drop(multi);
+    }
+    if !keep_cap || local.slots.capacity() > CIS_FLUSH_THRESHOLD * 2 {
+        local.slots = FxHashMap::default();
+    }
+
+    let start_shard = (worker_id.wrapping_mul(8)) & (NUM_ACCUM_SHARDS - 1);
+    for step in 0..NUM_ACCUM_SHARDS {
+        let sh = (start_shard + step) & (NUM_ACCUM_SHARDS - 1);
+        let singles = std::mem::take(&mut single_buckets[sh]);
+        let multis = std::mem::take(&mut multi_buckets[sh]);
+        if singles.is_empty() && multis.is_empty() {
+            continue;
+        }
+        let mut guard = shards[sh].lock().unwrap();
+        for (k, v) in singles {
+            guard.cis_alt_jnc.merge_one_start(k, v);
+        }
+        for (k, m) in multis {
+            guard.cis_alt_jnc.merge_multi(k, m);
+        }
+    }
+}
+
+fn flush_jnc_reach_to_shards(
+    local: &mut CompactJncReachMap,
+    keep_cap: bool,
+    worker_id: usize,
+    shards: &[Mutex<AccumShard>; NUM_ACCUM_SHARDS],
+) {
+    if local.is_empty() {
+        return;
+    }
+    let est = if local.len() >= NUM_ACCUM_SHARDS * 2 {
+        (local.len() / NUM_ACCUM_SHARDS) + (local.len() / (NUM_ACCUM_SHARDS * 4)).max(2)
+    } else {
+        0
+    };
+    let mut narrow_buckets: [Vec<(SpliceJncKey, NarrowJncReach)>; NUM_ACCUM_SHARDS] =
+        std::array::from_fn(|_| Vec::with_capacity(est));
+    let mut wide_buckets: [Vec<(SpliceJncKey, JncReachHist)>; NUM_ACCUM_SHARDS] =
+        std::array::from_fn(|_| Vec::new());
+
+    let mut narrow = std::mem::take(&mut local.narrow);
+    let mut wide = std::mem::take(&mut local.wide);
+    for (k, tag) in local.slots.drain() {
+        let sh = shard_for_jnc(&k);
+        if CompactJncReachMap::is_wide_tag(tag) {
+            wide_buckets[sh].push((k, wide[CompactJncReachMap::tag_index(tag)]));
+        } else {
+            narrow_buckets[sh].push((k, narrow[CompactJncReachMap::tag_index(tag)]));
+        }
+    }
+    narrow.clear();
+    wide.clear();
+    if keep_cap && narrow.capacity() <= JNC_FLUSH_THRESHOLD * 2 {
+        local.narrow = narrow;
+    }
+    if keep_cap && wide.capacity() <= 128 {
+        local.wide = wide;
+    }
+    if !keep_cap || local.slots.capacity() > JNC_FLUSH_THRESHOLD * 2 {
+        local.slots = FxHashMap::default();
+    }
+
+    let start_shard = (worker_id.wrapping_mul(8)) & (NUM_ACCUM_SHARDS - 1);
+    for step in 0..NUM_ACCUM_SHARDS {
+        let sh = (start_shard + step) & (NUM_ACCUM_SHARDS - 1);
+        let nb = std::mem::take(&mut narrow_buckets[sh]);
+        let wb = std::mem::take(&mut wide_buckets[sh]);
+        if nb.is_empty() && wb.is_empty() {
+            continue;
+        }
+        let mut guard = shards[sh].lock().unwrap();
+        for (k, n) in nb {
+            guard.jnc_reach.merge_narrow(k, n);
+        }
+        for (k, w) in wb {
+            guard.jnc_reach.merge_wide(k, w);
+        }
+    }
 }
 
 impl ShardedGlobalAccum {
@@ -1842,15 +2072,7 @@ impl ShardedGlobalAccum {
             );
         }
         if acc.jnc_reach.len() >= JNC_FLUSH_THRESHOLD {
-            flush_fxmap_to_shards(
-                &mut acc.jnc_reach,
-                JNC_FLUSH_THRESHOLD * 2,
-                worker_id,
-                &self.shards,
-                shard_for_jnc,
-                |s| &mut s.jnc_reach,
-                |e, v| e.merge_from(&v),
-            );
+            flush_jnc_reach_to_shards(&mut acc.jnc_reach, true, worker_id, &self.shards);
         }
         if acc.ec_counts.len() >= EC_FLUSH_THRESHOLD {
             flush_fxmap_to_shards(
@@ -1869,15 +2091,7 @@ impl ShardedGlobalAccum {
             flush_allele_obs_to_shards(&mut acc.allele_obs, true, worker_id, &self.shards);
         }
         if acc.cis_alt_jnc.len() >= CIS_FLUSH_THRESHOLD {
-            flush_fxmap_to_shards(
-                &mut acc.cis_alt_jnc,
-                CIS_FLUSH_THRESHOLD * 2,
-                worker_id,
-                &self.shards,
-                shard_for_cis,
-                |s| &mut s.cis_alt_jnc,
-                |e, v| e.merge_from(&v),
-            );
+            flush_cis_alt_to_shards(&mut acc.cis_alt_jnc, true, worker_id, &self.shards);
         }
         if acc.indel_obs.len() >= INDEL_FLUSH_THRESHOLD {
             flush_fxmap_to_shards(
@@ -1887,7 +2101,7 @@ impl ShardedGlobalAccum {
                 &self.shards,
                 shard_from_fxhash,
                 |s| &mut s.indel_obs,
-                |e, v| e.merge_from(&v),
+                |e, v| e.merge_owned(v),
             );
         }
         if acc.fusions.spanning.len() >= FUSION_FLUSH_THRESHOLD {
@@ -1898,7 +2112,7 @@ impl ShardedGlobalAccum {
                 &self.shards,
                 shard_for_fusion_span,
                 |s| &mut s.fusion_spanning,
-                |e, v| e.merge_from(&v),
+                |e, v| e.merge_owned(v),
             );
         }
         if acc.fusions.splits.len() >= FUSION_FLUSH_THRESHOLD {
@@ -1909,7 +2123,7 @@ impl ShardedGlobalAccum {
                 &self.shards,
                 shard_from_fxhash,
                 |s| &mut s.fusion_splits,
-                |e, v| e.merge_from(&v),
+                |e, v| e.merge_owned(v),
             );
         }
         if self.num_microbial_taxa > 0 && (ws.chunks_processed & MICROBIAL_CHECK_CHUNK_MASK) == 0 {
@@ -1946,15 +2160,7 @@ impl ShardedGlobalAccum {
             |s| &mut s.clip_clusters,
             |e, v| e.merge_owned(v),
         );
-        flush_fxmap_to_shards(
-            &mut acc.jnc_reach,
-            0,
-            worker_id,
-            &self.shards,
-            shard_for_jnc,
-            |s| &mut s.jnc_reach,
-            |e, v| e.merge_from(&v),
-        );
+        flush_jnc_reach_to_shards(&mut acc.jnc_reach, false, worker_id, &self.shards);
         flush_fxmap_to_shards(
             &mut acc.ec_counts,
             0,
@@ -1965,15 +2171,7 @@ impl ShardedGlobalAccum {
             |e, v| *e += v,
         );
         flush_allele_obs_to_shards(&mut acc.allele_obs, false, worker_id, &self.shards);
-        flush_fxmap_to_shards(
-            &mut acc.cis_alt_jnc,
-            0,
-            worker_id,
-            &self.shards,
-            shard_for_cis,
-            |s| &mut s.cis_alt_jnc,
-            |e, v| e.merge_from(&v),
-        );
+        flush_cis_alt_to_shards(&mut acc.cis_alt_jnc, false, worker_id, &self.shards);
         flush_fxmap_to_shards(
             &mut acc.indel_obs,
             0,
@@ -1981,7 +2179,7 @@ impl ShardedGlobalAccum {
             &self.shards,
             shard_from_fxhash,
             |s| &mut s.indel_obs,
-            |e, v| e.merge_from(&v),
+            |e, v| e.merge_owned(v),
         );
         flush_fxmap_to_shards(
             &mut acc.fusions.spanning,
@@ -1990,7 +2188,7 @@ impl ShardedGlobalAccum {
             &self.shards,
             shard_for_fusion_span,
             |s| &mut s.fusion_spanning,
-            |e, v| e.merge_from(&v),
+            |e, v| e.merge_owned(v),
         );
         flush_fxmap_to_shards(
             &mut acc.fusions.splits,
@@ -1999,7 +2197,7 @@ impl ShardedGlobalAccum {
             &self.shards,
             shard_from_fxhash,
             |s| &mut s.fusion_splits,
-            |e, v| e.merge_from(&v),
+            |e, v| e.merge_owned(v),
         );
 
         let mut sg = self.scalars.lock().unwrap();
@@ -2811,7 +3009,11 @@ fn record_paired_ec(pairs: &[PairedAlignment], acc: &mut ChunkAccum) {
             acc.fld.record(fl);
         }
         if !p.compat_txs.is_empty() {
-            *acc.ec_counts.entry(p.compat_txs.clone()).or_insert(0.0) += 1.0;
+            if let Some(cnt) = acc.ec_counts.get_mut(&p.compat_txs) {
+                *cnt += 1.0;
+            } else {
+                acc.ec_counts.insert(p.compat_txs.clone(), 1.0);
+            }
         }
     } else {
         let mut union_txs: SmallVec<[u32; 4]> = SmallVec::new();
@@ -2938,10 +3140,7 @@ fn record_cis_junctions_for_pair(
         let dst_start = dst_nd.gene_seq_offset;
         let left_bp = src_end.saturating_sub(frag_csg_min);
         let right_bp = frag_csg_max.saturating_sub(dst_start);
-        acc.jnc_reach
-            .entry(jk)
-            .or_default()
-            .record_reach(left_bp, right_bp);
+        acc.jnc_reach.record_reach(jk, left_bp, right_bp);
     }
 
     // Fast exit: only ~2-3% of spliced pairs also carry a mismatch on the fragment!
@@ -3017,17 +3216,12 @@ fn record_cis_junctions_for_pair(
                             } else {
                                 continue;
                             };
-                            let entry = acc
-                                .cis_alt_jnc
-                                .entry((gkey, alt_2b, jk))
-                                .or_insert_with(|| CisAltObs {
-                                    raw_frags: 0,
-                                    unique_frags: UniqueStartTracker::default(),
-                                    signed_dist,
-                                    ref_base: ref_canon,
-                                });
-                            entry.raw_frags = entry.raw_frags.saturating_add(1);
-                            entry.unique_frags.record(frag_hash);
+                            acc.cis_alt_jnc.record(
+                                CisAltKey::new(gkey, alt_2b, jk),
+                                signed_dist,
+                                ref_canon,
+                                frag_hash,
+                            );
                         }
                     }
                 }
@@ -3085,10 +3279,7 @@ fn record_cis_junctions_for_single(
         let dst_nd = &nodes[jk.dst_node as usize];
         let left_bp = (src_nd.gene_seq_offset + src_nd.len).saturating_sub(frag_csg_min);
         let right_bp = frag_csg_max.saturating_sub(dst_nd.gene_seq_offset);
-        acc.jnc_reach
-            .entry(jk)
-            .or_default()
-            .record_reach(left_bp, right_bp);
+        acc.jnc_reach.record_reach(jk, left_bp, right_bp);
     }
 
     if aln.total_mismatches() == 0 {
@@ -3146,17 +3337,12 @@ fn record_cis_junctions_for_single(
                     } else {
                         continue;
                     };
-                    let entry = acc
-                        .cis_alt_jnc
-                        .entry((gkey, alt_2b, jk))
-                        .or_insert_with(|| CisAltObs {
-                            raw_frags: 0,
-                            unique_frags: UniqueStartTracker::default(),
-                            signed_dist,
-                            ref_base: ref_canon,
-                        });
-                    entry.raw_frags = entry.raw_frags.saturating_add(1);
-                    entry.unique_frags.record(frag_hash);
+                    acc.cis_alt_jnc.record(
+                        CisAltKey::new(gkey, alt_2b, jk),
+                        signed_dist,
+                        ref_canon,
+                        frag_hash,
+                    );
                 }
             }
         }
@@ -4180,6 +4366,202 @@ pub fn run_single_pass_profile_with_screen(
     })
 }
 
+/// Read-only sharded lookup over `CompactJncReachMap` shards, avoiding a ~28 MB assembled copy.
+pub struct ShardedJncReach<'a> {
+    shards: &'a [CompactJncReachMap],
+}
+
+impl JncReachLookup for ShardedJncReach<'_> {
+    #[inline]
+    fn is_jnc_empty(&self) -> bool {
+        self.shards.iter().all(CompactJncReachMap::is_empty)
+    }
+
+    fn for_each_expressed_jnc(&self, min_frags: u32, mut f: impl FnMut(SpliceJncKey)) {
+        for m in self.shards {
+            m.for_each_expressed_jnc(min_frags, &mut f);
+        }
+    }
+
+    #[inline]
+    fn reach_at_dist(&self, key: &SpliceJncKey, signed_dist: i16) -> Option<u32> {
+        match self.shards.len() {
+            0 => None,
+            1 => self.shards[0].reach_at_dist(key, signed_dist),
+            _ => self.shards[shard_for_jnc(key)].reach_at_dist(key, signed_dist),
+        }
+    }
+}
+
+fn assemble_disjoint_vec<K, V>(mut parts: Vec<FxHashMap<K, V>>) -> FxHashMap<K, V>
+where
+    K: Eq + Hash,
+{
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
+    }
+    let total: usize = parts.iter().map(FxHashMap::len).sum();
+    let mut out = FxHashMap::with_capacity_and_hasher(total, Default::default());
+    for m in parts {
+        out.extend(m);
+    }
+    out
+}
+
+fn assemble_cis_alt_vec(mut parts: Vec<CompactCisAltMap>) -> CompactCisAltMap {
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
+    }
+    let total_slots: usize = parts.iter().map(|p| p.slots.len()).sum();
+    let total_multi: usize = parts.iter().map(|p| p.multi.len()).sum();
+    let mut slots = FxHashMap::with_capacity_and_hasher(total_slots, Default::default());
+    let mut multi = Vec::with_capacity(total_multi);
+    for part in parts {
+        let base = multi.len() as u64;
+        multi.extend(part.multi);
+        for (k, v) in part.slots {
+            let mapped = if CompactCisAltMap::is_multi_val(v) {
+                CompactCisAltMap::tag_multi_index((CompactCisAltMap::multi_index(v) as u64) + base)
+            } else {
+                v
+            };
+            slots.insert(k, mapped);
+        }
+    }
+    CompactCisAltMap { slots, multi }
+}
+
+fn assemble_allele_obs_vec(mut parts: Vec<CompactAlleleObsMap>) -> CompactAlleleObsMap {
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
+    }
+    let total_slots: usize = parts.iter().map(|p| p.slots.len()).sum();
+    let total_multi: usize = parts.iter().map(|p| p.multi.len()).sum();
+    let mut slots = FxHashMap::with_capacity_and_hasher(total_slots, Default::default());
+    let mut multi = Vec::with_capacity(total_multi);
+    for part in parts {
+        let base = multi.len() as u64;
+        multi.extend(part.multi);
+        for (k, v) in part.slots {
+            let mapped = if (v & MULTI_ALLELE_TAG) != 0 {
+                MULTI_ALLELE_TAG | ((v & !MULTI_ALLELE_TAG) + base)
+            } else {
+                v
+            };
+            slots.insert(k, mapped);
+        }
+    }
+    CompactAlleleObsMap { slots, multi }
+}
+
+/// Deferred per-shard accumulators from single-pass streaming so callers can release
+/// streaming-only indices (`DecoyNodeMask`, `TrackedSiteIndex`, `MicrobialScreenIndex`),
+/// assemble each map just-in-time for its consumer, query sharded `jnc_reach` in-place,
+/// and solve `solve_cc_vbem` only after `microbial`, `fusions`, `cis_alt_jnc`, and `jnc_reach`
+/// have been freed.
+pub struct PendingPostPass {
+    ec_shards: Vec<FxHashMap<SmallVec<[u32; 4]>, f64>>,
+    fusion_spanning_shards: Vec<FxHashMap<(u32, u32), FusionSpanObs>>,
+    fusion_splits_shards: Vec<FxHashMap<FusionSplitKey, FusionSplitObs>>,
+    cis_alt_shards: Vec<CompactCisAltMap>,
+    jnc_reach_shards: Vec<CompactJncReachMap>,
+    allele_obs_shards: Vec<CompactAlleleObsMap>,
+    indel_obs_shards: Vec<FxHashMap<IndelKey, IndelObs>>,
+    clip_clusters_shards: Vec<FxHashMap<ClipBreakKey, ClipCluster>>,
+    fld: Option<FragLenDist>,
+    mean_read_len: f64,
+    vbem_cfg: VbemConfig,
+}
+
+impl PendingPostPass {
+    pub fn take_fusions(&mut self) -> FusionAccum {
+        FusionAccum {
+            spanning: assemble_disjoint_vec(std::mem::take(&mut self.fusion_spanning_shards)),
+            splits: assemble_disjoint_vec(std::mem::take(&mut self.fusion_splits_shards)),
+        }
+    }
+
+    pub fn take_allele_obs(&mut self) -> CompactAlleleObsMap {
+        assemble_allele_obs_vec(std::mem::take(&mut self.allele_obs_shards))
+    }
+
+    pub fn take_cis_alt(&mut self) -> CompactCisAltMap {
+        assemble_cis_alt_vec(std::mem::take(&mut self.cis_alt_shards))
+    }
+
+    pub fn jnc_reach_lookup(&self) -> ShardedJncReach<'_> {
+        ShardedJncReach {
+            shards: &self.jnc_reach_shards,
+        }
+    }
+
+    pub fn drop_jnc_reach(&mut self) {
+        self.jnc_reach_shards = Vec::new();
+    }
+
+    pub fn solve_vbem(&mut self, idx: &MmapIndex) -> VbemResult {
+        let tx_eff_len: Vec<f64> = if let Some(ref fld) = self.fld {
+            idx.transcripts()
+                .iter()
+                .map(|t| fld.effective_length(t.seq_len))
+                .collect()
+        } else {
+            idx.transcripts()
+                .iter()
+                .map(|t| single_end_effective_length(t.seq_len, self.mean_read_len))
+                .collect()
+        };
+
+        let ec_shards = std::mem::take(&mut self.ec_shards);
+        let total_ecs: usize = ec_shards.iter().map(FxHashMap::len).sum();
+        let mut ecs: Vec<(SmallVec<[u32; 4]>, f64)> = Vec::with_capacity(total_ecs);
+        for m in ec_shards {
+            ecs.extend(m);
+        }
+        ecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let vbem = solve_cc_vbem(idx, &ecs, tx_eff_len, &self.vbem_cfg, None);
+        drop(ecs);
+        vbem
+    }
+
+    pub fn take_indel_obs(&mut self) -> FxHashMap<IndelKey, IndelObs> {
+        assemble_disjoint_vec(std::mem::take(&mut self.indel_obs_shards))
+    }
+
+    pub fn take_clip_clusters(&mut self) -> FxHashMap<ClipBreakKey, ClipCluster> {
+        assemble_disjoint_vec(std::mem::take(&mut self.clip_clusters_shards))
+    }
+
+    pub fn finish_all(mut self, idx: &MmapIndex, profile: &mut ProfileResult<CompactAlleleObsMap>) {
+        profile.vbem = self.solve_vbem(idx);
+        profile.fusions = self.take_fusions();
+        profile.indel_obs = self.take_indel_obs();
+        profile.cis_alt_jnc = self.take_cis_alt();
+        profile.allele_obs = self.take_allele_obs();
+        let jnc_shards = std::mem::take(&mut self.jnc_reach_shards);
+        let total_jnc: usize = jnc_shards.iter().map(CompactJncReachMap::len).sum();
+        let mut jnc_out = FxHashMap::with_capacity_and_hasher(total_jnc, Default::default());
+        for m in jnc_shards {
+            jnc_out.extend(m.into_expanded_map());
+        }
+        profile.jnc_reach = jnc_out;
+        profile.clip_clusters = self.take_clip_clusters();
+    }
+}
+
+fn empty_vbem_result() -> VbemResult {
+    VbemResult {
+        tx_counts: Vec::new(),
+        tx_tpm: Vec::new(),
+        gene_counts: Vec::new(),
+        gene_tpm: Vec::new(),
+        tx_eff_len: Vec::new(),
+        num_components: 0,
+        total_iters: 0,
+    }
+}
+
 /// Run the single-pass zero-BAM Loris profiling engine retaining the compact singleton-inlined
 /// `CompactAlleleObsMap` directly without expanding `FxHashMap<u64, AlleleObs>`.
 pub fn run_single_pass_profile_compact(
@@ -4189,6 +4571,23 @@ pub fn run_single_pass_profile_compact(
     microbial: Option<&MicrobialScreenIndex<'_>>,
     cfg: &ProfileConfig,
 ) -> Result<ProfileResult<CompactAlleleObsMap>> {
+    let t0 = Instant::now();
+    let (mut profile, pending) =
+        run_single_pass_profile_compact_deferred(idx, decoy_mask, tracked, microbial, cfg)?;
+    pending.finish_all(idx, &mut profile);
+    profile.elapsed_secs = t0.elapsed().as_secs_f64();
+    Ok(profile)
+}
+
+/// Run the single-pass zero-BAM Loris profiling engine returning a skeleton `ProfileResult`
+/// alongside a deferred [`PendingPostPass`] handle holding per-shard maps without premature assembly.
+pub fn run_single_pass_profile_compact_deferred(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
+    cfg: &ProfileConfig,
+) -> Result<(ProfileResult<CompactAlleleObsMap>, PendingPostPass)> {
     let t0 = Instant::now();
     if cfg.interleaved && cfg.r2.is_some() {
         return Err(LorisError::InvalidParam(
@@ -4594,7 +4993,7 @@ pub fn run_single_pass_profile_compact(
 
     if let Some(sharded) = sharded {
         let scalars = sharded.scalars.into_inner().unwrap();
-        let mut shards: Vec<AccumShard> = sharded
+        let shards: Vec<AccumShard> = sharded
             .shards
             .into_iter()
             .map(|m| m.into_inner().unwrap())
@@ -4611,74 +5010,71 @@ pub fn run_single_pass_profile_compact(
             100.0
         };
 
-        let (mean_frag_len, tx_eff_len) = if is_paired {
+        let (mean_frag_len, fld_opt) = if is_paired {
             let fld = scalars.fld.finalize(200.0, 50.0);
-            let eff: Vec<f64> = idx
-                .transcripts()
-                .iter()
-                .map(|t| fld.effective_length(t.seq_len))
-                .collect();
-            (Some(fld.mean), eff)
+            (Some(fld.mean), Some(fld))
         } else {
-            let eff: Vec<f64> = idx
-                .transcripts()
-                .iter()
-                .map(|t| single_end_effective_length(t.seq_len, mean_read_len))
-                .collect();
-            (None, eff)
+            (None, None)
         };
 
-        let total_ecs: usize = shards.iter().map(|s| s.ec_counts.len()).sum();
-        let mut ecs: Vec<(SmallVec<[u32; 4]>, f64)> = Vec::with_capacity(total_ecs);
-        for s in &mut shards {
-            ecs.extend(std::mem::take(&mut s.ec_counts));
+        let mut ec_shards = Vec::with_capacity(shards.len());
+        let mut fusion_spanning_shards = Vec::with_capacity(shards.len());
+        let mut fusion_splits_shards = Vec::with_capacity(shards.len());
+        let mut cis_alt_shards = Vec::with_capacity(shards.len());
+        let mut jnc_reach_shards = Vec::with_capacity(shards.len());
+        let mut allele_obs_shards = Vec::with_capacity(shards.len());
+        let mut indel_obs_shards = Vec::with_capacity(shards.len());
+        let mut clip_clusters_shards = Vec::with_capacity(shards.len());
+        for s in shards {
+            ec_shards.push(s.ec_counts);
+            fusion_spanning_shards.push(s.fusion_spanning);
+            fusion_splits_shards.push(s.fusion_splits);
+            cis_alt_shards.push(s.cis_alt_jnc);
+            jnc_reach_shards.push(s.jnc_reach);
+            allele_obs_shards.push(s.allele_obs);
+            indel_obs_shards.push(s.indel_obs);
+            clip_clusters_shards.push(s.clip_clusters);
         }
-        ecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-        let vbem = solve_cc_vbem(idx, &ecs, tx_eff_len, &cfg.vbem, None);
-        drop(ecs);
+        let pending = PendingPostPass {
+            ec_shards,
+            fusion_spanning_shards,
+            fusion_splits_shards,
+            cis_alt_shards,
+            jnc_reach_shards,
+            allele_obs_shards,
+            indel_obs_shards,
+            clip_clusters_shards,
+            fld: fld_opt,
+            mean_read_len,
+            vbem_cfg: cfg.vbem.clone(),
+        };
         let reconstructed = depths.finalize_depths();
 
-        // Assemble each disjoint map sequentially so at most one map's target table overlaps with
-        // its draining shards, after worker state, FASTQ pool, and ec_counts are already freed.
-        let fusion_spanning =
-            assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.fusion_spanning));
-        let fusion_splits =
-            assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.fusion_splits));
-        let indel_obs = assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.indel_obs));
-        let cis_alt_jnc =
-            assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.cis_alt_jnc));
-        let allele_obs = assemble_disjoint_allele_obs(&mut shards);
-        let jnc_reach = assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.jnc_reach));
-        let clip_clusters =
-            assemble_disjoint_map(&mut shards, |s| std::mem::take(&mut s.clip_clusters));
-        drop(shards);
-
-        return Ok(ProfileResult {
-            total_reads: scalars.total_reads,
-            mapped_reads: scalars.mapped_reads,
-            variant_pass_reads: scalars.variant_pass_reads,
-            paralog_filtered_reads: scalars.paralog_filtered_reads,
-            decoy_filtered_reads: scalars.decoy_filtered_reads,
-            overlapping_gene_tie_reads: scalars.overlapping_gene_tie_reads,
-            resolved_strand_mode: align_cfg.strand_mode,
-            mean_read_len,
-            mean_frag_len,
-            elapsed_secs: t0.elapsed().as_secs_f64(),
-            allele_obs,
-            indel_obs,
-            jnc_reach,
-            cis_alt_jnc,
-            clip_clusters,
-            fp_counts: scalars.fp_counts,
-            microbial: scalars.microbial,
-            fusions: FusionAccum {
-                spanning: fusion_spanning,
-                splits: fusion_splits,
+        return Ok((
+            ProfileResult {
+                total_reads: scalars.total_reads,
+                mapped_reads: scalars.mapped_reads,
+                variant_pass_reads: scalars.variant_pass_reads,
+                paralog_filtered_reads: scalars.paralog_filtered_reads,
+                decoy_filtered_reads: scalars.decoy_filtered_reads,
+                overlapping_gene_tie_reads: scalars.overlapping_gene_tie_reads,
+                resolved_strand_mode: align_cfg.strand_mode,
+                mean_read_len,
+                mean_frag_len,
+                elapsed_secs: t0.elapsed().as_secs_f64(),
+                allele_obs: CompactAlleleObsMap::default(),
+                indel_obs: FxHashMap::default(),
+                jnc_reach: FxHashMap::default(),
+                cis_alt_jnc: CompactCisAltMap::default(),
+                clip_clusters: FxHashMap::default(),
+                fp_counts: scalars.fp_counts,
+                microbial: scalars.microbial,
+                fusions: FusionAccum::default(),
+                depths: reconstructed,
+                vbem: empty_vbem_result(),
             },
-            depths: reconstructed,
-            vbem,
-        });
+            pending,
+        ));
     }
 
     let global_acc = worker_accs
@@ -4697,50 +5093,51 @@ pub fn run_single_pass_profile_compact(
         100.0
     };
 
-    let (mean_frag_len, tx_eff_len) = if is_paired {
+    let (mean_frag_len, fld_opt) = if is_paired {
         let fld = global_acc.fld.finalize(200.0, 50.0);
-        let eff: Vec<f64> = idx
-            .transcripts()
-            .iter()
-            .map(|t| fld.effective_length(t.seq_len))
-            .collect();
-        (Some(fld.mean), eff)
+        (Some(fld.mean), Some(fld))
     } else {
-        let eff: Vec<f64> = idx
-            .transcripts()
-            .iter()
-            .map(|t| single_end_effective_length(t.seq_len, mean_read_len))
-            .collect();
-        (None, eff)
+        (None, None)
     };
 
-    let mut ecs: Vec<(SmallVec<[u32; 4]>, f64)> = global_acc.ec_counts.into_iter().collect();
-    ecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-    let vbem = solve_cc_vbem(idx, &ecs, tx_eff_len, &cfg.vbem, None);
-    drop(ecs);
+    let pending = PendingPostPass {
+        ec_shards: vec![global_acc.ec_counts],
+        fusion_spanning_shards: vec![global_acc.fusions.spanning],
+        fusion_splits_shards: vec![global_acc.fusions.splits],
+        cis_alt_shards: vec![global_acc.cis_alt_jnc],
+        jnc_reach_shards: vec![global_acc.jnc_reach],
+        allele_obs_shards: vec![global_acc.allele_obs],
+        indel_obs_shards: vec![global_acc.indel_obs],
+        clip_clusters_shards: vec![global_acc.clip_clusters],
+        fld: fld_opt,
+        mean_read_len,
+        vbem_cfg: cfg.vbem.clone(),
+    };
     let reconstructed = depths.finalize_depths();
 
-    Ok(ProfileResult {
-        total_reads: global_acc.total_reads,
-        mapped_reads: global_acc.mapped_reads,
-        variant_pass_reads: global_acc.variant_pass_reads,
-        paralog_filtered_reads: global_acc.paralog_filtered_reads,
-        decoy_filtered_reads: global_acc.decoy_filtered_reads,
-        overlapping_gene_tie_reads: global_acc.overlapping_gene_tie_reads,
-        resolved_strand_mode: align_cfg.strand_mode,
-        mean_read_len,
-        mean_frag_len,
-        elapsed_secs: t0.elapsed().as_secs_f64(),
-        allele_obs: global_acc.allele_obs,
-        indel_obs: global_acc.indel_obs,
-        jnc_reach: global_acc.jnc_reach,
-        cis_alt_jnc: global_acc.cis_alt_jnc,
-        clip_clusters: global_acc.clip_clusters,
-        fp_counts: global_acc.fp_counts,
-        microbial: global_acc.microbial,
-        fusions: global_acc.fusions,
-        depths: reconstructed,
-        vbem,
-    })
+    Ok((
+        ProfileResult {
+            total_reads: global_acc.total_reads,
+            mapped_reads: global_acc.mapped_reads,
+            variant_pass_reads: global_acc.variant_pass_reads,
+            paralog_filtered_reads: global_acc.paralog_filtered_reads,
+            decoy_filtered_reads: global_acc.decoy_filtered_reads,
+            overlapping_gene_tie_reads: global_acc.overlapping_gene_tie_reads,
+            resolved_strand_mode: align_cfg.strand_mode,
+            mean_read_len,
+            mean_frag_len,
+            elapsed_secs: t0.elapsed().as_secs_f64(),
+            allele_obs: CompactAlleleObsMap::default(),
+            indel_obs: FxHashMap::default(),
+            jnc_reach: FxHashMap::default(),
+            cis_alt_jnc: CompactCisAltMap::default(),
+            clip_clusters: FxHashMap::default(),
+            fp_counts: global_acc.fp_counts,
+            microbial: global_acc.microbial,
+            fusions: FusionAccum::default(),
+            depths: reconstructed,
+            vbem: empty_vbem_result(),
+        },
+        pending,
+    ))
 }

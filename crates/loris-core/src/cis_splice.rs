@@ -18,6 +18,7 @@ use langur_core::index::MmapIndex;
 use rustc_hash::FxHashMap;
 use statrs::function::gamma::ln_gamma;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
@@ -79,6 +80,277 @@ impl JncReachHist {
     }
 }
 
+const WIDE_JNC_TAG: u32 = 1u32 << 31;
+
+/// Compact 46-byte fragment reach histogram for junctions with `total_frags <= u16::MAX`.
+/// Invariant: bin 0 of both `left_reach` and `right_reach` always equals `total_frags`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NarrowJncReach {
+    pub total_frags: u16,
+    pub left_tail: [u16; CIS_REACH_BINS - 1],
+    pub right_tail: [u16; CIS_REACH_BINS - 1],
+}
+
+impl NarrowJncReach {
+    #[inline]
+    pub fn record_reach(&mut self, left_bp: u32, right_bp: u32) -> bool {
+        if self.total_frags == u16::MAX {
+            return false;
+        }
+        self.total_frags += 1;
+        let lb = ((left_bp / CIS_REACH_BIN_BP) as usize).min(CIS_REACH_BINS - 1);
+        for slot in self.left_tail.iter_mut().take(lb) {
+            *slot += 1;
+        }
+        let rb = ((right_bp / CIS_REACH_BIN_BP) as usize).min(CIS_REACH_BINS - 1);
+        for slot in self.right_tail.iter_mut().take(rb) {
+            *slot += 1;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn try_merge_from(&mut self, other: &Self) -> bool {
+        let sum = (self.total_frags as u32) + (other.total_frags as u32);
+        if sum > (u16::MAX as u32) {
+            return false;
+        }
+        self.total_frags = sum as u16;
+        for b in 0..(CIS_REACH_BINS - 1) {
+            self.left_tail[b] += other.left_tail[b];
+            self.right_tail[b] += other.right_tail[b];
+        }
+        true
+    }
+
+    #[inline]
+    pub fn to_full(&self) -> JncReachHist {
+        let mut left_reach = [0u32; CIS_REACH_BINS];
+        let mut right_reach = [0u32; CIS_REACH_BINS];
+        left_reach[0] = self.total_frags as u32;
+        right_reach[0] = self.total_frags as u32;
+        for b in 1..CIS_REACH_BINS {
+            left_reach[b] = self.left_tail[b - 1] as u32;
+            right_reach[b] = self.right_tail[b - 1] as u32;
+        }
+        JncReachHist {
+            total_frags: self.total_frags as u32,
+            left_reach,
+            right_reach,
+        }
+    }
+
+    #[inline]
+    pub fn reach_at_dist(&self, signed_dist: i16) -> u32 {
+        let abs_d = signed_dist.unsigned_abs() as u32;
+        let bin = ((abs_d / CIS_REACH_BIN_BP) as usize).min(CIS_REACH_BINS - 1);
+        if bin == 0 {
+            self.total_frags as u32
+        } else if signed_dist < 0 {
+            self.left_tail[bin - 1] as u32
+        } else {
+            self.right_tail[bin - 1] as u32
+        }
+    }
+}
+
+/// Compact junction reach map storing `u16` histograms densely in `narrow` (46 B/entry,
+/// no wasted hash-bucket payload) and promoting only ultra-deep junctions (`> 65,535` frags)
+/// into `wide`.
+#[derive(Clone, Debug, Default)]
+pub struct CompactJncReachMap {
+    pub(crate) slots: FxHashMap<SpliceJncKey, u32>,
+    pub(crate) narrow: Vec<NarrowJncReach>,
+    pub(crate) wide: Vec<JncReachHist>,
+}
+
+impl CompactJncReachMap {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_wide_tag(tag: u32) -> bool {
+        (tag & WIDE_JNC_TAG) != 0
+    }
+
+    #[inline]
+    pub(crate) fn tag_index(tag: u32) -> usize {
+        (tag & !WIDE_JNC_TAG) as usize
+    }
+
+    #[inline]
+    pub fn record_reach(&mut self, key: SpliceJncKey, left_bp: u32, right_bp: u32) {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(key) {
+            Entry::Vacant(v) => {
+                let mut n = NarrowJncReach::default();
+                let _ = n.record_reach(left_bp, right_bp);
+                let idx = self.narrow.len() as u32;
+                self.narrow.push(n);
+                v.insert(idx);
+            }
+            Entry::Occupied(mut o) => {
+                let tag = *o.get();
+                if Self::is_wide_tag(tag) {
+                    self.wide[Self::tag_index(tag)].record_reach(left_bp, right_bp);
+                } else {
+                    let ni = Self::tag_index(tag);
+                    if !self.narrow[ni].record_reach(left_bp, right_bp) {
+                        let mut full = self.narrow[ni].to_full();
+                        full.record_reach(left_bp, right_bp);
+                        let wi = self.wide.len() as u32;
+                        self.wide.push(full);
+                        *o.get_mut() = WIDE_JNC_TAG | wi;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn merge_narrow(&mut self, key: SpliceJncKey, other: NarrowJncReach) {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(key) {
+            Entry::Vacant(v) => {
+                let idx = self.narrow.len() as u32;
+                self.narrow.push(other);
+                v.insert(idx);
+            }
+            Entry::Occupied(mut o) => {
+                let tag = *o.get();
+                if Self::is_wide_tag(tag) {
+                    self.wide[Self::tag_index(tag)].merge_from(&other.to_full());
+                } else {
+                    let ni = Self::tag_index(tag);
+                    if !self.narrow[ni].try_merge_from(&other) {
+                        let mut full = self.narrow[ni].to_full();
+                        full.merge_from(&other.to_full());
+                        let wi = self.wide.len() as u32;
+                        self.wide.push(full);
+                        *o.get_mut() = WIDE_JNC_TAG | wi;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn merge_wide(&mut self, key: SpliceJncKey, other: JncReachHist) {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(key) {
+            Entry::Vacant(v) => {
+                let wi = self.wide.len() as u32;
+                self.wide.push(other);
+                v.insert(WIDE_JNC_TAG | wi);
+            }
+            Entry::Occupied(mut o) => {
+                let tag = *o.get();
+                if Self::is_wide_tag(tag) {
+                    self.wide[Self::tag_index(tag)].merge_from(&other);
+                } else {
+                    let ni = Self::tag_index(tag);
+                    let mut full = self.narrow[ni].to_full();
+                    full.merge_from(&other);
+                    let wi = self.wide.len() as u32;
+                    self.wide.push(full);
+                    *o.get_mut() = WIDE_JNC_TAG | wi;
+                }
+            }
+        }
+    }
+
+    pub fn into_expanded_map(self) -> FxHashMap<SpliceJncKey, JncReachHist> {
+        let mut out = FxHashMap::with_capacity_and_hasher(self.slots.len(), Default::default());
+        for (k, tag) in self.slots {
+            let full = if Self::is_wide_tag(tag) {
+                self.wide[Self::tag_index(tag)]
+            } else {
+                self.narrow[Self::tag_index(tag)].to_full()
+            };
+            out.insert(k, full);
+        }
+        out
+    }
+}
+
+impl JncReachLookup for CompactJncReachMap {
+    #[inline]
+    fn is_jnc_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    fn for_each_expressed_jnc(&self, min_frags: u32, mut f: impl FnMut(SpliceJncKey)) {
+        for (&k, &tag) in &self.slots {
+            let tot = if Self::is_wide_tag(tag) {
+                self.wide[Self::tag_index(tag)].total_frags
+            } else {
+                self.narrow[Self::tag_index(tag)].total_frags as u32
+            };
+            if tot >= min_frags {
+                f(k);
+            }
+        }
+    }
+
+    #[inline]
+    fn reach_at_dist(&self, key: &SpliceJncKey, signed_dist: i16) -> Option<u32> {
+        let &tag = self.slots.get(key)?;
+        if Self::is_wide_tag(tag) {
+            Some(self.wide[Self::tag_index(tag)].reach_at_dist(signed_dist))
+        } else {
+            Some(self.narrow[Self::tag_index(tag)].reach_at_dist(signed_dist))
+        }
+    }
+}
+
+/// Compact 16-byte cis-ALT × splice-junction key, packing 2-bit `alt_2b` into the top 2 bits of `var_key`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CisAltKey {
+    var_and_alt: u64,
+    pub jnc: SpliceJncKey,
+}
+
+impl Hash for CisAltKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.var_key(), self.alt_2b(), self.jnc).hash(state);
+    }
+}
+
+impl CisAltKey {
+    #[inline]
+    pub const fn new(var_key: u64, alt_2b: u8, jnc: SpliceJncKey) -> Self {
+        debug_assert!((var_key >> 62) == 0 && alt_2b < 4);
+        Self {
+            var_and_alt: (var_key & !(3u64 << 62)) | ((alt_2b as u64) << 62),
+            jnc,
+        }
+    }
+
+    #[inline]
+    pub const fn var_key(self) -> u64 {
+        self.var_and_alt & !(3u64 << 62)
+    }
+
+    #[inline]
+    pub const fn alt_2b(self) -> u8 {
+        (self.var_and_alt >> 62) as u8
+    }
+
+    #[inline]
+    pub const fn jnc(self) -> SpliceJncKey {
+        self.jnc
+    }
+}
+
 /// Cis-phased ALT allele support on one splice junction `(var_key, alt_2b, jnc_key)`.
 #[derive(Clone, Debug, Default)]
 pub struct CisAltObs {
@@ -98,7 +370,281 @@ impl CisAltObs {
             self.signed_dist = other.signed_dist;
         }
     }
+
+    pub(crate) fn merge_owned(&mut self, other: Self) {
+        self.raw_frags = self.raw_frags.saturating_add(other.raw_frags);
+        self.unique_frags.merge_owned(other.unique_frags);
+        if self.ref_base == 0 {
+            self.ref_base = other.ref_base;
+            self.signed_dist = other.signed_dist;
+        }
+    }
 }
+
+/// Lightweight read-only summary of one `CisAltKey` observation.
+#[derive(Copy, Clone, Debug)]
+pub struct CisAltSummary {
+    pub raw_frags: u32,
+    pub unique_count: u32,
+    pub signed_dist: i16,
+    pub ref_base: u8,
+}
+
+const CIS_MULTI_TAG: u64 = 1u64 << 63;
+const CIS_SIGNED_DIST_BIAS: i32 = 300;
+const CIS_SIGNED_DIST_MASK: u64 = (1u64 << 10) - 1;
+const CIS_REF_BASE_MASK: u64 = 0x07;
+const CIS_RAW_FRAGS_SHIFT: u32 = 45;
+const CIS_MAX_INLINE_RAW_FRAGS: u32 = (1u32 << 18) - 1;
+
+#[inline]
+const fn encode_cis_ref_base(b: u8) -> Option<u8> {
+    match b {
+        0 => Some(0),
+        b'A' => Some(1),
+        b'C' => Some(2),
+        b'G' => Some(3),
+        b'T' => Some(4),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn decode_cis_ref_base(code: u8) -> u8 {
+    match code {
+        1 => b'A',
+        2 => b'C',
+        3 => b'G',
+        4 => b'T',
+        _ => 0,
+    }
+}
+
+#[inline]
+const fn pack_cis_one_start(
+    frag_hash: u32,
+    signed_dist: i16,
+    ref_code: u8,
+    raw_frags: u32,
+) -> u64 {
+    let dist_u = (signed_dist as i32 + CIS_SIGNED_DIST_BIAS) as u64;
+    (frag_hash as u64)
+        | ((dist_u & CIS_SIGNED_DIST_MASK) << 32)
+        | (((ref_code as u64) & CIS_REF_BASE_MASK) << 42)
+        | (((raw_frags & CIS_MAX_INLINE_RAW_FRAGS) as u64) << CIS_RAW_FRAGS_SHIFT)
+}
+
+#[inline]
+const fn unpack_cis_one_start(val: u64) -> (u32, i16, u8, u32) {
+    let frag_hash = val as u32;
+    let dist_u = ((val >> 32) & CIS_SIGNED_DIST_MASK) as i32;
+    let signed_dist = (dist_u - CIS_SIGNED_DIST_BIAS) as i16;
+    let ref_base = decode_cis_ref_base(((val >> 42) & CIS_REF_BASE_MASK) as u8);
+    let raw_frags = ((val >> CIS_RAW_FRAGS_SHIFT) as u32) & CIS_MAX_INLINE_RAW_FRAGS;
+    (frag_hash, signed_dist, ref_base, raw_frags)
+}
+
+#[inline]
+const fn try_pack_cis_one_start(
+    frag_hash: u32,
+    signed_dist: i16,
+    ref_base: u8,
+    raw_frags: u32,
+) -> Option<u64> {
+    if signed_dist < -300 || signed_dist > 300 || raw_frags == 0 || raw_frags > CIS_MAX_INLINE_RAW_FRAGS {
+        return None;
+    }
+    match encode_cis_ref_base(ref_base) {
+        Some(ref_code) => Some(pack_cis_one_start(frag_hash, signed_dist, ref_code, raw_frags)),
+        None => None,
+    }
+}
+
+/// Compact singleton/one-start-inlined `cis_alt_jnc` map (`25 B/bucket` vs `65 B/bucket`).
+///
+/// Entries with `bit 63 == 0` pack single-unique-start observations (`~88%` of entries) inline in
+/// `8 B` inside `slots`; entries with `>= 2` unique starts (or out-of-range fields) store a `24 B`
+/// `CisAltObs` in contiguous `multi`.
+#[derive(Clone, Debug, Default)]
+pub struct CompactCisAltMap {
+    pub(crate) slots: FxHashMap<CisAltKey, u64>,
+    pub(crate) multi: Vec<CisAltObs>,
+}
+
+impl CompactCisAltMap {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    pub fn record(&mut self, key: CisAltKey, signed_dist: i16, ref_base: u8, frag_hash: u32) {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(key) {
+            Entry::Vacant(v) => {
+                if let Some(packed) = try_pack_cis_one_start(frag_hash, signed_dist, ref_base, 1) {
+                    v.insert(packed);
+                } else {
+                    let idx = self.multi.len() as u64;
+                    self.multi.push(CisAltObs {
+                        raw_frags: 1,
+                        unique_frags: UniqueStartTracker::from_single(frag_hash),
+                        signed_dist,
+                        ref_base,
+                    });
+                    v.insert(CIS_MULTI_TAG | idx);
+                }
+            }
+            Entry::Occupied(mut o) => {
+                let cur = *o.get();
+                if (cur & CIS_MULTI_TAG) == 0 {
+                    let (h0, dist0, ref0, raw0) = unpack_cis_one_start(cur);
+                    if frag_hash == h0 && raw0 < CIS_MAX_INLINE_RAW_FRAGS {
+                        *o.get_mut() = cur + (1u64 << CIS_RAW_FRAGS_SHIFT);
+                    } else {
+                        let mut unique_frags = UniqueStartTracker::from_single(h0);
+                        unique_frags.record(frag_hash);
+                        let idx = self.multi.len() as u64;
+                        self.multi.push(CisAltObs {
+                            raw_frags: raw0.saturating_add(1),
+                            unique_frags,
+                            signed_dist: dist0,
+                            ref_base: ref0,
+                        });
+                        *o.get_mut() = CIS_MULTI_TAG | idx;
+                    }
+                } else {
+                    let m = &mut self.multi[(cur & !CIS_MULTI_TAG) as usize];
+                    m.raw_frags = m.raw_frags.saturating_add(1);
+                    m.unique_frags.record(frag_hash);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn merge_one_start(&mut self, key: CisAltKey, packed: u64) {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(key) {
+            Entry::Vacant(v) => {
+                v.insert(packed);
+            }
+            Entry::Occupied(mut o) => {
+                let cur = *o.get();
+                let (h1, dist1, ref1, raw1) = unpack_cis_one_start(packed);
+                if (cur & CIS_MULTI_TAG) == 0 {
+                    let (h0, dist0, ref0, raw0) = unpack_cis_one_start(cur);
+                    let (dist, ref_b) = if ref0 == 0 {
+                        (dist1, ref1)
+                    } else {
+                        (dist0, ref0)
+                    };
+                    let new_raw = raw0.saturating_add(raw1);
+                    if h0 == h1 {
+                        if let Some(p) = try_pack_cis_one_start(h0, dist, ref_b, new_raw) {
+                            *o.get_mut() = p;
+                            return;
+                        }
+                    }
+                    let mut unique_frags = UniqueStartTracker::from_single(h0);
+                    unique_frags.record(h1);
+                    let idx = self.multi.len() as u64;
+                    self.multi.push(CisAltObs {
+                        raw_frags: new_raw,
+                        unique_frags,
+                        signed_dist: dist,
+                        ref_base: ref_b,
+                    });
+                    *o.get_mut() = CIS_MULTI_TAG | idx;
+                } else {
+                    let m = &mut self.multi[(cur & !CIS_MULTI_TAG) as usize];
+                    m.raw_frags = m.raw_frags.saturating_add(raw1);
+                    m.unique_frags.record(h1);
+                    if m.ref_base == 0 {
+                        m.ref_base = ref1;
+                        m.signed_dist = dist1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn merge_multi(&mut self, key: CisAltKey, other: CisAltObs) {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(key) {
+            Entry::Vacant(v) => {
+                let idx = self.multi.len() as u64;
+                self.multi.push(other);
+                v.insert(CIS_MULTI_TAG | idx);
+            }
+            Entry::Occupied(mut o) => {
+                let cur = *o.get();
+                if (cur & CIS_MULTI_TAG) == 0 {
+                    let (h0, dist0, ref0, raw0) = unpack_cis_one_start(cur);
+                    let mut merged = CisAltObs {
+                        raw_frags: raw0,
+                        unique_frags: UniqueStartTracker::from_single(h0),
+                        signed_dist: dist0,
+                        ref_base: ref0,
+                    };
+                    merged.merge_owned(other);
+                    let idx = self.multi.len() as u64;
+                    self.multi.push(merged);
+                    *o.get_mut() = CIS_MULTI_TAG | idx;
+                } else {
+                    self.multi[(cur & !CIS_MULTI_TAG) as usize].merge_owned(other);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_multi_val(val: u64) -> bool {
+        (val & CIS_MULTI_TAG) != 0
+    }
+
+    #[inline]
+    pub(crate) fn multi_index(val: u64) -> usize {
+        (val & !CIS_MULTI_TAG) as usize
+    }
+
+    #[inline]
+    pub(crate) fn tag_multi_index(idx: u64) -> u64 {
+        CIS_MULTI_TAG | idx
+    }
+
+    pub fn iter_summaries(&self) -> impl Iterator<Item = (CisAltKey, CisAltSummary)> + '_ {
+        self.slots.iter().map(|(&key, &val)| {
+            let summary = if (val & CIS_MULTI_TAG) == 0 {
+                let (_h, signed_dist, ref_base, raw_frags) = unpack_cis_one_start(val);
+                CisAltSummary {
+                    raw_frags,
+                    unique_count: 1,
+                    signed_dist,
+                    ref_base,
+                }
+            } else {
+                let m = &self.multi[(val & !CIS_MULTI_TAG) as usize];
+                CisAltSummary {
+                    raw_frags: m.raw_frags,
+                    unique_count: m.unique_frags.count(),
+                    signed_dist: m.signed_dist,
+                    ref_base: m.ref_base,
+                }
+            };
+            (key, summary)
+        })
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<CisAltKey>() == 16);
+const _: () = assert!(std::mem::size_of::<CisAltObs>() == 24);
 
 /// Configuration for cis-linked splice-altering variant calling.
 #[derive(Clone, Debug)]
@@ -195,29 +741,67 @@ fn format_jnc_genomic(idx: &MmapIndex, jnc: SpliceJncKey) -> String {
     }
 }
 
+/// Read-only lookup interface over junction reach histograms, allowing `call_cis_splice_variants_with_jnc`
+/// to query either an assembled `FxHashMap`, a `CompactJncReachMap`, or sharded tables directly.
+pub trait JncReachLookup {
+    fn is_jnc_empty(&self) -> bool;
+    fn for_each_expressed_jnc(&self, min_frags: u32, f: impl FnMut(SpliceJncKey));
+    fn reach_at_dist(&self, key: &SpliceJncKey, signed_dist: i16) -> Option<u32>;
+}
+
+impl JncReachLookup for FxHashMap<SpliceJncKey, JncReachHist> {
+    #[inline]
+    fn is_jnc_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    #[inline]
+    fn for_each_expressed_jnc(&self, min_frags: u32, mut f: impl FnMut(SpliceJncKey)) {
+        for (&k, v) in self {
+            if v.total_frags >= min_frags {
+                f(k);
+            }
+        }
+    }
+
+    #[inline]
+    fn reach_at_dist(&self, key: &SpliceJncKey, signed_dist: i16) -> Option<u32> {
+        self.get(key).map(|h| h.reach_at_dist(signed_dist))
+    }
+}
+
 /// Identify cis-linked splice-altering / ASTS variants directly from single-pass `ProfileResult`.
 pub fn call_cis_splice_variants<A: AlleleObsStore>(
     idx: &MmapIndex,
     profile: &ProfileResult<A>,
     cfg: &CisSpliceConfig,
 ) -> Vec<CisSpliceCall> {
-    if profile.cis_alt_jnc.is_empty() || profile.jnc_reach.is_empty() {
+    call_cis_splice_variants_with_jnc(idx, profile, &profile.jnc_reach, cfg)
+}
+
+/// Identify cis-linked splice-altering / ASTS variants using any [`JncReachLookup`] backing store.
+pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
+    idx: &MmapIndex,
+    profile: &ProfileResult<A>,
+    jnc_reach: &J,
+    cfg: &CisSpliceConfig,
+) -> Vec<CisSpliceCall> {
+    if profile.cis_alt_jnc.is_empty() || jnc_reach.is_jnc_empty() {
         return Vec::new();
     }
 
     // Index all expressed junctions by shared donor `(gene_id, src_node)` and shared acceptor `(gene_id, dst_node)`
     let mut by_donor: FxHashMap<(u32, u16), Vec<SpliceJncKey>> = FxHashMap::default();
     let mut by_acceptor: FxHashMap<(u32, u16), Vec<SpliceJncKey>> = FxHashMap::default();
-    for (&jnc, hist) in &profile.jnc_reach {
-        if hist.total_frags < 5 {
-            continue;
-        }
+    jnc_reach.for_each_expressed_jnc(5, |jnc| {
         by_donor.entry((jnc.gene_id, jnc.src_node)).or_default().push(jnc);
         by_acceptor
             .entry((jnc.gene_id, jnc.dst_node))
             .or_default()
             .push(jnc);
-    }
+    });
+    by_donor.retain(|_, v| v.len() >= 2);
+    by_acceptor.retain(|_, v| v.len() >= 2);
     for v in by_donor.values_mut() {
         v.sort_unstable();
     }
@@ -225,17 +809,29 @@ pub fn call_cis_splice_variants<A: AlleleObsStore>(
         v.sort_unstable();
     }
 
+    if by_donor.is_empty() && by_acceptor.is_empty() {
+        return Vec::new();
+    }
+
     let (clustered_35bp, adar_150bp) = find_clustered_and_editing_keys(idx, profile);
 
-    // Group observed ALT-junction associations by `(var_key, alt_2b, gene_id)`
-    type CisVarMap<'a> = FxHashMap<(u64, u8, u32), Vec<(SpliceJncKey, &'a CisAltObs)>>;
-    let mut by_var: CisVarMap<'_> = FxHashMap::default();
-    for (&(var_key, alt_2b, jnc), obs) in &profile.cis_alt_jnc {
+    // Group observed ALT-junction associations by `(var_key, alt_2b, gene_id)` (skipping
+    // constitutive junctions that have no competing shared-donor or shared-acceptor partner).
+    type CisVarMap = FxHashMap<(u64, u8, u32), Vec<(SpliceJncKey, CisAltSummary)>>;
+    let mut by_var: CisVarMap = FxHashMap::default();
+    for (key, obs) in profile.cis_alt_jnc.iter_summaries() {
+        let var_key = key.var_key();
         if clustered_35bp.contains(&var_key) || adar_150bp.contains(&var_key) {
             continue;
         }
+        let jnc = key.jnc();
+        if !by_donor.contains_key(&(jnc.gene_id, jnc.src_node))
+            && !by_acceptor.contains_key(&(jnc.gene_id, jnc.dst_node))
+        {
+            continue;
+        }
         by_var
-            .entry((var_key, alt_2b, jnc.gene_id))
+            .entry((var_key, key.alt_2b(), jnc.gene_id))
             .or_default()
             .push((jnc, obs));
     }
@@ -281,8 +877,8 @@ pub fn call_cis_splice_variants<A: AlleleObsStore>(
             if a <= b { (a, b) } else { (b, a) }
         };
 
-        // Build lookup from jnc -> &CisAltObs for this variant
-        let mut alt_map: FxHashMap<SpliceJncKey, &CisAltObs> = FxHashMap::default();
+        // Build lookup from jnc -> CisAltSummary for this variant
+        let mut alt_map: FxHashMap<SpliceJncKey, CisAltSummary> = FxHashMap::default();
         for &(j, o) in hits {
             alt_map.insert(j, o);
         }
@@ -338,18 +934,11 @@ pub fn call_cis_splice_variants<A: AlleleObsStore>(
                         continue;
                     }
 
-                    let Some(h1) = profile.jnc_reach.get(&j1) else {
-                        continue;
-                    };
-                    let Some(h2) = profile.jnc_reach.get(&j2) else {
-                        continue;
-                    };
-
                     // PCR-soft-capped ALT counts using UniqueStartTracker
-                    let soft_cap = |o_opt: Option<&&CisAltObs>| -> (u32, u32) {
+                    let soft_cap = |o_opt: Option<&CisAltSummary>| -> (u32, u32) {
                         match o_opt {
                             Some(o) => {
-                                let u = o.unique_frags.count();
+                                let u = o.unique_count;
                                 let capped = if u >= 32 {
                                     o.raw_frags
                                 } else {
@@ -376,8 +965,14 @@ pub fn call_cis_splice_variants<A: AlleleObsStore>(
                         .map(|o| o.signed_dist)
                         .unwrap_or(obs_hit.signed_dist);
 
-                    let tot_j1 = h1.reach_at_dist(dist1).max(alt_j1);
-                    let tot_j2 = h2.reach_at_dist(dist2).max(alt_j2);
+                    let Some(r1) = jnc_reach.reach_at_dist(&j1, dist1) else {
+                        continue;
+                    };
+                    let Some(r2) = jnc_reach.reach_at_dist(&j2, dist2) else {
+                        continue;
+                    };
+                    let tot_j1 = r1.max(alt_j1);
+                    let tot_j2 = r2.max(alt_j2);
                     if tot_j1 + tot_j2 < cfg.min_total_jnc_frags {
                         continue;
                     }
