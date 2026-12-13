@@ -32,7 +32,7 @@ use crate::indel::IndelKey;
 use crate::lann::format::{canonical_chrom, encode_base_2bit, LannBinding, MmapAnn};
 use crate::microbial::{summarize_microbial, MicrobialQcReport};
 use crate::orf::OrfAnnotator;
-use crate::pileup::{pack_genomic_key, unpack_genomic_key, ProfileResult};
+use crate::pileup::{pack_genomic_key, unpack_genomic_key, AlleleObsStore, ProfileResult};
 use crate::variants::{call_variants, VariantCall, VariantCallConfig, VariantSiteSet};
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -281,9 +281,9 @@ fn lookup_gene_name_at(idx: &MmapIndex, chrom_id: u32, pos: u32) -> String {
     ".".to_owned()
 }
 
-fn lookup_profile_allele_counts(
+fn lookup_profile_allele_counts<A: AlleleObsStore>(
     idx: &MmapIndex,
-    prof: &ProfileResult,
+    prof: &ProfileResult<A>,
     call: &VariantCall,
     prof_calls_by_key: &FxHashMap<(u32, u32, String, String), (u32, u32)>,
 ) -> (u32, u32) {
@@ -293,8 +293,8 @@ fn lookup_profile_allele_counts(
         let alt = if let Some(b) = call.alt_seq.as_bytes().first().copied() {
             if let Some(code) = encode_base_2bit(b) {
                 prof.allele_obs
-                    .get(&key)
-                    .map(|o| o.alt_cnt[code as usize])
+                    .get_ref_and_counts(key)
+                    .map(|(_, c)| c[code as usize])
                     .unwrap_or(0)
             } else {
                 0
@@ -327,12 +327,12 @@ fn lookup_profile_allele_counts(
 
 /// Run the full paired Case-vs-Control genomic comparison on two single-pass `ProfileResult`s.
 #[allow(clippy::too_many_arguments)]
-pub fn compare_profiles(
+pub fn compare_profiles<A: AlleleObsStore>(
     idx: &MmapIndex,
     case_name: &str,
     control_name: &str,
-    case_prof: &ProfileResult,
-    ctrl_prof: &ProfileResult,
+    case_prof: &ProfileResult<A>,
+    ctrl_prof: &ProfileResult<A>,
     ann: Option<&MmapAnn>,
     binding: Option<&LannBinding>,
     orf: Option<&OrfAnnotator>,
@@ -639,18 +639,12 @@ pub fn compare_profiles(
 
     // Collect candidate heterozygous SNPs across Control & Case for Delta_ASE and Control-het LOH
     let mut snp_keys: FxHashSet<u64> = FxHashSet::default();
-    for (&key, obs) in &ctrl_prof.allele_obs {
-        let max_alt = obs.alt_cnt.iter().copied().max().unwrap_or(0);
-        if max_alt >= 3 {
-            snp_keys.insert(key);
-        }
-    }
-    for (&key, obs) in &case_prof.allele_obs {
-        let max_alt = obs.alt_cnt.iter().copied().max().unwrap_or(0);
-        if max_alt >= 3 {
-            snp_keys.insert(key);
-        }
-    }
+    ctrl_prof.allele_obs.for_each_summary(3, |key, _| {
+        snp_keys.insert(key);
+    });
+    case_prof.allele_obs.for_each_summary(3, |key, _| {
+        snp_keys.insert(key);
+    });
     let mut sorted_keys: Vec<u64> = snp_keys.into_iter().collect();
     sorted_keys.sort_unstable();
 
@@ -682,11 +676,11 @@ pub fn compare_profiles(
             }
         }
 
-        let ctrl_obs = ctrl_prof.allele_obs.get(&key);
-        let case_obs = case_prof.allele_obs.get(&key);
+        let ctrl_obs = ctrl_prof.allele_obs.get_ref_and_counts(key);
+        let case_obs = case_prof.allele_obs.get_ref_and_counts(key);
         let ref_base = ctrl_obs
-            .map(|o| o.ref_base)
-            .or_else(|| case_obs.map(|o| o.ref_base))
+            .map(|(rb, _)| rb)
+            .or_else(|| case_obs.map(|(rb, _)| rb))
             .unwrap_or(0);
         if ref_base == 0 {
             continue;
@@ -696,8 +690,8 @@ pub fn compare_profiles(
         let mut best_code = 0usize;
         let mut best_sum = 0u32;
         for b in 0..4 {
-            let s = ctrl_obs.map(|o| o.alt_cnt[b]).unwrap_or(0)
-                + case_obs.map(|o| o.alt_cnt[b]).unwrap_or(0);
+            let s = ctrl_obs.map(|(_, c)| c[b]).unwrap_or(0)
+                + case_obs.map(|(_, c)| c[b]).unwrap_or(0);
             if s > best_sum {
                 best_sum = s;
                 best_code = b;
@@ -716,9 +710,9 @@ pub fn compare_profiles(
             }
         }
 
-        let ctrl_alt = ctrl_obs.map(|o| o.alt_cnt[best_code]).unwrap_or(0).min(ctrl_dp);
+        let ctrl_alt = ctrl_obs.map(|(_, c)| c[best_code]).unwrap_or(0).min(ctrl_dp);
         let ctrl_ref = ctrl_dp.saturating_sub(ctrl_alt);
-        let case_alt = case_obs.map(|o| o.alt_cnt[best_code]).unwrap_or(0).min(case_dp);
+        let case_alt = case_obs.map(|(_, c)| c[best_code]).unwrap_or(0).min(case_dp);
         let case_ref = case_dp.saturating_sub(case_alt);
         let ctrl_af = (ctrl_alt as f64) / (ctrl_dp as f64);
         let case_af = (case_alt as f64) / (case_dp as f64);

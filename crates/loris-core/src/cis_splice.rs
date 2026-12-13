@@ -11,7 +11,7 @@ use crate::ase::{benjamini_hochberg, find_clustered_and_editing_keys};
 use crate::cnv::builtin_masked_loci_label;
 use crate::error::Result;
 use crate::lann::format::{canonical_chrom, decode_base_2bit};
-use crate::pileup::{unpack_genomic_key, ProfileResult, UniqueStartTracker};
+use crate::pileup::{unpack_genomic_key, AlleleObsStore, ProfileResult, UniqueStartTracker};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use langur_core::index::MmapIndex;
@@ -196,9 +196,9 @@ fn format_jnc_genomic(idx: &MmapIndex, jnc: SpliceJncKey) -> String {
 }
 
 /// Identify cis-linked splice-altering / ASTS variants directly from single-pass `ProfileResult`.
-pub fn call_cis_splice_variants(
+pub fn call_cis_splice_variants<A: AlleleObsStore>(
     idx: &MmapIndex,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
     cfg: &CisSpliceConfig,
 ) -> Vec<CisSpliceCall> {
     if profile.cis_alt_jnc.is_empty() || profile.jnc_reach.is_empty() {

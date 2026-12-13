@@ -27,7 +27,7 @@ use crate::fingerprint::ln_betabinom_pmf;
 use crate::lann::format::{
     canonical_chrom, decode_base_2bit, LannBinding, MmapAnn, GNOMAD_FLAG_COMMON_BAF,
 };
-use crate::pileup::{unpack_genomic_key, ProfileResult};
+use crate::pileup::{unpack_genomic_key, AlleleObsStore, ProfileResult};
 use flate2::read::MultiGzDecoder;
 use langur_core::index::MmapIndex;
 use rustc_hash::FxHashMap;
@@ -593,9 +593,9 @@ fn student_t_loglik(x: f64, mu: f64, sigma: f64, df: f64) -> f64 {
 }
 
 /// Run Joint Log2-TPM + Exact 2-Component Beta-Binomial BAF HMM and Multi-Gene Focal Amplicon detection.
-pub fn call_cnv_and_amplicons(
+pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
     idx: &MmapIndex,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
     ase: Option<&AseResult>,
     ann: Option<&MmapAnn>,
     binding: Option<&LannBinding>,
@@ -715,47 +715,36 @@ pub fn call_cnv_and_amplicons(
     let mut total_het_snps = 0usize;
     let mut total_hom_alt_snps = 0usize;
 
-    for (&gkey, obs) in &profile.allele_obs {
+    profile.allele_obs.for_each_summary(2, |gkey, obs| {
         if clustered_35bp.contains(&gkey) {
-            continue;
+            return;
         }
         let (cid, pos) = unpack_genomic_key(gkey);
         let Some(cgenes) = gene_by_chrom.get(&cid) else {
-            continue;
+            return;
         };
         let cname = idx.get_str(chroms[cid as usize].name);
         let canon = canonical_chrom(cname);
 
         // Mask biological monoallelic regions (both `.lann` and built-in GRCh38)
         if is_builtin_masked_loci(&canon, pos) {
-            continue;
+            return;
         }
 
-        let mut best_b = 0usize;
-        let mut best_cnt = 0u32;
-        let mut tot_alt = 0u32;
-        for (b, &cnt) in obs.alt_cnt.iter().enumerate() {
-            tot_alt = tot_alt.saturating_add(cnt);
-            if cnt > best_cnt {
-                best_cnt = cnt;
-                best_b = b;
-            }
-        }
-        if best_cnt < 2 {
-            continue;
-        }
+        let best_cnt = obs.best_cnt;
+        let tot_alt = obs.tot_alt;
         if obs.overlapping_gene_obs > 0 && obs.overlapping_gene_obs * 2 >= tot_alt {
-            continue;
+            return;
         }
-        let alt_b = decode_base_2bit(best_b as u8);
+        let alt_b = decode_base_2bit(obs.best_b);
         let mut is_confirmed_common_snp = false;
         if let (Some(a), Some(b)) = (ann, binding) {
             if let Some(aid) = b.lidx_to_ann_chrom.get(cid as usize).copied().flatten() {
                 if a.lookup_masked_region(aid, pos).is_some() {
-                    continue;
+                    return;
                 }
                 if a.lookup_redi(aid, pos, alt_b).is_some() {
-                    continue;
+                    return;
                 }
                 if let Some(gs) = a.lookup_gnomad(aid, pos, alt_b) {
                     if (gs.alleles_flags & GNOMAD_FLAG_COMMON_BAF) != 0 {
@@ -765,17 +754,17 @@ pub fn call_cnv_and_amplicons(
             }
         }
         if !is_confirmed_common_snp && adar_150bp.contains(&gkey) {
-            continue;
+            return;
         }
 
         let dp = profile.depths.genomic_depth(idx, cid, pos).max(tot_alt);
         if dp < cfg.min_baf_dp || best_cnt > dp {
-            continue;
+            return;
         }
-        let mean_bq = (obs.alt_bq_sum[best_b] as f64) / (best_cnt as f64);
-        let mean_end = (obs.alt_end_dist_sum[best_b] as f64) / (best_cnt as f64);
-        if mean_bq < 25.0 || mean_end < 8.0 || obs.alt_starts[best_b].count() < 2 {
-            continue;
+        let mean_bq = (obs.best_bq_sum as f64) / (best_cnt as f64);
+        let mean_end = (obs.best_end_dist_sum as f64) / (best_cnt as f64);
+        if mean_bq < 25.0 || mean_end < 8.0 || obs.best_uniq_starts < 2 {
+            return;
         }
 
         // Find covering gene on this chromosome
@@ -788,10 +777,10 @@ pub fn call_cnv_and_amplicons(
             }
         }
         let Some(gi) = target_gene else {
-            continue;
+            return;
         };
         if gene_obs[gi].is_masked_cluster {
-            continue;
+            return;
         }
 
         let ref_cnt = dp.saturating_sub(best_cnt);
@@ -809,7 +798,7 @@ pub fn call_cnv_and_amplicons(
             gene_obs[gi].hom_alt_snps += 1;
             total_hom_alt_snps += 1;
         }
-    }
+    });
 
     // Extract calibrated `(p0, rho)` from ASE (or sane defaults)
     let baf_null_p0 = ase.map(|a| a.null_alt_frac).unwrap_or(0.495).clamp(0.45, 0.55);

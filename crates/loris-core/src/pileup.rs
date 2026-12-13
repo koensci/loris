@@ -32,7 +32,7 @@ use crate::io::{
     recommended_pool_capacity, PairedQualFastqReader, QualFastqChunk, QualFastqReader,
     DEFAULT_CHUNK_SIZE,
 };
-use crate::lann::format::{complement_base, encode_base_2bit, LannBinding, MmapAnn};
+use crate::lann::format::{complement_base, decode_base_2bit, encode_base_2bit, LannBinding, MmapAnn};
 use crate::microbial::{MicrobialAccum, MicrobialScreenIndex};
 use crate::rescue::{
     record_seeded_unmapped_clip, ClipBreakKey, ClipCluster, MAX_RESCUE_CLIP_LEN,
@@ -186,6 +186,637 @@ impl AlleleObs {
         self.overlapping_gene_obs = self
             .overlapping_gene_obs
             .saturating_add(other.overlapping_gene_obs);
+    }
+
+    #[inline]
+    pub(crate) fn summary(&self) -> AlleleObsSummary {
+        let mut best_b = 0usize;
+        let mut best_cnt = 0u32;
+        let mut tot_alt = 0u32;
+        for (b, &cnt) in self.alt_cnt.iter().enumerate() {
+            tot_alt = tot_alt.saturating_add(cnt);
+            if cnt > best_cnt {
+                best_cnt = cnt;
+                best_b = b;
+            }
+        }
+        AlleleObsSummary {
+            ref_base: self.ref_base,
+            best_b: best_b as u8,
+            best_cnt,
+            tot_alt,
+            best_fwd: self.alt_fwd[best_b],
+            best_rev: self.alt_rev[best_b],
+            best_bq_sum: self.alt_bq_sum[best_b],
+            best_end_dist_sum: self.alt_end_dist_sum[best_b],
+            best_uniq_starts: self.alt_starts[best_b].count(),
+            overlapping_gene_obs: self.overlapping_gene_obs,
+        }
+    }
+}
+
+/// Summary of the dominant ALT allele at one genomic coordinate, shared across expanded and compact stores.
+#[derive(Copy, Clone, Debug)]
+pub struct AlleleObsSummary {
+    pub ref_base: u8,
+    pub best_b: u8,
+    pub best_cnt: u32,
+    pub tot_alt: u32,
+    pub best_fwd: u32,
+    pub best_rev: u32,
+    pub best_bq_sum: u32,
+    pub best_end_dist_sum: u32,
+    pub best_uniq_starts: u32,
+    pub overlapping_gene_obs: u32,
+}
+
+/// Read-only access abstraction over sparse non-REF SNV observations (`FxHashMap<u64, AlleleObs>`
+/// or `CompactAlleleObsMap`).
+pub trait AlleleObsStore {
+    fn obs_len(&self) -> usize;
+    fn contains_genomic_key(&self, key: u64) -> bool;
+    fn get_ref_and_counts(&self, key: u64) -> Option<(u8, [u32; 4])>;
+    fn for_each_summary(&self, min_alt: u32, f: impl FnMut(u64, AlleleObsSummary));
+}
+
+impl AlleleObsStore for FxHashMap<u64, AlleleObs> {
+    #[inline]
+    fn obs_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn contains_genomic_key(&self, key: u64) -> bool {
+        self.contains_key(&key)
+    }
+
+    #[inline]
+    fn get_ref_and_counts(&self, key: u64) -> Option<(u8, [u32; 4])> {
+        self.get(&key).map(|o| (o.ref_base, o.alt_cnt))
+    }
+
+    #[inline]
+    fn for_each_summary(&self, min_alt: u32, mut f: impl FnMut(u64, AlleleObsSummary)) {
+        for (&key, obs) in self {
+            let s = obs.summary();
+            if s.best_cnt >= min_alt {
+                f(key, s);
+            }
+        }
+    }
+}
+
+const MULTI_ALLELE_TAG: u64 = 1u64 << 63;
+const MAX_INLINE_END_DIST: u32 = (1u32 << 17) - 1;
+
+#[inline]
+const fn encode_upper_base_2bit(b: u8) -> Option<u8> {
+    match b {
+        b'A' => Some(0),
+        b'C' => Some(1),
+        b'G' => Some(2),
+        b'T' => Some(3),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn pack_singleton_obs(
+    ref_2b: u8,
+    alt_2b: u8,
+    q: u8,
+    end_dist: u32,
+    is_fwd_orient: bool,
+    frag_hash: u32,
+    overlapping_gene_tie: bool,
+) -> u64 {
+    (frag_hash as u64)
+        | (((end_dist & MAX_INLINE_END_DIST) as u64) << 32)
+        | ((q as u64) << 49)
+        | (((ref_2b & 0x03) as u64) << 57)
+        | (((alt_2b & 0x03) as u64) << 59)
+        | ((is_fwd_orient as u64) << 61)
+        | ((overlapping_gene_tie as u64) << 62)
+}
+
+#[inline]
+const fn unpack_singleton_obs(val: u64) -> (u8, u8, u8, u32, bool, u32, bool) {
+    let frag_hash = val as u32;
+    let end_dist = ((val >> 32) as u32) & MAX_INLINE_END_DIST;
+    let q = (val >> 49) as u8;
+    let ref_2b = ((val >> 57) & 0x03) as u8;
+    let alt_2b = ((val >> 59) & 0x03) as u8;
+    let is_fwd = ((val >> 61) & 1) != 0;
+    let overlap_tie = ((val >> 62) & 1) != 0;
+    (ref_2b, alt_2b, q, end_dist, is_fwd, frag_hash, overlap_tie)
+}
+
+#[inline]
+const fn extra_allele_slot(alt_2b: u8, primary_alt: u8) -> usize {
+    if alt_2b < primary_alt {
+        alt_2b as usize
+    } else {
+        (alt_2b - 1) as usize
+    }
+}
+
+#[inline]
+const fn extra_allele_base(slot: usize, primary_alt: u8) -> usize {
+    let s = slot as u8;
+    if s < primary_alt {
+        s as usize
+    } else {
+        (s + 1) as usize
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CompactSingleAllele {
+    alt_fwd: u32,
+    alt_rev: u32,
+    alt_bq_sum: u32,
+    alt_end_dist_sum: u32,
+    starts: UniqueStartTracker,
+}
+
+impl CompactSingleAllele {
+    #[inline]
+    fn from_single(q: u8, end_dist: u32, is_fwd: bool, frag_hash: u32) -> Self {
+        let mut starts = UniqueStartTracker::default();
+        starts.record(frag_hash);
+        Self {
+            alt_fwd: u32::from(is_fwd),
+            alt_rev: u32::from(!is_fwd),
+            alt_bq_sum: q as u32,
+            alt_end_dist_sum: end_dist,
+            starts,
+        }
+    }
+
+    #[inline]
+    fn cnt(&self) -> u32 {
+        self.alt_fwd.saturating_add(self.alt_rev)
+    }
+
+    #[inline]
+    fn record(&mut self, q: u8, end_dist: u32, is_fwd: bool, frag_hash: u32) {
+        if is_fwd {
+            self.alt_fwd = self.alt_fwd.saturating_add(1);
+        } else {
+            self.alt_rev = self.alt_rev.saturating_add(1);
+        }
+        self.alt_bq_sum = self.alt_bq_sum.saturating_add(q as u32);
+        self.alt_end_dist_sum = self.alt_end_dist_sum.saturating_add(end_dist);
+        self.starts.record(frag_hash);
+    }
+
+    #[inline]
+    fn merge_from(&mut self, other: &Self) {
+        self.alt_fwd = self.alt_fwd.saturating_add(other.alt_fwd);
+        self.alt_rev = self.alt_rev.saturating_add(other.alt_rev);
+        self.alt_bq_sum = self.alt_bq_sum.saturating_add(other.alt_bq_sum);
+        self.alt_end_dist_sum = self.alt_end_dist_sum.saturating_add(other.alt_end_dist_sum);
+        self.starts.merge_from(&other.starts);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CompactMultiAllele {
+    primary: CompactSingleAllele,
+    extra: Option<Box<[CompactSingleAllele; 3]>>,
+    overlapping_gene_obs: u32,
+    ref_base: u8,
+    primary_alt: u8,
+}
+
+impl CompactMultiAllele {
+    #[inline]
+    fn from_single(
+        ref_base: u8,
+        alt_2b: u8,
+        q: u8,
+        end_dist: u32,
+        is_fwd: bool,
+        frag_hash: u32,
+        overlapping_gene_tie: bool,
+    ) -> Self {
+        Self {
+            primary: CompactSingleAllele::from_single(q, end_dist, is_fwd, frag_hash),
+            extra: None,
+            overlapping_gene_obs: u32::from(overlapping_gene_tie),
+            ref_base,
+            primary_alt: alt_2b,
+        }
+    }
+
+    #[inline]
+    fn record_obs(
+        &mut self,
+        alt_2b: u8,
+        q: u8,
+        end_dist: u32,
+        is_fwd: bool,
+        frag_hash: u32,
+        overlapping_gene_tie: bool,
+    ) {
+        if alt_2b == self.primary_alt {
+            self.primary.record(q, end_dist, is_fwd, frag_hash);
+        } else {
+            let slot = extra_allele_slot(alt_2b, self.primary_alt);
+            let extras = self
+                .extra
+                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| CompactSingleAllele::default())));
+            extras[slot].record(q, end_dist, is_fwd, frag_hash);
+        }
+        if overlapping_gene_tie {
+            self.overlapping_gene_obs = self.overlapping_gene_obs.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn merge_allele(&mut self, alt_2b: u8, other: &CompactSingleAllele) {
+        if other.cnt() == 0 {
+            return;
+        }
+        if alt_2b == self.primary_alt {
+            self.primary.merge_from(other);
+        } else {
+            let slot = extra_allele_slot(alt_2b, self.primary_alt);
+            let extras = self
+                .extra
+                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| CompactSingleAllele::default())));
+            extras[slot].merge_from(other);
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        if self.ref_base == 0 {
+            self.ref_base = other.ref_base;
+        }
+        self.merge_allele(other.primary_alt, &other.primary);
+        if let Some(ref other_extra) = other.extra {
+            for (slot, a) in other_extra.iter().enumerate() {
+                if a.cnt() > 0 {
+                    let b = extra_allele_base(slot, other.primary_alt) as u8;
+                    self.merge_allele(b, a);
+                }
+            }
+        }
+        self.overlapping_gene_obs = self
+            .overlapping_gene_obs
+            .saturating_add(other.overlapping_gene_obs);
+    }
+
+    #[inline]
+    fn summary(&self) -> AlleleObsSummary {
+        let mut best_b = self.primary_alt;
+        let mut best_a = &self.primary;
+        let mut best_cnt = best_a.cnt();
+        let mut tot_alt = best_cnt;
+        if let Some(ref extras) = self.extra {
+            for (slot, a) in extras.iter().enumerate() {
+                let c = a.cnt();
+                if c == 0 {
+                    continue;
+                }
+                tot_alt = tot_alt.saturating_add(c);
+                let b = extra_allele_base(slot, self.primary_alt) as u8;
+                if c > best_cnt || (c == best_cnt && b < best_b) {
+                    best_cnt = c;
+                    best_b = b;
+                    best_a = a;
+                }
+            }
+        }
+        AlleleObsSummary {
+            ref_base: self.ref_base,
+            best_b,
+            best_cnt,
+            tot_alt,
+            best_fwd: best_a.alt_fwd,
+            best_rev: best_a.alt_rev,
+            best_bq_sum: best_a.alt_bq_sum,
+            best_end_dist_sum: best_a.alt_end_dist_sum,
+            best_uniq_starts: best_a.starts.count(),
+            overlapping_gene_obs: self.overlapping_gene_obs,
+        }
+    }
+
+    #[inline]
+    fn alt_counts(&self) -> [u32; 4] {
+        let mut counts = [0u32; 4];
+        counts[self.primary_alt as usize] = self.primary.cnt();
+        if let Some(ref extras) = self.extra {
+            for (slot, a) in extras.iter().enumerate() {
+                let c = a.cnt();
+                if c > 0 {
+                    counts[extra_allele_base(slot, self.primary_alt)] = c;
+                }
+            }
+        }
+        counts
+    }
+
+    fn into_allele_obs(self) -> AlleleObs {
+        let mut obs = AlleleObs {
+            ref_base: self.ref_base,
+            overlapping_gene_obs: self.overlapping_gene_obs,
+            ..AlleleObs::default()
+        };
+        let pb = self.primary_alt as usize;
+        obs.alt_cnt[pb] = self.primary.cnt();
+        obs.alt_fwd[pb] = self.primary.alt_fwd;
+        obs.alt_rev[pb] = self.primary.alt_rev;
+        obs.alt_bq_sum[pb] = self.primary.alt_bq_sum;
+        obs.alt_end_dist_sum[pb] = self.primary.alt_end_dist_sum;
+        obs.alt_starts[pb] = self.primary.starts;
+        if let Some(extras) = self.extra {
+            for (slot, a) in extras.into_iter().enumerate() {
+                if a.cnt() > 0 {
+                    let b = extra_allele_base(slot, self.primary_alt);
+                    obs.alt_cnt[b] = a.cnt();
+                    obs.alt_fwd[b] = a.alt_fwd;
+                    obs.alt_rev[b] = a.alt_rev;
+                    obs.alt_bq_sum[b] = a.alt_bq_sum;
+                    obs.alt_end_dist_sum[b] = a.alt_end_dist_sum;
+                    obs.alt_starts[b] = a.starts;
+                }
+            }
+        }
+        obs
+    }
+}
+
+/// Compact singleton-inlined sparse SNV observation table.
+///
+/// Entries with `bit 63 == 0` pack a single observation (`cnt == 1`) inline in 8 bytes inside
+/// `slots`; entries with `bit 63 == 1` index a primary-allele `CompactMultiAllele` in `multi`
+/// (allocating `extra` only at multiallelic sites).
+#[derive(Clone, Debug, Default)]
+pub struct CompactAlleleObsMap {
+    slots: FxHashMap<u64, u64>,
+    multi: Vec<CompactMultiAllele>,
+}
+
+impl CompactAlleleObsMap {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record(
+        &mut self,
+        key: u64,
+        ref_canon: u8,
+        alt_2b: u8,
+        q: u8,
+        end_dist: u32,
+        is_fwd_orient: bool,
+        frag_hash: u32,
+        overlapping_gene_tie: bool,
+    ) {
+        use std::collections::hash_map::Entry;
+        match self.slots.entry(key) {
+            Entry::Vacant(v) => {
+                if end_dist <= MAX_INLINE_END_DIST {
+                    if let Some(ref_2b) = encode_upper_base_2bit(ref_canon) {
+                        v.insert(pack_singleton_obs(
+                            ref_2b,
+                            alt_2b,
+                            q,
+                            end_dist,
+                            is_fwd_orient,
+                            frag_hash,
+                            overlapping_gene_tie,
+                        ));
+                        return;
+                    }
+                }
+                let idx = self.multi.len() as u64;
+                self.multi.push(CompactMultiAllele::from_single(
+                    ref_canon,
+                    alt_2b,
+                    q,
+                    end_dist,
+                    is_fwd_orient,
+                    frag_hash,
+                    overlapping_gene_tie,
+                ));
+                v.insert(MULTI_ALLELE_TAG | idx);
+            }
+            Entry::Occupied(mut o) => {
+                let cur = *o.get();
+                if (cur & MULTI_ALLELE_TAG) == 0 {
+                    let (r2, a2, q0, ed0, fwd0, h0, ov0) = unpack_singleton_obs(cur);
+                    let mut m = CompactMultiAllele::from_single(
+                        decode_base_2bit(r2),
+                        a2,
+                        q0,
+                        ed0,
+                        fwd0,
+                        h0,
+                        ov0,
+                    );
+                    m.record_obs(
+                        alt_2b,
+                        q,
+                        end_dist,
+                        is_fwd_orient,
+                        frag_hash,
+                        overlapping_gene_tie,
+                    );
+                    let idx = self.multi.len() as u64;
+                    self.multi.push(m);
+                    o.insert(MULTI_ALLELE_TAG | idx);
+                } else {
+                    let idx = (cur & !MULTI_ALLELE_TAG) as usize;
+                    self.multi[idx].record_obs(
+                        alt_2b,
+                        q,
+                        end_dist,
+                        is_fwd_orient,
+                        frag_hash,
+                        overlapping_gene_tie,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn merge_from(&mut self, mut other: Self) {
+        if other.slots.len() > self.slots.len() {
+            std::mem::swap(&mut self.slots, &mut other.slots);
+            std::mem::swap(&mut self.multi, &mut other.multi);
+        }
+        let Self {
+            slots: other_slots,
+            multi: mut other_multi,
+        } = other;
+        use std::collections::hash_map::Entry;
+        for (k, other_val) in other_slots {
+            match self.slots.entry(k) {
+                Entry::Vacant(v) => {
+                    if (other_val & MULTI_ALLELE_TAG) == 0 {
+                        v.insert(other_val);
+                    } else {
+                        let oidx = (other_val & !MULTI_ALLELE_TAG) as usize;
+                        let m = std::mem::take(&mut other_multi[oidx]);
+                        let new_idx = self.multi.len() as u64;
+                        self.multi.push(m);
+                        v.insert(MULTI_ALLELE_TAG | new_idx);
+                    }
+                }
+                Entry::Occupied(mut o) => {
+                    let self_val = *o.get();
+                    match (
+                        (self_val & MULTI_ALLELE_TAG) != 0,
+                        (other_val & MULTI_ALLELE_TAG) != 0,
+                    ) {
+                        (false, false) => {
+                            let (r2, a0, q0, ed0, fwd0, h0, ov0) = unpack_singleton_obs(self_val);
+                            let (_, a1, q1, ed1, fwd1, h1, ov1) = unpack_singleton_obs(other_val);
+                            let mut m = CompactMultiAllele::from_single(
+                                decode_base_2bit(r2),
+                                a0,
+                                q0,
+                                ed0,
+                                fwd0,
+                                h0,
+                                ov0,
+                            );
+                            m.record_obs(a1, q1, ed1, fwd1, h1, ov1);
+                            let new_idx = self.multi.len() as u64;
+                            self.multi.push(m);
+                            o.insert(MULTI_ALLELE_TAG | new_idx);
+                        }
+                        (true, false) => {
+                            let sidx = (self_val & !MULTI_ALLELE_TAG) as usize;
+                            let (r1, a1, q1, ed1, fwd1, h1, ov1) = unpack_singleton_obs(other_val);
+                            let m = &mut self.multi[sidx];
+                            if m.ref_base == 0 {
+                                m.ref_base = decode_base_2bit(r1);
+                            }
+                            m.record_obs(a1, q1, ed1, fwd1, h1, ov1);
+                        }
+                        (false, true) => {
+                            let (r0, a0, q0, ed0, fwd0, h0, ov0) = unpack_singleton_obs(self_val);
+                            let oidx = (other_val & !MULTI_ALLELE_TAG) as usize;
+                            let mut m = std::mem::take(&mut other_multi[oidx]);
+                            m.ref_base = decode_base_2bit(r0);
+                            m.record_obs(a0, q0, ed0, fwd0, h0, ov0);
+                            let new_idx = self.multi.len() as u64;
+                            self.multi.push(m);
+                            o.insert(MULTI_ALLELE_TAG | new_idx);
+                        }
+                        (true, true) => {
+                            let sidx = (self_val & !MULTI_ALLELE_TAG) as usize;
+                            let oidx = (other_val & !MULTI_ALLELE_TAG) as usize;
+                            self.multi[sidx].merge_from(&other_multi[oidx]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Materialize this compact table into an expanded `FxHashMap<u64, AlleleObs>`.
+    pub fn into_expanded_map(mut self) -> FxHashMap<u64, AlleleObs> {
+        let mut out = FxHashMap::with_capacity_and_hasher(self.slots.len(), Default::default());
+        for (k, val) in self.slots {
+            let obs = if (val & MULTI_ALLELE_TAG) == 0 {
+                let (ref_2b, alt_2b, q, end_dist, is_fwd, frag_hash, overlap_tie) =
+                    unpack_singleton_obs(val);
+                let mut obs = AlleleObs {
+                    ref_base: decode_base_2bit(ref_2b),
+                    overlapping_gene_obs: u32::from(overlap_tie),
+                    ..AlleleObs::default()
+                };
+                let b = alt_2b as usize;
+                obs.alt_cnt[b] = 1;
+                if is_fwd {
+                    obs.alt_fwd[b] = 1;
+                } else {
+                    obs.alt_rev[b] = 1;
+                }
+                obs.alt_bq_sum[b] = q as u32;
+                obs.alt_end_dist_sum[b] = end_dist;
+                obs.alt_starts[b].record(frag_hash);
+                obs
+            } else {
+                let idx = (val & !MULTI_ALLELE_TAG) as usize;
+                std::mem::take(&mut self.multi[idx]).into_allele_obs()
+            };
+            out.insert(k, obs);
+        }
+        out
+    }
+}
+
+impl AlleleObsStore for CompactAlleleObsMap {
+    #[inline]
+    fn obs_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    fn contains_genomic_key(&self, key: u64) -> bool {
+        self.slots.contains_key(&key)
+    }
+
+    #[inline]
+    fn get_ref_and_counts(&self, key: u64) -> Option<(u8, [u32; 4])> {
+        let &val = self.slots.get(&key)?;
+        if (val & MULTI_ALLELE_TAG) == 0 {
+            let (ref_2b, alt_2b, _, _, _, _, _) = unpack_singleton_obs(val);
+            let mut counts = [0u32; 4];
+            counts[alt_2b as usize] = 1;
+            Some((decode_base_2bit(ref_2b), counts))
+        } else {
+            let idx = (val & !MULTI_ALLELE_TAG) as usize;
+            let m = &self.multi[idx];
+            Some((m.ref_base, m.alt_counts()))
+        }
+    }
+
+    #[inline]
+    fn for_each_summary(&self, min_alt: u32, mut f: impl FnMut(u64, AlleleObsSummary)) {
+        for (&key, &val) in &self.slots {
+            if (val & MULTI_ALLELE_TAG) == 0 {
+                if min_alt > 1 {
+                    continue;
+                }
+                let (ref_2b, alt_2b, q, end_dist, is_fwd, _frag_hash, overlap_tie) =
+                    unpack_singleton_obs(val);
+                f(
+                    key,
+                    AlleleObsSummary {
+                        ref_base: decode_base_2bit(ref_2b),
+                        best_b: alt_2b,
+                        best_cnt: 1,
+                        tot_alt: 1,
+                        best_fwd: u32::from(is_fwd),
+                        best_rev: u32::from(!is_fwd),
+                        best_bq_sum: q as u32,
+                        best_end_dist_sum: end_dist,
+                        best_uniq_starts: 1,
+                        overlapping_gene_obs: u32::from(overlap_tie),
+                    },
+                );
+            } else {
+                let idx = (val & !MULTI_ALLELE_TAG) as usize;
+                let s = self.multi[idx].summary();
+                if s.best_cnt >= min_alt {
+                    f(key, s);
+                }
+            }
+        }
     }
 }
 
@@ -586,7 +1217,7 @@ impl CompactCoverageMask {
 }
 
 /// Summary counters and outputs produced by a single-pass Loris run.
-pub struct ProfileResult {
+pub struct ProfileResult<A = FxHashMap<u64, AlleleObs>> {
     pub total_reads: u64,
     pub mapped_reads: u64,
     pub variant_pass_reads: u64,
@@ -598,7 +1229,7 @@ pub struct ProfileResult {
     pub mean_frag_len: Option<f64>,
     pub elapsed_secs: f64,
     /// Exact DNA-level canonical genomic non-REF SNV observations keyed by `((chrom_id as u64) << 32) | pos`.
-    pub allele_obs: FxHashMap<u64, AlleleObs>,
+    pub allele_obs: A,
     /// Exact DNA-level canonical left-normalized indel observations (realigned via `±40 bp` Gotoh).
     pub indel_obs: FxHashMap<IndelKey, IndelObs>,
     /// Per-junction distance-binned fragment reach histograms (`~15 MB` on human GRCh38).
@@ -640,7 +1271,7 @@ struct ChunkAccum {
     read_len_sum: u64,
     fld: FragLenAccum,
     ec_counts: FxHashMap<SmallVec<[u32; 4]>, f64>,
-    allele_obs: FxHashMap<u64, AlleleObs>,
+    allele_obs: CompactAlleleObsMap,
     indel_obs: FxHashMap<IndelKey, IndelObs>,
     jnc_reach: FxHashMap<SpliceJncKey, JncReachHist>,
     cis_alt_jnc: FxHashMap<(u64, u8, SpliceJncKey), CisAltObs>,
@@ -662,7 +1293,7 @@ impl ChunkAccum {
             read_len_sum: 0,
             fld: FragLenAccum::default(),
             ec_counts: FxHashMap::default(),
-            allele_obs: FxHashMap::default(),
+            allele_obs: CompactAlleleObsMap::default(),
             indel_obs: FxHashMap::default(),
             jnc_reach: FxHashMap::default(),
             cis_alt_jnc: FxHashMap::default(),
@@ -688,15 +1319,7 @@ impl ChunkAccum {
         for (ec, cnt) in other.ec_counts {
             *self.ec_counts.entry(ec).or_insert(0.0) += cnt;
         }
-        if other.allele_obs.len() > self.allele_obs.len() {
-            std::mem::swap(&mut self.allele_obs, &mut other.allele_obs);
-        }
-        for (k, v) in other.allele_obs {
-            self.allele_obs
-                .entry(k)
-                .and_modify(|e| e.merge_from(&v))
-                .or_insert(v);
-        }
+        self.allele_obs.merge_from(other.allele_obs);
         if other.indel_obs.len() > self.indel_obs.len() {
             std::mem::swap(&mut self.indel_obs, &mut other.indel_obs);
         }
@@ -870,7 +1493,7 @@ fn record_obs_at_base(
     is_fwd_orient: bool,
     frag_hash: u32,
     overlapping_gene_tie: bool,
-    allele_obs: &mut FxHashMap<u64, AlleleObs>,
+    allele_obs: &mut CompactAlleleObsMap,
 ) {
     if obs_canon == ref_canon {
         return;
@@ -879,23 +1502,16 @@ fn record_obs_at_base(
         return;
     };
     let key = pack_genomic_key(chrom_id, genomic_pos);
-    let entry = allele_obs.entry(key).or_insert_with(|| AlleleObs {
-        ref_base: ref_canon,
-        ..AlleleObs::default()
-    });
-    let b = alt_2b as usize;
-    entry.alt_cnt[b] = entry.alt_cnt[b].saturating_add(1);
-    if is_fwd_orient {
-        entry.alt_fwd[b] = entry.alt_fwd[b].saturating_add(1);
-    } else {
-        entry.alt_rev[b] = entry.alt_rev[b].saturating_add(1);
-    }
-    entry.alt_bq_sum[b] = entry.alt_bq_sum[b].saturating_add(q as u32);
-    entry.alt_end_dist_sum[b] = entry.alt_end_dist_sum[b].saturating_add(end_dist);
-    entry.alt_starts[b].record(frag_hash);
-    if overlapping_gene_tie {
-        entry.overlapping_gene_obs = entry.overlapping_gene_obs.saturating_add(1);
-    }
+    allele_obs.record(
+        key,
+        ref_canon,
+        alt_2b,
+        q,
+        end_dist,
+        is_fwd_orient,
+        frag_hash,
+        overlapping_gene_tie,
+    );
 }
 
 #[inline]
@@ -2849,7 +3465,7 @@ pub fn run_single_pass_profile(
 }
 
 /// Run the single-pass zero-BAM Loris profiling engine with optional unmapped-read
-/// Mycoplasma, viral, and cross-species contamination screening.
+/// Mycoplasma, viral, and cross-species contamination screening, returning an expanded `ProfileResult`.
 pub fn run_single_pass_profile_with_screen(
     idx: &MmapIndex,
     decoy_mask: &DecoyNodeMask,
@@ -2857,6 +3473,40 @@ pub fn run_single_pass_profile_with_screen(
     microbial: Option<&MicrobialScreenIndex<'_>>,
     cfg: &ProfileConfig,
 ) -> Result<ProfileResult> {
+    let compact = run_single_pass_profile_compact(idx, decoy_mask, tracked, microbial, cfg)?;
+    Ok(ProfileResult {
+        total_reads: compact.total_reads,
+        mapped_reads: compact.mapped_reads,
+        variant_pass_reads: compact.variant_pass_reads,
+        paralog_filtered_reads: compact.paralog_filtered_reads,
+        decoy_filtered_reads: compact.decoy_filtered_reads,
+        overlapping_gene_tie_reads: compact.overlapping_gene_tie_reads,
+        resolved_strand_mode: compact.resolved_strand_mode,
+        mean_read_len: compact.mean_read_len,
+        mean_frag_len: compact.mean_frag_len,
+        elapsed_secs: compact.elapsed_secs,
+        allele_obs: compact.allele_obs.into_expanded_map(),
+        indel_obs: compact.indel_obs,
+        jnc_reach: compact.jnc_reach,
+        cis_alt_jnc: compact.cis_alt_jnc,
+        clip_clusters: compact.clip_clusters,
+        fp_counts: compact.fp_counts,
+        microbial: compact.microbial,
+        fusions: compact.fusions,
+        depths: compact.depths,
+        vbem: compact.vbem,
+    })
+}
+
+/// Run the single-pass zero-BAM Loris profiling engine retaining the compact singleton-inlined
+/// `CompactAlleleObsMap` directly without expanding `FxHashMap<u64, AlleleObs>`.
+pub fn run_single_pass_profile_compact(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
+    cfg: &ProfileConfig,
+) -> Result<ProfileResult<CompactAlleleObsMap>> {
     let t0 = Instant::now();
     if cfg.interleaved && cfg.r2.is_some() {
         return Err(LorisError::InvalidParam(

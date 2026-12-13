@@ -9,7 +9,7 @@ use crate::lann::format::{
     HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_TSG_NMD_RESCUE,
 };
 use crate::orf::{CodingConsequence, OrfAnnotator, VariantOrfAnnotation};
-use crate::pileup::{pack_genomic_key, unpack_genomic_key, ProfileResult};
+use crate::pileup::{pack_genomic_key, unpack_genomic_key, AlleleObsStore, ProfileResult};
 use crate::rescue::{
     bind_lann_splice_flanks, call_splice_flank_mutations, detect_long_itds_from_clips,
 };
@@ -282,9 +282,9 @@ fn unstranded_strand_bias_p(fwd: u32, rev: u32) -> f64 {
 
 /// Call, filter, and annotate all expressed SNVs and indels from a `ProfileResult`.
 #[allow(clippy::too_many_arguments)]
-pub fn call_variants(
+pub fn call_variants<A: AlleleObsStore>(
     idx: &MmapIndex,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
     ann: Option<&MmapAnn>,
     binding: Option<&LannBinding>,
     orf: Option<&OrfAnnotator>,
@@ -500,28 +500,17 @@ pub fn call_variants(
     };
 
     // 1. Call SNVs from sparse canonical genomic allele_obs
-    for (&key, obs) in &profile.allele_obs {
+    profile.allele_obs.for_each_summary(cfg.min_alt, |key, obs| {
         let (cid, pos) = unpack_genomic_key(key);
-        let mut best_b = 0usize;
-        let mut best_cnt = 0u32;
-        for (b, &cnt) in obs.alt_cnt.iter().enumerate() {
-            if cnt > best_cnt {
-                best_cnt = cnt;
-                best_b = b;
-            }
-        }
-        if best_cnt < cfg.min_alt {
-            continue;
-        }
+        let best_cnt = obs.best_cnt;
         let dp = profile.depths.genomic_depth(idx, cid, pos).max(best_cnt);
         if dp < cfg.min_dp {
-            continue;
+            return;
         }
-        let alt_char = decode_base_2bit(best_b as u8) as char;
+        let alt_char = decode_base_2bit(obs.best_b) as char;
         let ref_char = obs.ref_base as char;
-        let mean_bq = (obs.alt_bq_sum[best_b] as f64) / (best_cnt as f64);
-        let mean_ed = (obs.alt_end_dist_sum[best_b] as f64) / (best_cnt as f64);
-        let uniq_starts = obs.alt_starts[best_b].count();
+        let mean_bq = (obs.best_bq_sum as f64) / (best_cnt as f64);
+        let mean_ed = (obs.best_end_dist_sum as f64) / (best_cnt as f64);
 
         calls.push(finalize_call(
             cid,
@@ -531,17 +520,17 @@ pub fn call_variants(
             false,
             dp,
             best_cnt,
-            obs.alt_fwd[best_b],
-            obs.alt_rev[best_b],
+            obs.best_fwd,
+            obs.best_rev,
             mean_bq,
             mean_ed,
-            uniq_starts,
+            obs.best_uniq_starts,
             1,
             obs.overlapping_gene_obs > 0,
             clustered_35bp.contains(&key),
             adar_150bp.contains(&key),
         ));
-    }
+    });
 
     // 2. Call Indels from canonical left-normalized indel_obs
     for (ikey, obs) in &profile.indel_obs {
@@ -634,7 +623,7 @@ pub fn call_variants(
             let mut seen_sf: FxHashSet<(u32, u32, u8)> = FxHashSet::default();
             for sf in sf_muts {
                 let gkey = pack_genomic_key(sf.chrom_id, sf.pos);
-                if profile.allele_obs.contains_key(&gkey)
+                if profile.allele_obs.contains_genomic_key(gkey)
                     || !seen_sf.insert((sf.chrom_id, sf.pos, sf.alt_base))
                 {
                     continue;

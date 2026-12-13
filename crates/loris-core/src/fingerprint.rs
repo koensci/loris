@@ -4,7 +4,9 @@
 use crate::ase::find_clustered_and_editing_keys;
 use crate::error::{LorisError, Result};
 use crate::lann::format::{canonical_chrom, CellLineGenotype, MmapAnn};
-use crate::pileup::{unpack_genomic_key, CompactCoverageMask, ProfileResult, TrackedSiteCounts};
+use crate::pileup::{
+    unpack_genomic_key, AlleleObsStore, CompactCoverageMask, ProfileResult, TrackedSiteCounts,
+};
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -485,9 +487,9 @@ pub fn estimate_ref_free_contamination(
 }
 
 /// Infer genetic sex from `chrY` male-specific gene TPMs, `XIST` TPM, and `chrX` het-SNP rate.
-pub fn infer_genetic_sex(
+pub fn infer_genetic_sex<A: AlleleObsStore>(
     idx: &MmapIndex,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
     ann: Option<&MmapAnn>,
 ) -> SexQcReport {
     const CHRY_MARKERS: &[&str] = &["RPS4Y1", "DDX3Y", "KDM5D", "UTY", "EIF1AY", "ZFY"];
@@ -540,35 +542,28 @@ pub fn infer_genetic_sex(
             .collect();
         if !chrx_ids.is_empty() {
             let (clustered_35bp, adar_150bp) = find_clustered_and_editing_keys(idx, profile);
-            for (&key, obs) in &profile.allele_obs {
+            profile.allele_obs.for_each_summary(4, |key, obs| {
                 if clustered_35bp.contains(&key) || adar_150bp.contains(&key) {
-                    continue;
+                    return;
                 }
                 let (cid, pos) = unpack_genomic_key(key);
                 if !chrx_ids.contains(&cid)
                     || !(CHRX_NON_PAR_START..=CHRX_NON_PAR_END).contains(&pos)
                 {
-                    continue;
+                    return;
                 }
-                let mut best_b = 0usize;
-                let mut max_alt = 0u32;
-                for (b, &cnt) in obs.alt_cnt.iter().enumerate() {
-                    if cnt > max_alt {
-                        max_alt = cnt;
-                        best_b = b;
-                    }
+                let max_alt = obs.best_cnt;
+                if obs.best_uniq_starts < 2 {
+                    return;
                 }
-                if max_alt < 4 || obs.alt_starts[best_b].count() < 2 {
-                    continue;
-                }
-                let mean_bq = (obs.alt_bq_sum[best_b] as f64) / (max_alt as f64);
-                let mean_ed = (obs.alt_end_dist_sum[best_b] as f64) / (max_alt as f64);
+                let mean_bq = (obs.best_bq_sum as f64) / (max_alt as f64);
+                let mean_ed = (obs.best_end_dist_sum as f64) / (max_alt as f64);
                 if mean_bq < 25.0 || mean_ed < 8.0 {
-                    continue;
+                    return;
                 }
                 let dp = profile.depths.genomic_depth(idx, cid, pos);
                 if dp < 20 {
-                    continue;
+                    return;
                 }
                 let vaf = (max_alt as f64) / (dp as f64);
                 if vaf >= 0.20 {
@@ -577,7 +572,7 @@ pub fn infer_genetic_sex(
                         chrx_het += 1;
                     }
                 }
-            }
+            });
         }
     }
 
@@ -608,10 +603,10 @@ pub fn infer_genetic_sex(
 }
 
 /// Authenticate a sample against the `.lann` cell-line database (Beta-Binomial LOD + 2-line mixture + sex QC).
-pub fn fingerprint_sample(
+pub fn fingerprint_sample<A: AlleleObsStore>(
     idx: &MmapIndex,
     ann: &MmapAnn,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
     cfg: &FingerprintConfig,
 ) -> SampleFingerprintReport {
     let sex_qc = infer_genetic_sex(idx, profile, Some(ann));
@@ -769,29 +764,22 @@ impl SampleGenotypeVector {
     /// Extract a panel-free expressed SNP genotype vector directly from `ProfileResult`
     /// (retains sites with `DP >= min_dp` where an alt base has `alt_cnt >= 3` and `unique_starts >= 2`,
     /// or `HomRef` calls when evaluated against a cohort union of variable sites).
-    pub fn from_profile_panel_free(
+    pub fn from_profile_panel_free<A: AlleleObsStore>(
         sample_name: impl Into<String>,
         idx: &MmapIndex,
-        profile: &ProfileResult,
+        profile: &ProfileResult<A>,
         min_dp: u32,
     ) -> Self {
         let mut calls = FxHashMap::default();
-        for (&key, obs) in &profile.allele_obs {
+        profile.allele_obs.for_each_summary(3, |key, obs| {
             let (cid, pos) = unpack_genomic_key(key);
-            let mut best_b = 0usize;
-            let mut best_alt = 0u32;
-            for (b, &cnt) in obs.alt_cnt.iter().enumerate() {
-                if cnt > best_alt {
-                    best_alt = cnt;
-                    best_b = b;
-                }
-            }
-            if best_alt < 3 || obs.alt_starts[best_b].count() < 2 {
-                continue;
+            let best_alt = obs.best_cnt;
+            if obs.best_uniq_starts < 2 {
+                return;
             }
             let dp = profile.depths.genomic_depth(idx, cid, pos);
             if dp < min_dp {
-                continue;
+                return;
             }
             let vaf = (best_alt as f32) / (dp as f32);
             let gt = if vaf >= 0.85 {
@@ -799,10 +787,10 @@ impl SampleGenotypeVector {
             } else if vaf >= 0.20 {
                 CellLineGenotype::Het
             } else {
-                continue;
+                return;
             };
             calls.insert(key, (gt, vaf, dp));
-        }
+        });
         Self {
             sample_name: sample_name.into(),
             calls,
@@ -812,10 +800,10 @@ impl SampleGenotypeVector {
     /// Fill `HomRef` genotypes at every site in `union_keys` that is well-covered (`DP >= min_dp`)
     /// in `profile` without an ALT call, enabling exact opposite-homozygote (`HomRef` vs `HomAlt`)
     /// cohort pairwise comparison even without an external `.lann` SNP panel!
-    pub fn backfill_homref_at_sites(
+    pub fn backfill_homref_at_sites<A: AlleleObsStore>(
         &mut self,
         idx: &MmapIndex,
-        profile: &ProfileResult,
+        profile: &ProfileResult<A>,
         union_keys: &[u64],
         min_dp: u32,
     ) {
@@ -828,8 +816,8 @@ impl SampleGenotypeVector {
             if dp >= min_dp {
                 let alt_max = profile
                     .allele_obs
-                    .get(&key)
-                    .map(|o| o.alt_cnt.iter().copied().max().unwrap_or(0))
+                    .get_ref_and_counts(key)
+                    .map(|(_, c)| c.iter().copied().max().unwrap_or(0))
                     .unwrap_or(0);
                 let vaf = (alt_max as f32) / (dp as f32);
                 if vaf <= 0.10 {
@@ -865,11 +853,11 @@ impl SampleGenotypeVector {
 /// When a `.lann` DB with fingerprint SNPs is loaded, emits all covered panel SNPs (`DP >= min_dp`,
 /// including `HomRef = 0`, `Het = 1`, `HomAlt = 2`) for exact opposite-homozygote kinship without
 /// retaining per-sample coverage masks. Otherwise falls back to panel-free expressed SNP calls.
-pub fn write_fp_sites_tsv_gz(
+pub fn write_fp_sites_tsv_gz<A: AlleleObsStore>(
     path: &Path,
     idx: &MmapIndex,
     ann: Option<&MmapAnn>,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
     min_dp: u32,
 ) -> Result<usize> {
     let f = File::create(path).map_err(|source| LorisError::IoPath {

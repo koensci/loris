@@ -36,7 +36,8 @@ use loris_core::microbial::{
 };
 use loris_core::orf::OrfAnnotator;
 use loris_core::pileup::{
-    run_single_pass_profile_with_screen, ProfileConfig, ProfileResult, TrackedSiteIndex,
+    run_single_pass_profile_compact, AlleleObsStore, ProfileConfig, ProfileResult,
+    TrackedSiteIndex,
 };
 use loris_core::variants::{
     call_variants, write_variants_tsv_gz, write_variants_vcf_gz, VariantCallConfig, VariantSiteSet,
@@ -356,7 +357,7 @@ struct CohortSampleSummary {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_profile_outputs(
+fn write_profile_outputs<A: AlleleObsStore>(
     out_prefix: &Path,
     sample_name_override: Option<&str>,
     idx: &MmapIndex,
@@ -366,7 +367,7 @@ fn write_profile_outputs(
     normal_set: Option<&VariantSiteSet>,
     pon_set: Option<&VariantSiteSet>,
     cnv_baseline: Option<&CnvBaseline>,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
     var_cfg: &VariantCallConfig,
 ) -> Result<(CohortSampleSummary, String)> {
     if let Some(parent) = out_prefix.parent() {
@@ -1333,7 +1334,7 @@ fn run(cli: Cli) -> Result<()> {
             cfg.align.strand_mode = strand_mode;
 
             let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
-            let profile = run_single_pass_profile_with_screen(
+            let profile = run_single_pass_profile_compact(
                 &idx,
                 &decoy_mask,
                 &tracked,
@@ -1445,7 +1446,7 @@ fn run(cli: Cli) -> Result<()> {
                     ..ProfileConfig::default()
                 };
                 cfg.align.strand_mode = strand_mode;
-                let profile = run_single_pass_profile_with_screen(
+                let profile = run_single_pass_profile_compact(
                     &idx,
                     &decoy_mask,
                     &tracked,
@@ -1666,7 +1667,7 @@ fn run(cli: Cli) -> Result<()> {
                 ..ProfileConfig::default()
             };
             ctrl_cfg.align.strand_mode = strand_mode;
-            let ctrl_prof = run_single_pass_profile_with_screen(
+            let ctrl_prof = run_single_pass_profile_compact(
                 &idx,
                 &decoy_mask,
                 &tracked,
@@ -1683,7 +1684,7 @@ fn run(cli: Cli) -> Result<()> {
                 ..ProfileConfig::default()
             };
             case_cfg.align.strand_mode = strand_mode;
-            let case_prof = run_single_pass_profile_with_screen(
+            let case_prof = run_single_pass_profile_compact(
                 &idx,
                 &decoy_mask,
                 &tracked,

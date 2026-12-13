@@ -18,7 +18,7 @@ use crate::fingerprint::ln_betabinom_pmf;
 use crate::lann::format::{
     canonical_chrom, complement_base, decode_base_2bit, LannBinding, MmapAnn, GNOMAD_FLAG_COMMON_BAF,
 };
-use crate::pileup::{unpack_genomic_key, ProfileResult};
+use crate::pileup::{unpack_genomic_key, AlleleObsStore, ProfileResult};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use langur_core::align::extend::min_valid_score;
@@ -368,35 +368,26 @@ fn lookup_covering_gene(idx: &MmapIndex, lidx_chrom_id: u32, pos: u32) -> (Strin
 ///    islands — never triggered by `0.5%` random sequencing errors in deeply expressed genes like `EGFR`!).
 /// 2. `adar_150bp`: `A>G` or `T>C` loci with `>= 1` other same-substitution elevated-VAF site within
 ///    `±150 bp` (ADAR1 dsRNA Alu RNA-editing clusters in panel-free mode without REDIportal).
-pub(crate) fn find_clustered_and_editing_keys(
+pub(crate) fn find_clustered_and_editing_keys<A: AlleleObsStore>(
     idx: &MmapIndex,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
 ) -> (FxHashSet<u64>, FxHashSet<u64>) {
     // (chrom_id, pos, gkey, is_ag, is_tc)
-    let mut sites: Vec<(u32, u32, u64, bool, bool)> = Vec::with_capacity(profile.allele_obs.len() / 4);
-    for (&gkey, obs) in &profile.allele_obs {
-        let mut best_b = 0usize;
-        let mut best_cnt = 0u32;
-        for (b, &cnt) in obs.alt_cnt.iter().enumerate() {
-            if cnt > best_cnt {
-                best_cnt = cnt;
-                best_b = b;
-            }
-        }
-        if best_cnt < 3 {
-            continue;
-        }
+    let mut sites: Vec<(u32, u32, u64, bool, bool)> =
+        Vec::with_capacity(profile.allele_obs.obs_len() / 4);
+    profile.allele_obs.for_each_summary(3, |gkey, obs| {
+        let best_cnt = obs.best_cnt;
         let (cid, pos) = unpack_genomic_key(gkey);
         let dp = profile.depths.genomic_depth(idx, cid, pos).max(best_cnt);
         // Require VAF >= 0.04 so high-depth sequencing noise (e.g., 2/338 = 0.6%) never creates false clusters!
         if (best_cnt as u64) * 25 < (dp as u64) {
-            continue;
+            return;
         }
-        let alt_b = decode_base_2bit(best_b as u8);
+        let alt_b = decode_base_2bit(obs.best_b);
         let is_ag = obs.ref_base == b'A' && alt_b == b'G';
         let is_tc = obs.ref_base == b'T' && alt_b == b'C';
         sites.push((cid, pos, gkey, is_ag, is_tc));
-    }
+    });
     sites.sort_unstable_by_key(|&(cid, pos, _, _, _)| (cid, pos));
 
     let mut clustered_35bp = FxHashSet::default();
@@ -553,9 +544,9 @@ pub fn benjamini_hochberg(pvals: &[f64]) -> Vec<f64> {
 }
 
 /// Run empirical Beta-Binomial SNP-level and gene-level ASE calling from a `ProfileResult`.
-pub fn call_ase(
+pub fn call_ase<A: AlleleObsStore>(
     idx: &MmapIndex,
-    profile: &ProfileResult,
+    profile: &ProfileResult<A>,
     ann: Option<&MmapAnn>,
     binding: Option<&LannBinding>,
     cfg: &AseConfig,
@@ -581,97 +572,92 @@ pub fn call_ase(
     let (clustered_35bp, adar_150bp) = find_clustered_and_editing_keys(idx, profile);
     let mut raw_hets: Vec<RawHet> = Vec::new();
 
-    for (&key, obs) in &profile.allele_obs {
-        if clustered_35bp.contains(&key) {
-            continue;
-        }
-        if cfg.exclude_unstranded_overlaps && is_unstranded && obs.overlapping_gene_obs > 0 {
-            continue;
-        }
-        let (cid, pos) = unpack_genomic_key(key);
-        let mut best_b = 0usize;
-        let mut best_cnt = 0u32;
-        for (b, &cnt) in obs.alt_cnt.iter().enumerate() {
-            if cnt > best_cnt {
-                best_cnt = cnt;
-                best_b = b;
+    profile
+        .allele_obs
+        .for_each_summary(cfg.min_minor_count, |key, obs| {
+            if clustered_35bp.contains(&key) {
+                return;
             }
-        }
-        if best_cnt < cfg.min_minor_count || obs.alt_starts[best_b].count() < cfg.min_unique_starts {
-            continue;
-        }
-        let mean_bq = (obs.alt_bq_sum[best_b] as f64) / (best_cnt as f64);
-        let mean_ed = (obs.alt_end_dist_sum[best_b] as f64) / (best_cnt as f64);
-        if mean_bq < cfg.min_mean_bq || mean_ed < cfg.min_mean_end_dist {
-            continue;
-        }
-        let dp = profile.depths.genomic_depth(idx, cid, pos).max(best_cnt);
-        if dp < cfg.min_dp {
-            continue;
-        }
-        let ref_cnt = dp.saturating_sub(best_cnt);
-        if ref_cnt < cfg.min_minor_count {
-            continue;
-        }
-        let alt_frac = (best_cnt as f64) / (dp as f64);
-        let alt_b = decode_base_2bit(best_b as u8);
+            if cfg.exclude_unstranded_overlaps && is_unstranded && obs.overlapping_gene_obs > 0 {
+                return;
+            }
+            let (cid, pos) = unpack_genomic_key(key);
+            let best_cnt = obs.best_cnt;
+            if obs.best_uniq_starts < cfg.min_unique_starts {
+                return;
+            }
+            let mean_bq = (obs.best_bq_sum as f64) / (best_cnt as f64);
+            let mean_ed = (obs.best_end_dist_sum as f64) / (best_cnt as f64);
+            if mean_bq < cfg.min_mean_bq || mean_ed < cfg.min_mean_end_dist {
+                return;
+            }
+            let dp = profile.depths.genomic_depth(idx, cid, pos).max(best_cnt);
+            if dp < cfg.min_dp {
+                return;
+            }
+            let ref_cnt = dp.saturating_sub(best_cnt);
+            if ref_cnt < cfg.min_minor_count {
+                return;
+            }
+            let alt_frac = (best_cnt as f64) / (dp as f64);
+            let alt_b = decode_base_2bit(obs.best_b);
 
-        let mut masked_region: Option<String> = None;
-        let mut is_confirmed_common_snp = false;
-        if let (Some(a), Some(b)) = (ann, binding) {
-            if let Some(aid) = b.lidx_to_ann_chrom[cid as usize] {
-                if a.lookup_redi(aid, pos, alt_b).is_some() {
-                    continue; // never call A-to-I RNA editing as ASE!
-                }
-                if let Some(gs) = a.lookup_gnomad(aid, pos, alt_b) {
-                    if (gs.alleles_flags & GNOMAD_FLAG_COMMON_BAF) != 0 {
-                        is_confirmed_common_snp = true;
+            let mut masked_region: Option<String> = None;
+            let mut is_confirmed_common_snp = false;
+            if let (Some(a), Some(b)) = (ann, binding) {
+                if let Some(aid) = b.lidx_to_ann_chrom[cid as usize] {
+                    if a.lookup_redi(aid, pos, alt_b).is_some() {
+                        return; // never call A-to-I RNA editing as ASE!
+                    }
+                    if let Some(gs) = a.lookup_gnomad(aid, pos, alt_b) {
+                        if (gs.alleles_flags & GNOMAD_FLAG_COMMON_BAF) != 0 {
+                            is_confirmed_common_snp = true;
+                        }
+                    }
+                    if let Some(mr) = a.lookup_masked_region(aid, pos) {
+                        masked_region = Some(a.get_str(mr.label).to_owned());
                     }
                 }
-                if let Some(mr) = a.lookup_masked_region(aid, pos) {
-                    masked_region = Some(a.get_str(mr.label).to_owned());
+            }
+
+            // In panel-free mode (not confirmed in `.lann` gnomAD common SNPs), reject ADAR1 editing
+            // clusters and low-VAF (<9%) sequencing/editing artifacts.
+            if !is_confirmed_common_snp {
+                if adar_150bp.contains(&key) {
+                    return;
+                }
+                if best_cnt < 4 || ref_cnt < 4 || !(0.09..=0.91).contains(&alt_frac) {
+                    return;
+                }
+            } else if !(0.02..=0.98).contains(&alt_frac) {
+                return;
+            }
+
+            let cname = idx.get_str(chroms[cid as usize].name).to_owned();
+            let ccanon = canonical_chrom(&cname);
+            if masked_region.is_none() {
+                if let Some(lbl) = builtin_masked_loci_label(&ccanon, pos) {
+                    masked_region = Some(lbl.to_owned());
                 }
             }
-        }
+            let is_autosome = ccanon.parse::<u32>().is_ok_and(|n| (1..=22).contains(&n));
+            let (gene_id, gene_name) = lookup_covering_gene(idx, cid, pos);
 
-        // In panel-free mode (not confirmed in `.lann` gnomAD common SNPs), reject ADAR1 editing
-        // clusters and low-VAF (<9%) sequencing/editing artifacts.
-        if !is_confirmed_common_snp {
-            if adar_150bp.contains(&key) {
-                continue;
-            }
-            if best_cnt < 4 || ref_cnt < 4 || !(0.09..=0.91).contains(&alt_frac) {
-                continue;
-            }
-        } else if !(0.02..=0.98).contains(&alt_frac) {
-            continue;
-        }
-
-        let cname = idx.get_str(chroms[cid as usize].name).to_owned();
-        let ccanon = canonical_chrom(&cname);
-        if masked_region.is_none() {
-            if let Some(lbl) = builtin_masked_loci_label(&ccanon, pos) {
-                masked_region = Some(lbl.to_owned());
-            }
-        }
-        let is_autosome = ccanon.parse::<u32>().is_ok_and(|n| (1..=22).contains(&n));
-        let (gene_id, gene_name) = lookup_covering_gene(idx, cid, pos);
-
-        raw_hets.push(RawHet {
-            chrom: cname,
-            chrom_id: cid,
-            is_autosome,
-            pos,
-            ref_base: obs.ref_base as char,
-            alt_base: alt_b as char,
-            gene_id,
-            gene_name,
-            ref_count: ref_cnt,
-            alt_count: best_cnt,
-            dp,
-            masked_region,
+            raw_hets.push(RawHet {
+                chrom: cname,
+                chrom_id: cid,
+                is_autosome,
+                pos,
+                ref_base: obs.ref_base as char,
+                alt_base: alt_b as char,
+                gene_id,
+                gene_name,
+                ref_count: ref_cnt,
+                alt_count: best_cnt,
+                dp,
+                masked_region,
+            });
         });
-    }
 
     raw_hets.sort_by_key(|h| (h.chrom_id, h.pos));
 
