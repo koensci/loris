@@ -856,13 +856,20 @@ fn count_shared_17mers(seq_a: &[u8], center_a: usize, seq_b: &[u8], center_b: us
     sa.intersection(&sb).count()
 }
 
-/// Call, filter, and ORF-annotate gene fusions from accumulated single-pass evidence.
-pub fn call_fusions(
+/// Intermediate gene-fusion candidates extracted from `FusionAccum` before ORF reading-frame
+/// annotation, allowing callers to drop `ProfileResult` before loading `OrfAnnotator`.
+#[derive(Clone, Debug)]
+pub struct StagedFusionCandidates {
+    entries: Vec<(FusionCall, u32, u32)>,
+}
+
+/// Extract and filter gene fusion candidates from `FusionAccum` without requiring `OrfAnnotator`.
+/// Pair with [`finalize_fusion_candidates`].
+pub fn extract_fusion_candidates(
     idx: &MmapIndex,
     accum: &FusionAccum,
-    orf: Option<&OrfAnnotator>,
     cfg: &FusionConfig,
-) -> Vec<FusionCall> {
+) -> StagedFusionCandidates {
     let genes = idx.genes();
     let chroms = idx.chroms();
 
@@ -1021,7 +1028,7 @@ pub fn call_fusions(
         }
     }
 
-    let mut out: Vec<FusionCall> = Vec::with_capacity(raw_cands.len());
+    let mut entries: Vec<(FusionCall, u32, u32)> = Vec::with_capacity(raw_cands.len());
     for mut c in raw_cands {
         let pa = partner_counts.get(&c.gene_a).copied().unwrap_or(0);
         let pb = partner_counts.get(&c.gene_b).copied().unwrap_or(0);
@@ -1036,12 +1043,6 @@ pub fn call_fusions(
         let chrom_a = idx.get_str(chroms[g_a.chrom_id as usize].name).to_owned();
         let chrom_b = idx.get_str(chroms[g_b.chrom_id as usize].name).to_owned();
 
-        let reading_frame = orf
-            .map(|o| {
-                o.annotate_fusion_frame(g_a.chrom_id, name_a, c.bp_a, g_b.chrom_id, name_b, c.bp_b)
-            })
-            .unwrap_or("Unknown");
-
         let confidence = if !c.filters.is_empty() {
             "Filtered"
         } else if c.split_reads >= 2 && c.span_pairs >= 2 && c.exon_boundary {
@@ -1055,26 +1056,56 @@ pub fn call_fusions(
         };
 
         let _ = (c.csg_a, c.csg_b);
-        out.push(FusionCall {
-            gene_5p: name_a.to_owned(),
-            gene_3p: name_b.to_owned(),
-            chrom_5p: chrom_a,
-            breakpoint_5p: c.bp_a,
-            strand_5p: if g_a.is_pos_strand() { '+' } else { '-' },
-            chrom_3p: chrom_b,
-            breakpoint_3p: c.bp_b,
-            strand_3p: if g_b.is_pos_strand() { '+' } else { '-' },
-            split_reads: c.split_reads,
-            split_unique_starts: c.split_starts,
-            spanning_pairs: c.span_pairs,
-            span_unique_starts: c.span_starts,
-            max_min_anchor: c.max_min_anchor,
-            exon_boundary: c.exon_boundary,
-            reading_frame,
-            confidence,
-            filters: c.filters,
-        });
+        entries.push((
+            FusionCall {
+                gene_5p: name_a.to_owned(),
+                gene_3p: name_b.to_owned(),
+                chrom_5p: chrom_a,
+                breakpoint_5p: c.bp_a,
+                strand_5p: if g_a.is_pos_strand() { '+' } else { '-' },
+                chrom_3p: chrom_b,
+                breakpoint_3p: c.bp_b,
+                strand_3p: if g_b.is_pos_strand() { '+' } else { '-' },
+                split_reads: c.split_reads,
+                split_unique_starts: c.split_starts,
+                spanning_pairs: c.span_pairs,
+                span_unique_starts: c.span_starts,
+                max_min_anchor: c.max_min_anchor,
+                exon_boundary: c.exon_boundary,
+                reading_frame: "Unknown",
+                confidence,
+                filters: c.filters,
+            },
+            g_a.chrom_id,
+            g_b.chrom_id,
+        ));
     }
+
+    StagedFusionCandidates { entries }
+}
+
+/// Annotate staged fusion candidates' reading frames with `OrfAnnotator` and sort deterministically.
+pub fn finalize_fusion_candidates(
+    staged: StagedFusionCandidates,
+    orf: Option<&OrfAnnotator>,
+) -> Vec<FusionCall> {
+    let mut out: Vec<FusionCall> = staged
+        .entries
+        .into_iter()
+        .map(|(mut call, cid_a, cid_b)| {
+            if let Some(o) = orf {
+                call.reading_frame = o.annotate_fusion_frame(
+                    cid_a,
+                    &call.gene_5p,
+                    call.breakpoint_5p,
+                    cid_b,
+                    &call.gene_3p,
+                    call.breakpoint_3p,
+                );
+            }
+            call
+        })
+        .collect();
 
     let conf_rank = |c: &str| -> u8 {
         match c {
@@ -1093,6 +1124,17 @@ pub fn call_fusions(
             .then_with(|| a.gene_3p.cmp(&b.gene_3p))
     });
     out
+}
+
+/// Call, filter, and ORF-annotate gene fusions from accumulated single-pass evidence.
+pub fn call_fusions(
+    idx: &MmapIndex,
+    accum: &FusionAccum,
+    orf: Option<&OrfAnnotator>,
+    cfg: &FusionConfig,
+) -> Vec<FusionCall> {
+    let staged = extract_fusion_candidates(idx, accum, cfg);
+    finalize_fusion_candidates(staged, orf)
 }
 
 /// Write called gene fusions (`<prefix>.fusions.tsv`).

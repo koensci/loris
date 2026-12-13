@@ -24,9 +24,13 @@ use loris_core::compare::{
 };
 use loris_core::fingerprint::{
     compute_cohort_pairwise_kinship, fingerprint_sample, infer_genetic_sex, read_fp_sites_tsv_gz,
-    write_fp_sites_tsv_gz, FingerprintConfig, PairwiseKinshipRow, SampleGenotypeVector,
+    write_fp_sites_tsv_gz, FingerprintConfig, PairwiseKinshipRow, SampleFingerprintReport,
+    SampleGenotypeVector, SexQcReport,
 };
-use loris_core::fusion::{call_fusions, write_fusions_tsv, FusionConfig};
+use loris_core::fusion::{
+    extract_fusion_candidates, finalize_fusion_candidates, write_fusions_tsv, FusionConfig,
+    StagedFusionCandidates,
+};
 use loris_core::index_preset::{build_variant_index, variant_grade_index_config};
 use loris_core::lann::{
     bind_lann_to_lidx, build_lann_from_files, BuildDbConfig, LannBinding, MicrobialCategory, MmapAnn,
@@ -40,7 +44,8 @@ use loris_core::pileup::{
     TrackedSiteIndex,
 };
 use loris_core::variants::{
-    call_variants, write_variants_tsv_gz, write_variants_vcf_gz, VariantCallConfig, VariantSiteSet,
+    extract_variant_candidates, finalize_variant_candidates, write_variants_tsv_gz,
+    write_variants_vcf_gz, StagedVariantCandidates, VariantCallConfig, VariantSiteSet,
 };
 use loris_core::{LorisError, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -356,25 +361,128 @@ struct CohortSampleSummary {
     elapsed_secs: f64,
 }
 
+#[derive(Copy, Clone)]
+struct ProfileQcMetrics {
+    total_reads: u64,
+    mapped_reads: u64,
+    variant_pass_reads: u64,
+    paralog_filtered_reads: u64,
+    decoy_filtered_reads: u64,
+    overlapping_gene_tie_reads: u64,
+    resolved_strand_mode: StrandMode,
+    mean_read_len: f64,
+    mean_frag_len: Option<f64>,
+    allocated_depth_genes: usize,
+    elapsed_secs: f64,
+}
+
+impl ProfileQcMetrics {
+    fn from_profile<A>(profile: &ProfileResult<A>) -> Self {
+        Self {
+            total_reads: profile.total_reads,
+            mapped_reads: profile.mapped_reads,
+            variant_pass_reads: profile.variant_pass_reads,
+            paralog_filtered_reads: profile.paralog_filtered_reads,
+            decoy_filtered_reads: profile.decoy_filtered_reads,
+            overlapping_gene_tie_reads: profile.overlapping_gene_tie_reads,
+            resolved_strand_mode: profile.resolved_strand_mode,
+            mean_read_len: profile.mean_read_len,
+            mean_frag_len: profile.mean_frag_len,
+            allocated_depth_genes: profile.depths.allocated_genes,
+            elapsed_secs: profile.elapsed_secs,
+        }
+    }
+}
+
+struct StagedProfileOutputs {
+    metrics: ProfileQcMetrics,
+    eff_var_cfg: VariantCallConfig,
+    staged_variants: StagedVariantCandidates,
+    staged_fusions: StagedFusionCandidates,
+    fp_rep_opt: Option<SampleFingerprintReport>,
+    sex_opt: Option<SexQcReport>,
+    ase_null_alt_frac: f64,
+    ase_estimated_rho: f64,
+    ase_snps_len: usize,
+    sig_ase_genes: usize,
+    cis_calls_len: usize,
+    sig_cis_hits: usize,
+    cnv_baseline_mode: &'static str,
+    altered_arms: usize,
+    cnv_arms_len: usize,
+    focal_amps: usize,
+    top_amplicon: String,
+    has_micro_rep: bool,
+    myco_status: String,
+    myco_reads: u64,
+    myco_rpm: String,
+    myco_unique_kmers: usize,
+    top_myco: String,
+    viral_hits: String,
+    cross_species_hits: String,
+}
+
+fn verify_readable_file(path: &Path) -> Result<()> {
+    let _ = File::open(path).map_err(|source| LorisError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+fn drop_profile_parallel<A: Send>(profile: ProfileResult<A>) {
+    let ProfileResult {
+        allele_obs,
+        indel_obs,
+        jnc_reach,
+        cis_alt_jnc,
+        clip_clusters,
+        fp_counts,
+        microbial,
+        fusions,
+        depths,
+        vbem,
+        ..
+    } = profile;
+    rayon::scope(|s| {
+        s.spawn(|_| drop(depths));
+        s.spawn(|_| drop(allele_obs));
+        s.spawn(|_| {
+            drop(indel_obs);
+            drop(clip_clusters);
+        });
+        drop(jnc_reach);
+        drop(cis_alt_jnc);
+        drop(fp_counts);
+        drop(microbial);
+        drop(fusions);
+        drop(vbem);
+    });
+}
+
+/// Execute all post-pass stages that read `ProfileResult` without requiring `OrfAnnotator`,
+/// staging raw variant and fusion candidates so the caller can drop `ProfileResult` before
+/// loading `OrfAnnotator` from `--gtf`.
 #[allow(clippy::too_many_arguments)]
-fn write_profile_outputs<A: AlleleObsStore>(
+fn stage_non_orf_profile_outputs<A: AlleleObsStore>(
     out_prefix: &Path,
-    sample_name_override: Option<&str>,
     idx: &MmapIndex,
     ann: Option<&MmapAnn>,
     binding: Option<&LannBinding>,
-    orf: Option<&OrfAnnotator>,
     normal_set: Option<&VariantSiteSet>,
     pon_set: Option<&VariantSiteSet>,
     cnv_baseline: Option<&CnvBaseline>,
-    profile: &ProfileResult<A>,
+    profile: &mut ProfileResult<A>,
     var_cfg: &VariantCallConfig,
-) -> Result<(CohortSampleSummary, String)> {
+    eager_release: bool,
+) -> Result<StagedProfileOutputs> {
     if let Some(parent) = out_prefix.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
+
+    let metrics = ProfileQcMetrics::from_profile(profile);
 
     // 1. Write `<prefix>.gene.tpm.tsv.gz`
     let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", out_prefix.display()));
@@ -400,55 +508,92 @@ fn write_profile_outputs<A: AlleleObsStore>(
         w.flush()?;
     }
 
-    // 2. Call, filter & annotate SNVs + indels -> emit `.variants.tsv.gz` & `.variants.vcf.gz`
+    // 2. Fingerprinting / genetic sex inference + compact genotype sidecar (`<prefix>.fp_sites.tsv.gz`)
     let mut eff_var_cfg = var_cfg.clone();
-    let fp_rep_opt = ann.map(|a| fingerprint_sample(idx, a, profile, &FingerprintConfig::default()));
-    if let Some(ref fp) = fp_rep_opt {
+    let (fp_rep_opt, sex_opt) = if let Some(a) = ann {
+        let fp = fingerprint_sample(idx, a, profile, &FingerprintConfig::default());
         eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
-    }
+        (Some(fp), None)
+    } else {
+        (None, Some(infer_genetic_sex(idx, profile, None)))
+    };
 
-    let calls = call_variants(
-        idx,
-        profile,
-        ann,
-        binding,
-        orf,
-        normal_set,
-        pon_set,
-        &eff_var_cfg,
-    );
-    let sample_name = sample_name_override
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| out_prefix.file_name().and_then(|s| s.to_str()))
-        .unwrap_or("SAMPLE");
-    let tsv_path = PathBuf::from(format!("{}.variants.tsv.gz", out_prefix.display()));
-    let vcf_path = PathBuf::from(format!("{}.variants.vcf.gz", out_prefix.display()));
-    write_variants_tsv_gz(&tsv_path, &calls)?;
-    write_variants_vcf_gz(&vcf_path, sample_name, idx, &calls)?;
-
-    // 2a. Compact per-sample genotype sidecar (`<prefix>.fp_sites.tsv.gz`) for scatter/gather `cohort-merge`
     let fp_sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", out_prefix.display()));
     write_fp_sites_tsv_gz(&fp_sites_path, idx, ann, profile, 10)?;
+    if eager_release {
+        profile.fp_counts = Vec::new();
+    }
 
-    let emitted_total = calls.len();
-    let pass_snvs = calls.iter().filter(|c| c.is_pass() && !c.is_indel).count();
-    let pass_indels = calls.iter().filter(|c| c.is_pass() && c.is_indel).count();
+    // 2a. Optional Mycoplasma, Viral, and Cross-Species contamination QC (`<prefix>.microbial.tsv`)
+    let micro_rep_opt = ann.and_then(|a| {
+        if a.microbial_taxa().is_empty() || a.microbial_kmers().is_empty() {
+            None
+        } else {
+            Some(summarize_microbial(a, &profile.microbial, profile.total_reads))
+        }
+    });
+    if let Some(ref mr) = micro_rep_opt {
+        let micro_path = PathBuf::from(format!("{}.microbial.tsv", out_prefix.display()));
+        write_microbial_tsv(&micro_path, mr)?;
+    }
+    let has_micro_rep = micro_rep_opt.is_some();
+    let (myco_status, myco_reads, myco_rpm, myco_unique_kmers, top_myco, viral_hits, cross_species_hits) =
+        if let Some(ref mr) = micro_rep_opt {
+            (
+                mr.mycoplasma_status.to_owned(),
+                mr.mycoplasma_reads,
+                format!("{:.2}", mr.mycoplasma_rpm),
+                mr.mycoplasma_unique_kmers,
+                mr.top_mycoplasma_species.clone(),
+                mr.viral_hits_summary.clone(),
+                mr.cross_species_hits_summary.clone(),
+            )
+        } else {
+            (
+                "NA".to_owned(),
+                0,
+                "NA".to_owned(),
+                0,
+                "NA".to_owned(),
+                "NA".to_owned(),
+                "NA".to_owned(),
+            )
+        };
+    drop(micro_rep_opt);
+    if eager_release {
+        profile.microbial = Default::default();
+    }
 
-    // 2b. Allele-Specific Expression (ASE) -> `.ase.snps.tsv.gz` & `.ase.genes.tsv.gz`
-    let ase_res = call_ase(idx, profile, ann, binding, &AseConfig::default());
-    let ase_snps_path = PathBuf::from(format!("{}.ase.snps.tsv.gz", out_prefix.display()));
-    let ase_genes_path = PathBuf::from(format!("{}.ase.genes.tsv.gz", out_prefix.display()));
-    write_ase_snps_tsv_gz(&ase_snps_path, &ase_res)?;
-    write_ase_genes_tsv_gz(&ase_genes_path, &ase_res)?;
-    let sig_ase_genes = ase_res.genes.iter().filter(|g| g.significant).count();
+    // 2b. Extract fusion candidates before freeing `profile.fusions`
+    let staged_fusions = extract_fusion_candidates(idx, &profile.fusions, &FusionConfig::default());
+    if eager_release {
+        profile.fusions = Default::default();
+    }
 
     // 2c. Single-pass cis-linked splice-altering / ASTS variants -> `.cis_splice.tsv.gz`
     let cis_calls = call_cis_splice_variants(idx, profile, &CisSpliceConfig::default());
     let cis_path = PathBuf::from(format!("{}.cis_splice.tsv.gz", out_prefix.display()));
     write_cis_splice_tsv_gz(&cis_path, &cis_calls)?;
+    let cis_calls_len = cis_calls.len();
     let sig_cis_hits = cis_calls.iter().filter(|c| c.significant).count();
+    drop(cis_calls);
+    if eager_release {
+        profile.cis_alt_jnc = Default::default();
+        profile.jnc_reach = Default::default();
+    }
 
-    // 2d. Joint Log2-TPM + BAF CNV / cnLOH HMM + Focal Amplicon detector
+    // 2d. Allele-Specific Expression (ASE) -> `.ase.snps.tsv.gz` & `.ase.genes.tsv.gz`
+    let ase_res = call_ase(idx, profile, ann, binding, &AseConfig::default());
+    let ase_snps_path = PathBuf::from(format!("{}.ase.snps.tsv.gz", out_prefix.display()));
+    let ase_genes_path = PathBuf::from(format!("{}.ase.genes.tsv.gz", out_prefix.display()));
+    write_ase_snps_tsv_gz(&ase_snps_path, &ase_res)?;
+    write_ase_genes_tsv_gz(&ase_genes_path, &ase_res)?;
+    let ase_null_alt_frac = ase_res.null_alt_frac;
+    let ase_estimated_rho = ase_res.estimated_rho;
+    let ase_snps_len = ase_res.snps.len();
+    let sig_ase_genes = ase_res.genes.iter().filter(|g| g.significant).count();
+
+    // 2e. Joint Log2-TPM + BAF CNV / cnLOH HMM + Focal Amplicon detector
     let cnv_res = call_cnv_and_amplicons(
         idx,
         profile,
@@ -464,52 +609,122 @@ fn write_profile_outputs<A: AlleleObsStore>(
     write_cnv_segments_tsv(&cnv_seg_path, &cnv_res)?;
     write_cnv_arms_tsv(&cnv_arm_path, &cnv_res)?;
     write_cnv_amplicons_tsv(&cnv_amp_path, &cnv_res)?;
+    let cnv_baseline_mode = cnv_res.baseline_mode.as_str();
     let altered_arms = cnv_res
         .arms
         .iter()
         .filter(|a| a.dominant_state != CnvState::Neutral)
         .count();
+    let cnv_arms_len = cnv_res.arms.len();
     let focal_amps = cnv_res.amplicons.len();
-
     let top_amplicon = cnv_res
         .amplicons
         .first()
         .map(|a| format!("{}:{}({:.0}TPM)", a.arm, a.lead_gene, a.lead_tpm))
         .unwrap_or_else(|| "None".to_owned());
+    drop(cnv_res);
+    drop(ase_res);
 
-    // 2e. Optional Mycoplasma, Viral, and Cross-Species contamination QC (`<prefix>.microbial.tsv`)
-    let micro_rep_opt = ann.and_then(|a| {
-        if a.microbial_taxa().is_empty() || a.microbial_kmers().is_empty() {
-            None
-        } else {
-            Some(summarize_microbial(a, &profile.microbial, profile.total_reads))
-        }
-    });
-    if let Some(ref mr) = micro_rep_opt {
-        let micro_path = PathBuf::from(format!("{}.microbial.tsv", out_prefix.display()));
-        write_microbial_tsv(&micro_path, mr)?;
-    }
-    let (myco_status, myco_rpm, top_myco, viral_hits, cross_species_hits) =
-        if let Some(ref mr) = micro_rep_opt {
-            (
-                mr.mycoplasma_status.to_owned(),
-                format!("{:.2}", mr.mycoplasma_rpm),
-                mr.top_mycoplasma_species.clone(),
-                mr.viral_hits_summary.clone(),
-                mr.cross_species_hits_summary.clone(),
-            )
-        } else {
-            (
-                "NA".to_owned(),
-                "NA".to_owned(),
-                "NA".to_owned(),
-                "NA".to_owned(),
-                "NA".to_owned(),
-            )
-        };
+    // 2f. Extract raw SNV/indel/ITD/splice-flank candidates prior to dropping `ProfileResult`
+    let staged_variants = extract_variant_candidates(
+        idx,
+        profile,
+        ann,
+        binding,
+        normal_set,
+        pon_set,
+        &eff_var_cfg,
+    );
 
-    // 2f. Single-pass zero-BAM gene fusion calling (`<prefix>.fusions.tsv`)
-    let fusion_calls = call_fusions(idx, &profile.fusions, orf, &FusionConfig::default());
+    Ok(StagedProfileOutputs {
+        metrics,
+        eff_var_cfg,
+        staged_variants,
+        staged_fusions,
+        fp_rep_opt,
+        sex_opt,
+        ase_null_alt_frac,
+        ase_estimated_rho,
+        ase_snps_len,
+        sig_ase_genes,
+        cis_calls_len,
+        sig_cis_hits,
+        cnv_baseline_mode,
+        altered_arms,
+        cnv_arms_len,
+        focal_amps,
+        top_amplicon,
+        has_micro_rep,
+        myco_status,
+        myco_reads,
+        myco_rpm,
+        myco_unique_kmers,
+        top_myco,
+        viral_hits,
+        cross_species_hits,
+    })
+}
+
+/// Complete ORF annotation for staged variants and fusions, and emit `.variants.*`,
+/// `.fusions.tsv`, `.qc.tsv`, and `.fingerprint.tsv`.
+fn finish_orf_profile_outputs(
+    out_prefix: &Path,
+    sample_name_override: Option<&str>,
+    idx: &MmapIndex,
+    orf: Option<&OrfAnnotator>,
+    staged: StagedProfileOutputs,
+) -> Result<(CohortSampleSummary, String)> {
+    let StagedProfileOutputs {
+        metrics,
+        eff_var_cfg,
+        staged_variants,
+        staged_fusions,
+        fp_rep_opt,
+        sex_opt,
+        ase_null_alt_frac,
+        ase_estimated_rho,
+        ase_snps_len,
+        sig_ase_genes,
+        cis_calls_len,
+        sig_cis_hits,
+        cnv_baseline_mode,
+        altered_arms,
+        cnv_arms_len,
+        focal_amps,
+        top_amplicon,
+        has_micro_rep,
+        myco_status,
+        myco_reads,
+        myco_rpm,
+        myco_unique_kmers,
+        top_myco,
+        viral_hits,
+        cross_species_hits,
+    } = staged;
+
+    let sample_name = sample_name_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| out_prefix.file_name().and_then(|s| s.to_str()))
+        .unwrap_or("SAMPLE");
+
+    // 1. Finalize ORF-annotated variants -> `.variants.tsv.gz` & `.variants.vcf.gz`
+    let calls = finalize_variant_candidates(idx, staged_variants, orf, &eff_var_cfg);
+    let tsv_path = PathBuf::from(format!("{}.variants.tsv.gz", out_prefix.display()));
+    let vcf_path = PathBuf::from(format!("{}.variants.vcf.gz", out_prefix.display()));
+    let (tsv_res, vcf_res) = rayon::join(
+        || write_variants_tsv_gz(&tsv_path, &calls),
+        || write_variants_vcf_gz(&vcf_path, sample_name, idx, &calls),
+    );
+    tsv_res?;
+    vcf_res?;
+
+    let emitted_total = calls.len();
+    let pass_snvs = calls.iter().filter(|c| c.is_pass() && !c.is_indel).count();
+    let pass_indels = calls.iter().filter(|c| c.is_pass() && c.is_indel).count();
+    drop(calls);
+
+    // 2. Finalize ORF-annotated gene fusions -> `<prefix>.fusions.tsv`
+    let fusion_calls = finalize_fusion_candidates(staged_fusions, orf);
     let fusions_path = PathBuf::from(format!("{}.fusions.tsv", out_prefix.display()));
     write_fusions_tsv(&fusions_path, &fusion_calls)?;
     let pass_fusions = fusion_calls.iter().filter(|f| f.is_pass()).count();
@@ -523,6 +738,7 @@ fn write_profile_outputs<A: AlleleObsStore>(
             )
         })
         .unwrap_or_else(|| "None".to_owned());
+    drop(fusion_calls);
 
     // 3. Sex QC + optional Cell-Line Fingerprinting report (`<prefix>.qc.tsv` & `<prefix>.fingerprint.tsv`)
     let qc_path = PathBuf::from(format!("{}.qc.tsv", out_prefix.display()));
@@ -530,13 +746,13 @@ fn write_profile_outputs<A: AlleleObsStore>(
     let summary_row;
     {
         let mut w = BufWriter::new(File::create(&qc_path)?);
-        let mapped_pct = if profile.total_reads > 0 {
-            100.0 * (profile.mapped_reads as f64) / (profile.total_reads as f64)
+        let mapped_pct = if metrics.total_reads > 0 {
+            100.0 * (metrics.mapped_reads as f64) / (metrics.total_reads as f64)
         } else {
             0.0
         };
-        let pass_pct = if profile.total_reads > 0 {
-            100.0 * (profile.variant_pass_reads as f64) / (profile.total_reads as f64)
+        let pass_pct = if metrics.total_reads > 0 {
+            100.0 * (metrics.variant_pass_reads as f64) / (metrics.total_reads as f64)
         } else {
             0.0
         };
@@ -597,35 +813,35 @@ fn write_profile_outputs<A: AlleleObsStore>(
                  Cross_Species_Hits\t{}\n\
                  Elapsed_Secs\t{:.2}",
                 sample_name,
-                profile.total_reads,
-                profile.mapped_reads,
+                metrics.total_reads,
+                metrics.mapped_reads,
                 mapped_pct,
-                profile.variant_pass_reads,
+                metrics.variant_pass_reads,
                 pass_pct,
-                profile.paralog_filtered_reads,
-                profile.decoy_filtered_reads,
-                profile.overlapping_gene_tie_reads,
-                profile.resolved_strand_mode.short_code(),
-                profile.mean_read_len,
-                profile
+                metrics.paralog_filtered_reads,
+                metrics.decoy_filtered_reads,
+                metrics.overlapping_gene_tie_reads,
+                metrics.resolved_strand_mode.short_code(),
+                metrics.mean_read_len,
+                metrics
                     .mean_frag_len
                     .map(|v| format!("{v:.1}"))
                     .unwrap_or_else(|| "NA".to_owned()),
-                profile.depths.allocated_genes,
+                metrics.allocated_depth_genes,
                 emitted_total,
                 pass_snvs,
                 pass_indels,
                 pass_fusions,
                 top_fusion,
-                ase_res.null_alt_frac,
-                ase_res.estimated_rho,
-                ase_res.snps.len(),
+                ase_null_alt_frac,
+                ase_estimated_rho,
+                ase_snps_len,
                 sig_ase_genes,
-                cis_calls.len(),
+                cis_calls_len,
                 sig_cis_hits,
-                cnv_res.baseline_mode.as_str(),
+                cnv_baseline_mode,
                 altered_arms,
-                cnv_res.arms.len(),
+                cnv_arms_len,
                 focal_amps,
                 top_amplicon,
                 fp_rep.sex_qc.inferred_sex,
@@ -642,13 +858,13 @@ fn write_profile_outputs<A: AlleleObsStore>(
                 mix_str,
                 fp_rep.ref_free_contam.estimated_alpha,
                 myco_status,
-                micro_rep_opt.as_ref().map(|m| m.mycoplasma_reads).unwrap_or(0),
+                myco_reads,
                 myco_rpm,
-                micro_rep_opt.as_ref().map(|m| m.mycoplasma_unique_kmers).unwrap_or(0),
+                myco_unique_kmers,
                 top_myco,
                 viral_hits,
                 cross_species_hits,
-                profile.elapsed_secs,
+                metrics.elapsed_secs,
             )?;
 
             let fp_path = PathBuf::from(format!("{}.fingerprint.tsv", out_prefix.display()));
@@ -679,10 +895,10 @@ fn write_profile_outputs<A: AlleleObsStore>(
 
             summary_row = CohortSampleSummary {
                 sample: sample_name.to_owned(),
-                total_reads: profile.total_reads,
+                total_reads: metrics.total_reads,
                 mapped_pct,
                 variant_pass_pct: pass_pct,
-                strand: profile.resolved_strand_mode.short_code().to_owned(),
+                strand: metrics.resolved_strand_mode.short_code().to_owned(),
                 inferred_sex: fp_rep.sex_qc.inferred_sex.to_owned(),
                 fp_status: fp_rep.status.as_str().to_owned(),
                 fp_top_match: top_name.to_owned(),
@@ -703,10 +919,10 @@ fn write_profile_outputs<A: AlleleObsStore>(
                 altered_cnv_arms: altered_arms,
                 focal_amplicons: focal_amps,
                 top_amplicon,
-                elapsed_secs: profile.elapsed_secs,
+                elapsed_secs: metrics.elapsed_secs,
             };
 
-            let micro_tag = if micro_rep_opt.is_some() {
+            let micro_tag = if has_micro_rep {
                 format!(
                     " myco={}({}RPM) virus={} xspec={}",
                     myco_status, myco_rpm, viral_hits, cross_species_hits
@@ -731,7 +947,7 @@ fn write_profile_outputs<A: AlleleObsStore>(
                 focal_amps,
             );
         } else {
-            let sex = infer_genetic_sex(idx, profile, None);
+            let sex = sex_opt.expect("sex_opt populated when ann is None");
             writeln!(
                 w,
                 "Metric\tValue\n\
@@ -758,35 +974,35 @@ fn write_profile_outputs<A: AlleleObsStore>(
                  ChrX_Het_Rate\t{:.4} ({}/{})\n\
                  Elapsed_Secs\t{:.2}",
                 sample_name,
-                profile.total_reads,
-                profile.mapped_reads,
+                metrics.total_reads,
+                metrics.mapped_reads,
                 mapped_pct,
-                profile.variant_pass_reads,
+                metrics.variant_pass_reads,
                 pass_pct,
-                profile.paralog_filtered_reads,
-                profile.decoy_filtered_reads,
-                profile.overlapping_gene_tie_reads,
-                profile.resolved_strand_mode.short_code(),
-                profile.mean_read_len,
-                profile
+                metrics.paralog_filtered_reads,
+                metrics.decoy_filtered_reads,
+                metrics.overlapping_gene_tie_reads,
+                metrics.resolved_strand_mode.short_code(),
+                metrics.mean_read_len,
+                metrics
                     .mean_frag_len
                     .map(|v| format!("{v:.1}"))
                     .unwrap_or_else(|| "NA".to_owned()),
-                profile.depths.allocated_genes,
+                metrics.allocated_depth_genes,
                 emitted_total,
                 pass_snvs,
                 pass_indels,
                 pass_fusions,
                 top_fusion,
-                ase_res.null_alt_frac,
-                ase_res.estimated_rho,
-                ase_res.snps.len(),
+                ase_null_alt_frac,
+                ase_estimated_rho,
+                ase_snps_len,
                 sig_ase_genes,
-                cis_calls.len(),
+                cis_calls_len,
                 sig_cis_hits,
-                cnv_res.baseline_mode.as_str(),
+                cnv_baseline_mode,
                 altered_arms,
-                cnv_res.arms.len(),
+                cnv_arms_len,
                 focal_amps,
                 top_amplicon,
                 sex.inferred_sex,
@@ -795,14 +1011,14 @@ fn write_profile_outputs<A: AlleleObsStore>(
                 sex.chrx_het_rate,
                 sex.chrx_het_snps,
                 sex.chrx_covered_snps,
-                profile.elapsed_secs,
+                metrics.elapsed_secs,
             )?;
             summary_row = CohortSampleSummary {
                 sample: sample_name.to_owned(),
-                total_reads: profile.total_reads,
+                total_reads: metrics.total_reads,
                 mapped_pct,
                 variant_pass_pct: pass_pct,
-                strand: profile.resolved_strand_mode.short_code().to_owned(),
+                strand: metrics.resolved_strand_mode.short_code().to_owned(),
                 inferred_sex: sex.inferred_sex.to_owned(),
                 fp_status: "NoDB".to_owned(),
                 fp_top_match: "NA".to_owned(),
@@ -823,7 +1039,7 @@ fn write_profile_outputs<A: AlleleObsStore>(
                 altered_cnv_arms: altered_arms,
                 focal_amplicons: focal_amps,
                 top_amplicon,
-                elapsed_secs: profile.elapsed_secs,
+                elapsed_secs: metrics.elapsed_secs,
             };
             summary_line = format!(
                 "sex={} (chrY={:.1} XIST={:.1} chrX_het={:.2}) pass_snvs={} pass_indels={} fusions={} ase_genes={} cis_asts={} cnv_arms={} amps={}",
@@ -844,6 +1060,35 @@ fn write_profile_outputs<A: AlleleObsStore>(
     }
 
     Ok((summary_row, summary_line))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_profile_outputs<A: AlleleObsStore>(
+    out_prefix: &Path,
+    sample_name_override: Option<&str>,
+    idx: &MmapIndex,
+    ann: Option<&MmapAnn>,
+    binding: Option<&LannBinding>,
+    orf: Option<&OrfAnnotator>,
+    normal_set: Option<&VariantSiteSet>,
+    pon_set: Option<&VariantSiteSet>,
+    cnv_baseline: Option<&CnvBaseline>,
+    profile: &mut ProfileResult<A>,
+    var_cfg: &VariantCallConfig,
+) -> Result<(CohortSampleSummary, String)> {
+    let staged = stage_non_orf_profile_outputs(
+        out_prefix,
+        idx,
+        ann,
+        binding,
+        normal_set,
+        pon_set,
+        cnv_baseline,
+        profile,
+        var_cfg,
+        false,
+    )?;
+    finish_orf_profile_outputs(out_prefix, sample_name_override, idx, orf, staged)
 }
 
 fn write_cohort_summary_tsv(path: &Path, summaries: &[CohortSampleSummary]) -> Result<()> {
@@ -1291,6 +1536,18 @@ fn run(cli: Cli) -> Result<()> {
                     "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
                 ))
             })?;
+            if let Some(ref gp) = gtf {
+                verify_readable_file(gp)?;
+            }
+            if let Some(ref np) = normal {
+                verify_readable_file(np)?;
+            }
+            if let Some(ref pp) = pon {
+                verify_readable_file(pp)?;
+            }
+            if let Some(ref bp) = cnv_baseline {
+                verify_readable_file(bp)?;
+            }
             let idx = MmapIndex::open(&index)?;
             let decoy_mask = DecoyNodeMask::build(&idx);
             let (ann_opt, binding_opt, tracked) = if let Some(ref db_path) = db {
@@ -1301,11 +1558,31 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 (None, None, TrackedSiteIndex::empty())
             };
-            let orf_opt = if let Some(ref gp) = gtf {
-                Some(OrfAnnotator::from_gtf(gp, &idx)?)
-            } else {
-                None
+
+            let mut cfg = ProfileConfig {
+                r1,
+                r2,
+                interleaved,
+                min_bq,
+                paralog_margin,
+                decoy_margin,
+                ..ProfileConfig::default()
             };
+            cfg.align.strand_mode = strand_mode;
+
+            let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
+            let mut profile = run_single_pass_profile_compact(
+                &idx,
+                &decoy_mask,
+                &tracked,
+                Some(&microbial_screen),
+                &cfg,
+            )?;
+            // Streaming-only pre-pass indices are never read in post-pass; drop immediately.
+            drop(microbial_screen);
+            drop(tracked);
+            drop(decoy_mask);
+
             let normal_opt = if let Some(ref np) = normal {
                 Some(VariantSiteSet::load(np)?)
             } else {
@@ -1321,55 +1598,57 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 None
             };
-
-            let mut cfg = ProfileConfig {
-                r1,
-                r2,
-                interleaved,
-                min_bq,
-                paralog_margin,
-                decoy_margin,
-                ..ProfileConfig::default()
-            };
-            cfg.align.strand_mode = strand_mode;
-
-            let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
-            let profile = run_single_pass_profile_compact(
-                &idx,
-                &decoy_mask,
-                &tracked,
-                Some(&microbial_screen),
-                &cfg,
-            )?;
             let var_cfg = VariantCallConfig {
                 min_dp,
                 min_alt,
                 min_vaf,
                 ..VariantCallConfig::default()
             };
-            let (_, summary) = write_profile_outputs(
+            let staged = stage_non_orf_profile_outputs(
                 &out,
-                sample_name.as_deref(),
                 &idx,
                 ann_opt.as_ref(),
                 binding_opt.as_ref(),
-                orf_opt.as_ref(),
                 normal_opt.as_ref(),
                 pon_opt.as_ref(),
                 cnv_base_opt.as_ref(),
-                &profile,
+                &mut profile,
                 &var_cfg,
+                true,
             )?;
+            let metrics = staged.metrics;
+            // Release all remaining ProfileResult maps, depth arrays, and .lann tables
+            // before parsing `--gtf` into OrfAnnotator.
+            drop_profile_parallel(profile);
+            drop(normal_opt);
+            drop(pon_opt);
+            drop(cnv_base_opt);
+            drop(binding_opt);
+            drop(ann_opt);
+
+            let orf_opt = if let Some(ref gp) = gtf {
+                Some(OrfAnnotator::from_gtf(gp, &idx)?)
+            } else {
+                None
+            };
+            let (_, summary) = finish_orf_profile_outputs(
+                &out,
+                sample_name.as_deref(),
+                &idx,
+                orf_opt.as_ref(),
+                staged,
+            )?;
+            drop(orf_opt);
             println!(
                 "Loris profile done in {:.2}s | reads={} mapped={:.1}% variant_pass={:.1}% (paralog_drop={} decoy_drop={} overlap_ties={}) strand={} | {}",
-                profile.elapsed_secs,
-                profile.total_reads,
-                100.0 * (profile.mapped_reads as f64) / (profile.total_reads.max(1) as f64),
-                100.0 * (profile.variant_pass_reads as f64) / (profile.total_reads.max(1) as f64),
-                profile.paralog_filtered_reads,
-                profile.decoy_filtered_reads,
-                profile.overlapping_gene_tie_reads,
-                profile.resolved_strand_mode.short_code(),
+                metrics.elapsed_secs,
+                metrics.total_reads,
+                100.0 * (metrics.mapped_reads as f64) / (metrics.total_reads.max(1) as f64),
+                100.0 * (metrics.variant_pass_reads as f64) / (metrics.total_reads.max(1) as f64),
+                metrics.paralog_filtered_reads,
+                metrics.decoy_filtered_reads,
+                metrics.overlapping_gene_tie_reads,
+                metrics.resolved_strand_mode.short_code(),
                 summary,
             );
         }
@@ -1446,7 +1725,7 @@ fn run(cli: Cli) -> Result<()> {
                     ..ProfileConfig::default()
                 };
                 cfg.align.strand_mode = strand_mode;
-                let profile = run_single_pass_profile_compact(
+                let mut profile = run_single_pass_profile_compact(
                     &idx,
                     &decoy_mask,
                     &tracked,
@@ -1464,7 +1743,7 @@ fn run(cli: Cli) -> Result<()> {
                     None,
                     None,
                     cnv_base_opt.as_ref(),
-                    &profile,
+                    &mut profile,
                     &VariantCallConfig::default(),
                 )?;
                 cohort_summaries.push(srow);
@@ -1636,6 +1915,12 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
 
+            if let Some(ref gp) = gtf {
+                verify_readable_file(gp)?;
+            }
+            if let Some(ref pp) = pon {
+                verify_readable_file(pp)?;
+            }
             let idx = MmapIndex::open(&index)?;
             let decoy_mask = DecoyNodeMask::build(&idx);
             let (ann_opt, binding_opt, tracked) = if let Some(ref db_path) = db {
@@ -1645,16 +1930,6 @@ fn run(cli: Cli) -> Result<()> {
                 (Some(ann), Some(binding), tr)
             } else {
                 (None, None, TrackedSiteIndex::empty())
-            };
-            let orf_opt = if let Some(ref gp) = gtf {
-                Some(OrfAnnotator::from_gtf(gp, &idx)?)
-            } else {
-                None
-            };
-            let pon_opt = if let Some(ref pp) = pon {
-                Some(VariantSiteSet::load(pp)?)
-            } else {
-                None
             };
             let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
 
@@ -1691,6 +1966,20 @@ fn run(cli: Cli) -> Result<()> {
                 Some(&microbial_screen),
                 &case_cfg,
             )?;
+            drop(microbial_screen);
+            drop(tracked);
+            drop(decoy_mask);
+
+            let orf_opt = if let Some(ref gp) = gtf {
+                Some(OrfAnnotator::from_gtf(gp, &idx)?)
+            } else {
+                None
+            };
+            let pon_opt = if let Some(ref pp) = pon {
+                Some(VariantSiteSet::load(pp)?)
+            } else {
+                None
+            };
 
             let mut cmp_cfg = CompareConfig::default();
             cmp_cfg.var_cfg.min_dp = min_dp;
