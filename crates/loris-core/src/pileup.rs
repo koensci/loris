@@ -41,7 +41,7 @@ use crate::rescue::{
     record_seeded_unmapped_clip, ClipBreakKey, ClipCluster, MAX_RESCUE_CLIP_LEN,
     MIN_RESCUE_CLIP_LEN,
 };
-use langur_core::align::seed::GeneAnchor;
+use langur_core::align::seed::{collect_seeds_from_mins_pair, GeneAnchor};
 use langur_core::align::{
     align_paired_reads, align_single_read, AlignConfig, AlignScratch,
     PairedAlignOutcome, PairedAlignment, ReadAlignment, SingleAlignOutcome, StrandMode,
@@ -4147,34 +4147,72 @@ fn process_paired_chunk(
                 ws.acc.decoy_filtered_reads += 1;
             }
             VariantFilterOutcome::Unmapped => {
-                rescue_unmapped_pair_indels(
-                    idx,
-                    decoy_mask,
-                    &ws.scratch,
-                    s1,
-                    q1,
-                    s2,
-                    q2,
-                    align_cfg,
-                    cfg.min_bq,
-                    &mut ws.acc,
-                    &mut ws.chunk_clips,
-                    &mut ws.indel_scratch,
-                    &mut ws.buf_a,
-                    &mut ws.buf_b,
-                );
-                screen_unmapped_pair_for_fusions(
-                    idx,
-                    decoy_mask,
-                    &mut ws.scratch,
-                    s1,
-                    s2,
-                    align_cfg,
-                    cfg.paralog_margin,
-                    cfg.decoy_margin,
-                    &mut ws.buf_a,
-                    &mut ws.acc.fusions,
-                );
+                // Starting in `langur-core 1.6.1`, `align_paired_reads` intersects Pass-1 R1∩R2
+                // before Pass-2 anchor building, so `gene_candidates` on discordant/fusion/unmapped
+                // pairs omits non-intersecting partner genes (spanning pairs and split-fusion reads).
+                // Repopulate independent per-mate top-K candidates from the already-extracted `mins`
+                // so both `rescue_unmapped_pair_indels` and `screen_unmapped_pair_for_fusions` see
+                // complete per-mate candidates identically across `langur-core` 1.6.0 and 1.6.1+.
+                let k = idx.header().minimizer_k as usize;
+                if s1.len() >= 12 && s2.len() >= 12 && (s1.len() >= k || s2.len() >= k) {
+                    let (r1_s, r1_a, r2_s, r2_a) = match align_cfg.strand_mode {
+                        StrandMode::ForwardFR => {
+                            if align_cfg.pair_is_rc {
+                                (true, false, false, true)
+                            } else {
+                                (true, false, true, false)
+                            }
+                        }
+                        StrandMode::ReverseRF => {
+                            if align_cfg.pair_is_rc {
+                                (false, true, true, false)
+                            } else {
+                                (false, true, false, true)
+                            }
+                        }
+                        StrandMode::Unstranded | StrandMode::Auto => (true, true, true, true),
+                    };
+                    collect_seeds_from_mins_pair(
+                        idx,
+                        s1.len() as u32,
+                        r1_s,
+                        r1_a,
+                        s2.len() as u32,
+                        r2_s,
+                        r2_a,
+                        align_cfg.max_gene_candidates,
+                        &mut ws.scratch.seed,
+                        &mut ws.scratch.seed_r2,
+                    );
+                    rescue_unmapped_pair_indels(
+                        idx,
+                        decoy_mask,
+                        &ws.scratch,
+                        s1,
+                        q1,
+                        s2,
+                        q2,
+                        align_cfg,
+                        cfg.min_bq,
+                        &mut ws.acc,
+                        &mut ws.chunk_clips,
+                        &mut ws.indel_scratch,
+                        &mut ws.buf_a,
+                        &mut ws.buf_b,
+                    );
+                    screen_unmapped_pair_for_fusions(
+                        idx,
+                        decoy_mask,
+                        &mut ws.scratch,
+                        s1,
+                        s2,
+                        align_cfg,
+                        cfg.paralog_margin,
+                        cfg.decoy_margin,
+                        &mut ws.buf_a,
+                        &mut ws.acc.fusions,
+                    );
+                }
                 if let Some(ms) = microbial {
                     if !ms.is_empty() {
                         ms.classify_pair(s1, s2, &mut ws.acc.microbial);
