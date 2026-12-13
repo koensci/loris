@@ -16,7 +16,9 @@ use std::ops::Deref;
 /// (e.g., 15–24 bp *EGFR* ex19del `E746_A750del` / `S752_I759del` and 3–18 bp ex20ins).
 pub const INDEL_HALF_BAND: usize = 40;
 const INDEL_BW: usize = 2 * INDEL_HALF_BAND + 1; // 81
+const INDEL_E_LEN: usize = INDEL_BW - 1; // 80 (10 x 8-lane i16 NEON vectors)
 const INDEL_NEG_INF: i32 = -1_000_000_000;
+const INDEL_NEG_INF_I16: i16 = -24_000;
 /// Wide X-drop threshold (`100`) so a 24 bp deletion (affine cost `-29`) or 36 bp indel (`-41`)
 /// never terminates early.
 pub const INDEL_X_DROP: i32 = 100;
@@ -491,15 +493,33 @@ fn push_op(ops: &mut Vec<CigarOp>, op: CigarOp) {
     ops.push(op);
 }
 
-/// Pure-Rust banded affine-gap Gotoh global-query / free-end-reference aligner (`HALF_BAND = 40`,
-/// `BW = 81`, `X_DROP = 100`) aligning `query` against `reference` starting near expected diagonal
-/// `ref_start_est = 0` (i.e., `query[0]` starts within `±INDEL_HALF_BAND` of `reference[0]`).
-///
-/// Specifically allows free leading reference skip (`j0 in 0..=INDEL_HALF_BAND`) so the caller
-/// only needs an approximate start coordinate within `±40 bp`!
-///
-/// Returns `(score, ref_start_used, ops)` or `None` if no valid alignment beats `min_score`.
-pub fn banded_gotoh_align(
+/// Returns `true` iff every DP score and affine prefix-max intermediate is provably bounded
+/// within `[-10_000, +10_000]` (leaving >13,000 headroom above `INDEL_NEG_INF_I16`) and
+/// `gap_extend >= gap_open` so the horizontal `E` recurrence decouples exactly from `H`.
+#[inline]
+fn indel_fits_i16(qlen: usize, rlen: usize, cfg: &AlignConfig) -> bool {
+    if cfg.match_score < 0
+        || cfg.mismatch_penalty > 0
+        || cfg.ambig_score > 0
+        || cfg.gap_open > 0
+        || cfg.gap_extend > 0
+        || cfg.gap_extend < cfg.gap_open
+        || -cfg.gap_extend > 150
+    {
+        return false;
+    }
+    let max_mag = cfg
+        .match_score
+        .max(-cfg.mismatch_penalty)
+        .max(-cfg.ambig_score)
+        .max(-cfg.gap_open)
+        .max(-cfg.gap_extend);
+    max_mag <= 250 && ((qlen + rlen + 100) as i64) * (max_mag as i64) <= 10_000
+}
+
+/// Exact scalar `i32` fallback for `banded_gotoh_align` (used only when scores or lengths
+/// exceed the provable `i16` safety envelope).
+fn banded_gotoh_align_i32(
     query: &[u8],
     reference: &[u8],
     cfg: &AlignConfig,
@@ -644,8 +664,16 @@ pub fn banded_gotoh_align(
     if best_end_score < min_score || best_end_j == 0 {
         return None;
     }
+    Some(banded_gotoh_traceback(dp_trace, qlen, best_end_score, best_end_j))
+}
 
-    // Traceback from (qlen, best_end_j) back to i == 0
+#[inline]
+fn banded_gotoh_traceback(
+    dp_trace: &[u8],
+    qlen: usize,
+    best_end_score: i32,
+    best_end_j: usize,
+) -> (i32, usize, Vec<CigarOp>) {
     let mut ops_rev: Vec<CigarOp> = Vec::with_capacity(16);
     let mut ci = qlen;
     let mut cj = best_end_j;
@@ -680,7 +708,317 @@ pub fn banded_gotoh_align(
         }
     }
     ops_rev.reverse();
-    Some((best_end_score, cj, ops_rev))
+    (best_end_score, cj, ops_rev)
+}
+
+/// SIMD-friendly `i16` banded Gotoh affine-gap DP (`BW = 81`, `const HAS_N: bool`).
+///
+/// Key properties (bitwise identical to `banded_gotoh_align_i32`):
+/// - Contiguous `[i16; 81]` outer-loop `h`/`f` arrays with in-place `f[k]` update (`f[80] = NEG_INF`).
+/// - Inline Kogge-Stone horizontal `E` affine prefix-max (shifts `1, 2, 4, 8, 16, 32, 64`) using
+///   `saturating_add` and self-padded leading lanes (no `-31_000` constants).
+/// - `h[k + 1]` updated before direct `trace_row` bit-packing, decoupling the loop-carried
+///   `h -> df -> E -> h` critical path from traceback and removing intermediate `tb_out` copies.
+/// - Exact `diag > E > F` tie-breaking via `-1`/`0` `i16` mask: `e_wins = e_sc > d_sc + df_m`.
+fn banded_gotoh_align_i16<const HAS_N: bool>(
+    query: &[u8],
+    reference: &[u8],
+    cfg: &AlignConfig,
+    min_score: i32,
+    dp_trace: &mut Vec<u8>,
+) -> Option<(i32, usize, Vec<CigarOp>)> {
+    let qlen = query.len();
+    let rlen = reference.len();
+
+    let match_sc = cfg.match_score as i16;
+    let mm_pen = cfg.mismatch_penalty as i16;
+    let ambig_sc = cfg.ambig_score as i16;
+    let gap_open = cfg.gap_open as i16;
+    let gap_ext = cfg.gap_extend as i16;
+    let g1 = gap_ext;
+    let g2 = gap_ext * 2;
+    let g4 = gap_ext * 4;
+    let g8 = gap_ext * 8;
+    let g16 = gap_ext * 16;
+    let g32 = gap_ext * 32;
+    let g64 = gap_ext * 64;
+
+    let needed = (qlen + 1) * INDEL_BW;
+    if dp_trace.len() < needed {
+        dp_trace.resize(needed, 0);
+    }
+
+    // Hoisted contiguous outer-loop arrays (no per-row realloc/zeroing; keeps LLVM SIMD intact).
+    // `e_a` and `e_b` carry 4 leading self-padding lanes (`data` at `4..84`) so Kogge-Stone
+    // shifts 1, 2, 4 read contiguous shifted slices with zero `_memcpy` calls per row.
+    let mut h = [INDEL_NEG_INF_I16; INDEL_BW];
+    let mut f = [INDEL_NEG_INF_I16; INDEL_BW];
+    let mut df = [INDEL_NEG_INF_I16; INDEL_BW];
+    let mut df_m = [0i16; INDEL_BW];
+    let mut f_ext = [0u8; INDEL_BW];
+    let mut a = [INDEL_NEG_INF_I16; INDEL_E_LEN];
+    let mut e_a = [INDEL_NEG_INF_I16; INDEL_E_LEN + 4];
+    let mut e_b = [INDEL_NEG_INF_I16; INDEL_E_LEN + 4];
+
+    // Row 0: free leading reference offset across `j in 0..=min(rlen, INDEL_HALF_BAND)`.
+    let j0_hi = rlen.min(INDEL_HALF_BAND);
+    for j in 0..=j0_hi {
+        let off = INDEL_HALF_BAND + j;
+        h[off] = 0;
+        dp_trace[off] = 0;
+    }
+
+    // Stack-padded leading/trailing reference windows so every row reads a fixed `&[u8; 81]`
+    // slice with zero per-row copies or variable-length loops.
+    let mut r_top = [0u8; INDEL_HALF_BAND + INDEL_BW]; // 121 bytes
+    let top_copy = rlen.min(INDEL_E_LEN);
+    r_top[INDEL_HALF_BAND..INDEL_HALF_BAND + top_copy].copy_from_slice(&reference[..top_copy]);
+
+    let mut r_bot = [0u8; INDEL_E_LEN + INDEL_BW]; // 161 bytes
+    let bot_r_start = rlen.saturating_sub(INDEL_E_LEN);
+    let bot_copy = rlen - bot_r_start;
+    r_bot[..bot_copy].copy_from_slice(&reference[bot_r_start..rlen]);
+
+    let mut best_end_score = INDEL_NEG_INF;
+    let mut best_end_j = 0usize;
+    let mut global_peak = 0i32;
+
+    let mut trace_rows = dp_trace[INDEL_BW..needed].chunks_exact_mut(INDEL_BW);
+
+    for (i0, &qb) in query.iter().enumerate() {
+        let i = i0 + 1;
+        let trace_row = trace_rows.next().unwrap();
+        let j_lo = i.saturating_sub(INDEL_HALF_BAND);
+        let j_hi = (i + INDEL_HALF_BAND).min(rlen);
+        if j_lo > j_hi {
+            return None;
+        }
+        let off_lo = (j_lo + INDEL_HALF_BAND) - i;
+        let off_hi = (j_hi + INDEL_HALF_BAND) - i;
+        let is_full = i > INDEL_HALF_BAND && i + INDEL_HALF_BAND <= rlen;
+
+        let r_row: &[u8; INDEL_BW] = if is_full {
+            reference[j_lo - 1..j_lo - 1 + INDEL_BW].try_into().unwrap()
+        } else if i <= INDEL_HALF_BAND {
+            r_top[i - 1..i - 1 + INDEL_BW].try_into().unwrap()
+        } else {
+            let shift = (j_lo - 1) - bot_r_start;
+            r_bot[shift..shift + INDEL_BW].try_into().unwrap()
+        };
+
+        // Pass 1: vectorizable diagonal + in-place vertical F recurrence across all 81 lanes.
+        // Reading `f[k + 1]` and writing `f[k]` in ascending `k` order is safe in-place with
+        // `f[80]` pinned to `INDEL_NEG_INF_I16`.
+        if HAS_N && qb == b'N' {
+            for k in 0..INDEL_E_LEN {
+                let diag = h[k].saturating_add(ambig_sc);
+                let open_f = h[k + 1].saturating_add(gap_open);
+                let ext_f = f[k + 1].saturating_add(gap_ext);
+                let f_sc = ext_f.max(open_f);
+                f[k] = f_sc;
+                df[k] = diag.max(f_sc);
+                df_m[k] = -((f_sc > diag) as i16);
+                f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
+            }
+            df[INDEL_E_LEN] = h[INDEL_E_LEN].saturating_add(ambig_sc);
+            f[INDEL_E_LEN] = INDEL_NEG_INF_I16;
+            df_m[INDEL_E_LEN] = 0;
+            f_ext[INDEL_E_LEN] = 0;
+        } else {
+            for k in 0..INDEL_E_LEN {
+                let rb = r_row[k];
+                let mut sub = if rb == qb { match_sc } else { mm_pen };
+                if HAS_N && rb == b'N' {
+                    sub = ambig_sc;
+                }
+                let diag = h[k].saturating_add(sub);
+                let open_f = h[k + 1].saturating_add(gap_open);
+                let ext_f = f[k + 1].saturating_add(gap_ext);
+                let f_sc = ext_f.max(open_f);
+                f[k] = f_sc;
+                df[k] = diag.max(f_sc);
+                df_m[k] = -((f_sc > diag) as i16);
+                f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
+            }
+            let rb_last = r_row[INDEL_E_LEN];
+            let mut sub_last = if rb_last == qb { match_sc } else { mm_pen };
+            if HAS_N && rb_last == b'N' {
+                sub_last = ambig_sc;
+            }
+            df[INDEL_E_LEN] = h[INDEL_E_LEN].saturating_add(sub_last);
+            f[INDEL_E_LEN] = INDEL_NEG_INF_I16;
+            df_m[INDEL_E_LEN] = 0;
+            f_ext[INDEL_E_LEN] = 0;
+        }
+
+        // Top-edge left boundary (`j == 0`): seed `df[off_lo] = f[off_lo] = f0` and mask `< off_lo`.
+        if !is_full && j_lo == 0 {
+            let f0 = gap_open + ((i - 1) as i16) * gap_ext;
+            for k in 0..off_lo {
+                df[k] = INDEL_NEG_INF_I16;
+                f[k] = INDEL_NEG_INF_I16;
+            }
+            df[off_lo] = f0;
+            f[off_lo] = f0;
+        }
+
+        // Pass 2: inline zero-copy Kogge-Stone horizontal E affine prefix-max
+        // (shifts 1, 2, 4, 8, 16, 32, 64) using 4 leading self-padded lanes in `e_a`/`e_b`
+        // so LLVM emits pure 8-lane NEON sqadd/smax with zero `_memcpy` calls per row.
+        for k in 0..INDEL_E_LEN {
+            let v = df[k].saturating_add(gap_open);
+            a[k] = v;
+            e_a[4 + k] = v;
+        }
+
+        // Shift 1 (self-pad lane 3 with lane 4)
+        e_a[3] = e_a[4];
+        for k in 0..INDEL_E_LEN {
+            e_b[4 + k] = e_a[4 + k].max(e_a[3 + k].saturating_add(g1));
+        }
+
+        // Shift 2 (self-pad lanes 2..4 with lanes 4..6)
+        e_b[2] = e_b[4];
+        e_b[3] = e_b[5];
+        for k in 0..INDEL_E_LEN {
+            e_a[4 + k] = e_b[4 + k].max(e_b[2 + k].saturating_add(g2));
+        }
+
+        // Shift 4 (self-pad lanes 0..4 with lanes 4..8)
+        e_a[0] = e_a[4];
+        e_a[1] = e_a[5];
+        e_a[2] = e_a[6];
+        e_a[3] = e_a[7];
+        for k in 0..INDEL_E_LEN {
+            e_b[4 + k] = e_a[4 + k].max(e_a[k].saturating_add(g4));
+        }
+
+        // Shifts 8, 16, 32 (exact multiples of 8-lane NEON vectors)
+        e_a[4..12].copy_from_slice(&e_b[4..12]);
+        for k in 8..INDEL_E_LEN {
+            e_a[4 + k] = e_b[4 + k].max(e_b[k - 4].saturating_add(g8));
+        }
+
+        e_b[4..20].copy_from_slice(&e_a[4..20]);
+        for k in 16..INDEL_E_LEN {
+            e_b[4 + k] = e_a[4 + k].max(e_a[k - 12].saturating_add(g16));
+        }
+
+        e_a[4..36].copy_from_slice(&e_b[4..36]);
+        for k in 32..INDEL_E_LEN {
+            e_a[4 + k] = e_b[4 + k].max(e_b[k - 28].saturating_add(g32));
+        }
+
+        // Shift 64 in-place (`64..80` is disjoint from `0..16` -> zero copy of 0..64!)
+        for k in 64..INDEL_E_LEN {
+            e_a[4 + k] = e_a[4 + k].max(e_a[k - 60].saturating_add(g64));
+        }
+        // `e_a[3]` acts as `e_prev[0] = NEG_INF`; `e_a[4 + k]` is `E[1 + k]` for `k in 0..80`.
+        e_a[3] = INDEL_NEG_INF_I16;
+
+        // Pass 3a: update `h` BEFORE traceback packing so loop-carried `h -> df -> E -> h`
+        // runs off the traceback critical path (no redundant `h[..off_lo].fill` needed).
+        h[0] = df[0];
+        for k in 0..INDEL_E_LEN {
+            h[k + 1] = df[k + 1].max(e_a[4 + k]);
+        }
+
+        // Pass 3b: pack `u8` traceback directly into `trace_row` (no intermediate `tb_out` copy).
+        // Exact tie-breaking `diag > E > F` via `df_m` (`0` for diag, `-1` for F):
+        // `e_wins` iff `e_sc > d_sc + df_m`.
+        trace_row[0] = (if df_m[0] != 0 { 2u8 } else { 0u8 }) | f_ext[0];
+        for k in 0..INDEL_E_LEN {
+            let e_sc = e_a[4 + k];
+            let d_sc = df[k + 1];
+            let m = df_m[k + 1];
+            let e_wins = e_sc > d_sc.saturating_add(m);
+            let e_is_ext = e_a[3 + k].saturating_add(gap_ext) >= a[k];
+            let h_src = if e_wins {
+                1u8
+            } else if m != 0 {
+                2u8
+            } else {
+                0u8
+            };
+            trace_row[k + 1] = h_src | (if e_is_ext { 4u8 } else { 0u8 }) | f_ext[k + 1];
+        }
+        if !is_full && j_lo == 0 {
+            trace_row[off_lo] = 2 | if i > 1 { 8 } else { 0 };
+        }
+
+        // Separate vectorizable `row_max` reduction (kept unfused from `h[k + 1]` update).
+        let row_max = if is_full {
+            let mut m = h[0];
+            for &hv in &h[1..] {
+                m = m.max(hv);
+            }
+            m as i32
+        } else {
+            let mut m = INDEL_NEG_INF_I16;
+            for &hv in &h[off_lo..=off_hi] {
+                m = m.max(hv);
+            }
+            m as i32
+        };
+
+        if row_max > global_peak {
+            global_peak = row_max;
+        }
+        if row_max < global_peak - INDEL_X_DROP {
+            return None;
+        }
+        let rem_max = ((qlen - i) as i32) * (match_sc as i32);
+        if row_max + rem_max < min_score {
+            return None;
+        }
+
+        if i == qlen {
+            for (rel, &hv) in h[off_lo..=off_hi].iter().enumerate() {
+                let hv32 = hv as i32;
+                if hv32 > best_end_score {
+                    best_end_score = hv32;
+                    best_end_j = (off_lo + rel) + qlen - INDEL_HALF_BAND;
+                }
+            }
+        }
+    }
+
+    if best_end_score < min_score || best_end_j == 0 {
+        return None;
+    }
+    Some(banded_gotoh_traceback(dp_trace, qlen, best_end_score, best_end_j))
+}
+
+/// Pure-Rust banded affine-gap Gotoh global-query / free-end-reference aligner (`HALF_BAND = 40`,
+/// `BW = 81`, `X_DROP = 100`) aligning `query` against `reference` starting near expected diagonal
+/// `ref_start_est = 0` (i.e., `query[0]` starts within `±INDEL_HALF_BAND` of `reference[0]`).
+///
+/// Specifically allows free leading reference skip (`j0 in 0..=INDEL_HALF_BAND`) so the caller
+/// only needs an approximate start coordinate within `±40 bp`!
+///
+/// Returns `(score, ref_start_used, ops)` or `None` if no valid alignment beats `min_score`.
+pub fn banded_gotoh_align(
+    query: &[u8],
+    reference: &[u8],
+    cfg: &AlignConfig,
+    min_score: i32,
+    dp_trace: &mut Vec<u8>,
+) -> Option<(i32, usize, Vec<CigarOp>)> {
+    let qlen = query.len();
+    let rlen = reference.len();
+    if qlen == 0 || rlen == 0 {
+        return None;
+    }
+    if !indel_fits_i16(qlen, rlen, cfg) {
+        return banded_gotoh_align_i32(query, reference, cfg, min_score, dp_trace);
+    }
+    let r_used = rlen.min(qlen + INDEL_HALF_BAND);
+    let has_n = query.contains(&b'N') || reference[..r_used].contains(&b'N');
+    if has_n {
+        banded_gotoh_align_i16::<true>(query, reference, cfg, min_score, dp_trace)
+    } else {
+        banded_gotoh_align_i16::<false>(query, reference, cfg, min_score, dp_trace)
+    }
 }
 
 /// Compute longest single-base homopolymer or 2-bp tandem-repeat (microsatellite) run count
@@ -1099,4 +1437,97 @@ pub fn anchor_from_alignment(aln: &ReadAlignment) -> Option<(u16, u32, u32)> {
         rpos += seg.read_len;
     }
     best.map(|(_, nid, noff, rp)| (nid, noff, rp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::Rng64;
+
+    #[test]
+    fn banded_gotoh_i16_matches_i32_exact_across_random_and_edge_cases() {
+        let mut rng = Rng64::new(0x5EED_6070_2026);
+        let cfg = AlignConfig::default();
+        let mut tb_i16 = Vec::new();
+        let mut tb_i32 = Vec::new();
+
+        for case in 0..500usize {
+            let rlen = match case % 10 {
+                0 => 1 + (rng.next_u64() as usize % 15),
+                1 => 35 + (rng.next_u64() as usize % 20),
+                2 => 75 + (rng.next_u64() as usize % 20),
+                _ => 120 + (rng.next_u64() as usize % 140),
+            };
+            let mut reference = rng.random_dna(rlen);
+            // Inject homopolymers / repeats on 20% of cases to stress tie-breaking
+            if case % 5 == 0 && rlen > 20 {
+                for b in &mut reference[10..rlen.min(35)] {
+                    *b = b'A';
+                }
+            }
+            // Inject N bases on 25% of cases
+            let with_n = case % 4 == 0;
+            if with_n && rlen > 5 {
+                for _ in 0..4 {
+                    let p = (rng.next_u64() as usize) % rlen;
+                    reference[p] = b'N';
+                }
+            }
+
+            let lead = (rng.next_u64() as usize) % (INDEL_HALF_BAND.min(rlen) + 1);
+            let max_q = (rlen.saturating_sub(lead)).max(1);
+            let qlen = (1 + (rng.next_u64() as usize % max_q.min(160))).min(160);
+            let mut query = Vec::with_capacity(qlen + 40);
+            let end = (lead + qlen).min(rlen);
+            query.extend_from_slice(&reference[lead..end]);
+
+            // Mutate with substitutions, deletions (up to 35 bp), insertions (up to 35 bp)
+            match case % 6 {
+                0 => {}
+                1 if query.len() > 25 => {
+                    let del_len = 1 + (rng.next_u64() as usize % 30).min(query.len() - 12);
+                    let pos = 5 + (rng.next_u64() as usize % (query.len() - del_len - 5));
+                    query.drain(pos..pos + del_len);
+                }
+                2 if query.len() > 15 => {
+                    let ins_len = 1 + (rng.next_u64() as usize % 30);
+                    let pos = 5 + (rng.next_u64() as usize % (query.len() - 8));
+                    let ins = rng.random_dna(ins_len);
+                    query.splice(pos..pos, ins);
+                }
+                3 => {
+                    for _ in 0..8 {
+                        if !query.is_empty() {
+                            let p = (rng.next_u64() as usize) % query.len();
+                            query[p] = b"ACGT"[(rng.next_u64() as usize) % 4];
+                        }
+                    }
+                }
+                4 => {
+                    // Completely unrelated sequence to stress X-drop / min_score pruning
+                    query = rng.random_dna(qlen);
+                }
+                _ => {
+                    if with_n && !query.is_empty() {
+                        let p = (rng.next_u64() as usize) % query.len();
+                        query[p] = b'N';
+                    }
+                }
+            }
+            if query.is_empty() {
+                continue;
+            }
+            let min_score = ((query.len() as i32) * cfg.match_score) / 2;
+            let got = banded_gotoh_align(&query, &reference, &cfg, min_score, &mut tb_i16);
+            let exp = banded_gotoh_align_i32(&query, &reference, &cfg, min_score, &mut tb_i32);
+            assert_eq!(
+                got, exp,
+                "case {case} mismatch (qlen={}, rlen={}, lead={}, with_n={})",
+                query.len(),
+                reference.len(),
+                lead,
+                with_n
+            );
+        }
+    }
 }
