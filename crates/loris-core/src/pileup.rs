@@ -404,21 +404,25 @@ impl GeneDepthStore {
         }
     }
 
-    /// Reconstruct exact per-base total coverage for every allocated gene via linear prefix sums.
-    pub fn finalize_depths(&self) -> ReconstructedDepths {
-        let n = self.gene_diff.len();
-        let per_gene: Vec<Option<Box<[u32]>>> = (0..n)
+    /// Reconstruct exact per-base total coverage for every allocated gene in-place via linear prefix sums.
+    pub fn finalize_depths(self) -> ReconstructedDepths {
+        let per_gene: Vec<Option<Box<[AtomicI32]>>> = self
+            .gene_diff
             .into_par_iter()
-            .map(|gid| {
-                let diff = self.gene_diff[gid].get()?;
-                let seq_len = self.gene_seq_lens[gid] as usize;
-                let mut cov = vec![0u32; seq_len].into_boxed_slice();
+            .zip(self.gene_seq_lens.into_par_iter())
+            .map(|(cell, seq_len)| {
+                let mut diff = cell.into_inner()?;
+                let seq_len = seq_len as usize;
                 let mut running: i32 = 0;
-                for i in 0..seq_len {
-                    running += diff[i].load(Ordering::Relaxed);
-                    cov[i] = running.max(0) as u32;
+                for slot in &mut diff[..seq_len] {
+                    let val = slot.get_mut();
+                    running += *val;
+                    *val = running.max(0);
                 }
-                Some(cov)
+                if let Some(sentinel) = diff.get_mut(seq_len) {
+                    *sentinel.get_mut() = 0;
+                }
+                Some(diff)
             })
             .collect();
         let allocated_genes = per_gene.iter().filter(|x| x.is_some()).count();
@@ -429,9 +433,11 @@ impl GeneDepthStore {
     }
 }
 
-/// Finalized exact per-base total depth arrays for all expressed genes (`>= 5` reads).
+/// Finalized exact per-base total depth arrays for all expressed genes.
 pub struct ReconstructedDepths {
-    per_gene: Vec<Option<Box<[u32]>>>,
+    /// Per-gene depth arrays reused in-place from `GeneDepthStore` (`len == seq_len + 1`,
+    /// where `0..seq_len` store non-negative per-base coverage and `seq_len` is zeroed).
+    per_gene: Vec<Option<Box<[AtomicI32]>>>,
     pub allocated_genes: usize,
 }
 
@@ -467,6 +473,7 @@ impl ReconstructedDepths {
             let Some(ref cov) = self.per_gene[gid] else {
                 continue;
             };
+            let seq_len = cov.len().saturating_sub(1);
             let is_pos = g.is_pos_strand();
             for nd in idx.gene_nodes(gid as u32) {
                 if nd.len == 0 {
@@ -480,8 +487,8 @@ impl ReconstructedDepths {
                         nd_end - pos
                     };
                     let csg_off = (nd.gene_seq_offset + off) as usize;
-                    if csg_off < cov.len() {
-                        total = total.saturating_add(cov[csg_off]);
+                    if csg_off < seq_len {
+                        total = total.saturating_add(cov[csg_off].load(Ordering::Relaxed) as u32);
                     }
                     break;
                 }
@@ -497,13 +504,17 @@ impl ReconstructedDepths {
             .iter()
             .map(|opt| {
                 let cov = opt.as_ref()?;
-                if !cov.iter().any(|&d| d >= min_dp) {
+                let cov = &cov[..cov.len().saturating_sub(1)];
+                if !cov
+                    .iter()
+                    .any(|d| (d.load(Ordering::Relaxed) as u32) >= min_dp)
+                {
                     return None;
                 }
                 let n_words = cov.len().div_ceil(64);
                 let mut words = vec![0u64; n_words].into_boxed_slice();
-                for (i, &d) in cov.iter().enumerate() {
-                    if d >= min_dp {
+                for (i, d) in cov.iter().enumerate() {
+                    if (d.load(Ordering::Relaxed) as u32) >= min_dp {
                         words[i >> 6] |= 1u64 << (i & 63);
                     }
                 }
@@ -3257,6 +3268,7 @@ pub fn run_single_pass_profile_with_screen(
     ecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     let vbem = solve_cc_vbem(idx, &ecs, tx_eff_len, &cfg.vbem, None);
+    drop(ecs);
     let reconstructed = depths.finalize_depths();
 
     Ok(ProfileResult {
