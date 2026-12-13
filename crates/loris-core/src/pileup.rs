@@ -54,7 +54,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Instant;
@@ -70,6 +70,9 @@ const AUTO_STRAND_PROBE_READS: usize = 50_000;
 pub struct ProfileConfig {
     pub r1: PathBuf,
     pub r2: Option<PathBuf>,
+    /// Treat `r1` as an interleaved paired-end FASTQ stream (`R1, R2, R1, R2, ...`).
+    /// Mutually exclusive with `r2`. Works with stdin (`-`) and plain or gzipped streams.
+    pub interleaved: bool,
     pub force_gz: bool,
     pub align: AlignConfig,
     /// Minimum alignment score margin above any competing paralog locus (default `6` = 1 mismatch).
@@ -99,6 +102,7 @@ impl Default for ProfileConfig {
         Self {
             r1: PathBuf::new(),
             r2: None,
+            interleaved: false,
             force_gz: false,
             align,
             paralog_margin: DEFAULT_PARALOG_MARGIN,
@@ -2843,18 +2847,38 @@ pub fn run_single_pass_profile_with_screen(
     cfg: &ProfileConfig,
 ) -> Result<ProfileResult> {
     let t0 = Instant::now();
+    if cfg.interleaved && cfg.r2.is_some() {
+        return Err(LorisError::InvalidParam(
+            "cannot combine --interleaved with --r2".into(),
+        ));
+    }
+    if cfg.r1 == Path::new("-") && cfg.r2.as_deref() == Some(Path::new("-")) {
+        return Err(LorisError::InvalidParam(
+            "cannot read both --r1 and --r2 from stdin ('-'); use --interleaved -1 - instead"
+                .into(),
+        ));
+    }
+
     let depths = GeneDepthStore::new(idx);
     let num_microbial_taxa = microbial.map(|m| m.num_taxa()).unwrap_or(0);
     let mut align_cfg = cfg.align.clone();
     align_cfg.allow_circ = false;
 
-    let is_paired = cfg.r2.is_some();
+    let is_paired = cfg.r2.is_some() || cfg.interleaved;
     let n_threads = rayon::current_num_threads().max(1);
     let chunk_size = cfg.chunk_size.max(256);
     let pool_cap = (n_threads * 2).max(cfg.chunks_per_wave).max(4);
 
-    let worker_accs: Vec<ChunkAccum> = if let Some(ref r2_path) = cfg.r2 {
-        let mut reader = PairedQualFastqReader::open(&cfg.r1, r2_path, cfg.force_gz)?;
+    let worker_accs: Vec<ChunkAccum> = if is_paired {
+        let mut reader = if cfg.interleaved {
+            PairedQualFastqReader::open_interleaved(&cfg.r1, cfg.force_gz)?
+        } else {
+            PairedQualFastqReader::open(
+                &cfg.r1,
+                cfg.r2.as_deref().expect("paired mode has r2"),
+                cfg.force_gz,
+            )?
+        };
         let make_chunk = || {
             (
                 QualFastqChunk::with_capacity(chunk_size),

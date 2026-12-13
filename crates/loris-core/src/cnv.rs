@@ -257,6 +257,46 @@ impl CnvBaseline {
             })
         }
     }
+
+    /// Build a cohort-median diploid TPM baseline directly from `(gene_id, gene_name, tpms)`
+    /// entries loaded from `.gene.tpm.tsv.gz` files (no `.lidx` required; identical housekeeping,
+    /// `median >= 0.5`, and `CV <= 2.0` filtering as `from_cohort_tpms`).
+    pub fn from_named_cohort_tpms(entries: &[(String, String, Vec<f64>)]) -> Option<Self> {
+        let mut map: FxHashMap<String, f64> = FxHashMap::default();
+        let mut vals = Vec::new();
+        for (gene_id, gene_name, tpms) in entries {
+            if is_housekeeping_or_immune_gene(gene_name) {
+                continue;
+            }
+            vals.clear();
+            vals.extend(tpms.iter().copied().filter(|v| v.is_finite()));
+            if vals.len() < 3 {
+                continue;
+            }
+            let med = median_f64(&mut vals);
+            if med < 0.5 {
+                continue;
+            }
+            let mean = vals.iter().sum::<f64>() / (vals.len() as f64);
+            let var = vals
+                .iter()
+                .map(|v| (v - mean) * (v - mean))
+                .sum::<f64>()
+                / (vals.len() as f64);
+            let cv = var.sqrt() / mean.max(1e-6);
+            if cv <= 2.0 {
+                map.insert(gene_id.clone(), med);
+            }
+        }
+        if map.is_empty() {
+            None
+        } else {
+            Some(Self {
+                mode: BaselineMode::CohortMedian,
+                gene_tpm: map,
+            })
+        }
+    }
 }
 
 /// Configuration for the Joint Log2-TPM + BAF CNV/cnLOH HMM and focal amplicon detector.

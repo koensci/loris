@@ -322,11 +322,20 @@ pub fn call_variants(
         } else {
             0.0
         };
-        let err = if is_indel {
+        let base_err = if is_indel {
             cfg.indel_err_rate
         } else {
             cfg.snv_err_rate
         };
+        // Floor the empirical error rate by mean base-quality error probability so noisier
+        // HiSeq/MiSeq sites (e.g. mean_bq ~20-25) do not get overstated QUAL, while modern
+        // Q37 NovaSeq data (10^-3.7 = 2e-4 < base_err) remains unaffected.
+        let bq_err = if mean_bq.is_finite() && mean_bq > 0.0 {
+            10.0_f64.powf(-mean_bq / 10.0).min(0.25)
+        } else {
+            base_err
+        };
+        let err = base_err.max(bq_err);
         let qual = betabinom_variant_qual(alt_count, dp, err, cfg.err_rho);
 
         // .lann lookups (gnomAD, REDIportal, Hotspots)

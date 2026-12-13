@@ -2,12 +2,19 @@
 //! reference-free contamination QC, cohort pairwise kinship/sample-swap matrix, and genetic sex QC.
 
 use crate::ase::find_clustered_and_editing_keys;
+use crate::error::{LorisError, Result};
 use crate::lann::format::{canonical_chrom, CellLineGenotype, MmapAnn};
 use crate::pileup::{unpack_genomic_key, CompactCoverageMask, ProfileResult, TrackedSiteCounts};
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use langur_core::index::MmapIndex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use statrs::function::gamma::ln_gamma;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 /// Statistical parameters for the RNA-aware Beta-Binomial cell-line fingerprinting model.
 #[derive(Clone, Debug)]
@@ -852,76 +859,227 @@ impl SampleGenotypeVector {
     }
 }
 
-/// Compute all-vs-all pairwise kinship / sample-swap metrics across a cohort of samples.
-pub fn compute_cohort_pairwise_kinship(samples: &[SampleGenotypeVector]) -> Vec<PairwiseKinshipRow> {
-    let mut rows = Vec::new();
-    for i in 0..samples.len() {
-        for j in (i + 1)..samples.len() {
-            let a = &samples[i];
-            let b = &samples[j];
-            let (small, large) = if a.calls.len() <= b.calls.len() {
-                (&a.calls, &b.calls)
-            } else {
-                (&b.calls, &a.calls)
-            };
+/// Emit a compact gzipped per-sample genotype table (`<prefix>.fp_sites.tsv.gz`) for
+/// post-hoc scatter/gather cohort kinship merging (`loris cohort-merge`).
+///
+/// When a `.lann` DB with fingerprint SNPs is loaded, emits all covered panel SNPs (`DP >= min_dp`,
+/// including `HomRef = 0`, `Het = 1`, `HomAlt = 2`) for exact opposite-homozygote kinship without
+/// retaining per-sample coverage masks. Otherwise falls back to panel-free expressed SNP calls.
+pub fn write_fp_sites_tsv_gz(
+    path: &Path,
+    idx: &MmapIndex,
+    ann: Option<&MmapAnn>,
+    profile: &ProfileResult,
+    min_dp: u32,
+) -> Result<usize> {
+    let f = File::create(path).map_err(|source| LorisError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    writeln!(w, "Chrom\tPos\tGT\tVAF\tDP")?;
+    let mut written = 0usize;
 
-            let mut shared = 0usize;
-            let mut concordant = 0usize;
-            let mut opp_hom = 0usize;
-            let mut hom_both = 0usize;
-
-            for (&k, &(ga, _, _)) in small {
-                let Some(&(gb, _, _)) = large.get(&k) else {
-                    continue;
-                };
-                if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
-                    continue;
-                }
-                shared += 1;
-                if ga == gb {
-                    concordant += 1;
-                }
-                if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-                    && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
-                {
-                    hom_both += 1;
-                    if ga != gb {
-                        opp_hom += 1;
-                    }
-                }
+    if let Some(a) = ann.filter(|a| !a.fp_snps().is_empty()) {
+        let chroms = a.chroms();
+        for (c, fp) in profile.fp_counts.iter().zip(a.fp_snps().iter()) {
+            let dp = c.depth();
+            if dp < min_dp {
+                continue;
             }
-
-            let concordance = if shared > 0 {
-                (concordant as f64) / (shared as f64)
+            let vaf = (c.alt_total() as f64) / (dp as f64);
+            let gt_code: u8 = if vaf <= 0.10 {
+                0
+            } else if (0.20..=0.80).contains(&vaf) {
+                1
+            } else if vaf >= 0.85 {
+                2
             } else {
-                0.0
+                continue;
             };
-            let opp_hom_rate = if hom_both > 0 {
-                (opp_hom as f64) / (hom_both as f64)
-            } else {
-                0.0
+            let cname = a.get_str(chroms[fp.chrom_id as usize].name);
+            writeln!(w, "{cname}\t{}\t{gt_code}\t{vaf:.4}\t{dp}", fp.pos)?;
+            written += 1;
+        }
+    } else {
+        let gv = SampleGenotypeVector::from_profile_panel_free("", idx, profile, min_dp.max(20));
+        let chroms = idx.chroms();
+        let mut items: Vec<(u32, u32, CellLineGenotype, f32, u32)> = gv
+            .calls
+            .into_iter()
+            .map(|(k, (gt, vaf, dp))| {
+                let (cid, pos) = unpack_genomic_key(k);
+                (cid, pos, gt, vaf, dp)
+            })
+            .collect();
+        items.sort_unstable_by_key(|&(cid, pos, _, _, _)| (cid, pos));
+        for (cid, pos, gt, vaf, dp) in items {
+            let gt_code: u8 = match gt {
+                CellLineGenotype::HomRef => 0,
+                CellLineGenotype::Het => 1,
+                CellLineGenotype::HomAlt => 2,
+                CellLineGenotype::Missing => continue,
             };
-            let relationship = if shared < 20 {
-                "Insufficient_Overlap"
-            } else if opp_hom_rate < 0.02 && concordance >= 0.88 {
-                "Same_Donor_or_CellLine"
-            } else if opp_hom_rate < 0.06 {
-                "Related_or_Contaminated"
-            } else {
-                "Distinct"
-            };
-
-            rows.push(PairwiseKinshipRow {
-                sample_a: a.sample_name.clone(),
-                sample_b: b.sample_name.clone(),
-                shared_sites: shared,
-                concordant_sites: concordant,
-                concordance,
-                opp_hom_count: opp_hom,
-                opp_hom_rate,
-                relationship,
-            });
+            let cname = idx.get_str(chroms[cid as usize].name);
+            writeln!(w, "{cname}\t{pos}\t{gt_code}\t{vaf:.4}\t{dp}")?;
+            written += 1;
         }
     }
-    rows
+
+    w.flush()?;
+    Ok(written)
+}
+
+/// Load a per-sample `.fp_sites.tsv.gz` (or plain TSV) emitted by `loris profile` into a
+/// `SampleGenotypeVector`, interning canonical chromosome names into `chrom_intern` so
+/// `loris cohort-merge` requires neither `.lidx` nor `.lann`.
+pub fn read_fp_sites_tsv_gz(
+    path: &Path,
+    sample_name: impl Into<String>,
+    chrom_intern: &mut FxHashMap<String, u32>,
+    min_dp: u32,
+) -> Result<SampleGenotypeVector> {
+    let mut f = File::open(path).map_err(|source| LorisError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut magic = [0u8; 2];
+    let n = f.read(&mut magic)?;
+    f.seek(SeekFrom::Start(0))?;
+    let reader: Box<dyn BufRead> = if n == 2 && magic == [0x1F, 0x8B] {
+        Box::new(BufReader::new(MultiGzDecoder::new(BufReader::new(f))))
+    } else {
+        Box::new(BufReader::new(f))
+    };
+
+    let mut calls = FxHashMap::default();
+    let mut line = String::new();
+    let mut br = reader;
+    loop {
+        line.clear();
+        if br.read_line(&mut line)? == 0 {
+            break;
+        }
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') || s.starts_with("Chrom\t") {
+            continue;
+        }
+        let mut it = s.split('\t');
+        let (Some(chrom), Some(pos_s), Some(gt_s), Some(vaf_s), Some(dp_s)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        let Ok(pos) = pos_s.parse::<u32>() else {
+            continue;
+        };
+        let Ok(dp) = dp_s.parse::<u32>() else {
+            continue;
+        };
+        if dp < min_dp {
+            continue;
+        }
+        let gt = match gt_s {
+            "0" => CellLineGenotype::HomRef,
+            "1" => CellLineGenotype::Het,
+            "2" => CellLineGenotype::HomAlt,
+            _ => continue,
+        };
+        let vaf = vaf_s.parse::<f32>().unwrap_or(0.0);
+        let canon = canonical_chrom(chrom);
+        let cid = if let Some(&id) = chrom_intern.get(&canon) {
+            id
+        } else {
+            let id = chrom_intern.len() as u32;
+            chrom_intern.insert(canon, id);
+            id
+        };
+        let key = ((cid as u64) << 32) | (pos as u64);
+        calls.insert(key, (gt, vaf, dp));
+    }
+
+    Ok(SampleGenotypeVector {
+        sample_name: sample_name.into(),
+        calls,
+    })
+}
+
+/// Compute all-vs-all pairwise kinship / sample-swap metrics across a cohort of samples (parallelized,
+/// deterministic `(i, j)` order).
+pub fn compute_cohort_pairwise_kinship(samples: &[SampleGenotypeVector]) -> Vec<PairwiseKinshipRow> {
+    (0..samples.len())
+        .into_par_iter()
+        .map(|i| {
+            let a = &samples[i];
+            let mut local = Vec::with_capacity(samples.len().saturating_sub(i + 1));
+            for b in &samples[i + 1..] {
+                let (small, large) = if a.calls.len() <= b.calls.len() {
+                    (&a.calls, &b.calls)
+                } else {
+                    (&b.calls, &a.calls)
+                };
+
+                let mut shared = 0usize;
+                let mut concordant = 0usize;
+                let mut opp_hom = 0usize;
+                let mut hom_both = 0usize;
+
+                for (&k, &(ga, _, _)) in small {
+                    let Some(&(gb, _, _)) = large.get(&k) else {
+                        continue;
+                    };
+                    if ga == CellLineGenotype::Missing || gb == CellLineGenotype::Missing {
+                        continue;
+                    }
+                    shared += 1;
+                    if ga == gb {
+                        concordant += 1;
+                    }
+                    if matches!(ga, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+                        && matches!(gb, CellLineGenotype::HomRef | CellLineGenotype::HomAlt)
+                    {
+                        hom_both += 1;
+                        if ga != gb {
+                            opp_hom += 1;
+                        }
+                    }
+                }
+
+                let concordance = if shared > 0 {
+                    (concordant as f64) / (shared as f64)
+                } else {
+                    0.0
+                };
+                let opp_hom_rate = if hom_both > 0 {
+                    (opp_hom as f64) / (hom_both as f64)
+                } else {
+                    0.0
+                };
+                let relationship = if shared < 20 {
+                    "Insufficient_Overlap"
+                } else if opp_hom_rate < 0.02 && concordance >= 0.88 {
+                    "Same_Donor_or_CellLine"
+                } else if opp_hom_rate < 0.06 {
+                    "Related_or_Contaminated"
+                } else {
+                    "Distinct"
+                };
+
+                local.push(PairwiseKinshipRow {
+                    sample_a: a.sample_name.clone(),
+                    sample_b: b.sample_name.clone(),
+                    shared_sites: shared,
+                    concordant_sites: concordant,
+                    concordance,
+                    opp_hom_count: opp_hom,
+                    opp_hom_rate,
+                    relationship,
+                });
+            }
+            local
+        })
+        .collect::<Vec<Vec<PairwiseKinshipRow>>>()
+        .into_iter()
+        .flatten()
+        .collect()
 }
