@@ -219,21 +219,206 @@ pub enum VariantFilterOutcome<T> {
     Unmapped,
 }
 
-/// Populate `seed.decoy_mins` freshly from `seed.mins` via `MinimizerTable::lookup_raw_slot`,
+#[inline]
+fn bsearch_step_u16(slice: &[u16], idx: usize, target: u16) -> (&[u16], usize) {
+    let len = slice.len();
+    let half = len >> 1;
+    let new_len = len - half;
+    let cmp = slice[half] <= target;
+    let next_slice = if cmp {
+        &slice[half..]
+    } else {
+        &slice[..new_len]
+    };
+    let next_idx = if cmp { idx + half } else { idx };
+    (next_slice, next_idx)
+}
+
+#[inline]
+fn find_key_in_bucket_u16(keys: &[u16], target: u16) -> Option<usize> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut slice = keys;
+    let mut idx = 0usize;
+    while slice.len() > 64 {
+        (slice, idx) = bsearch_step_u16(slice, idx, target);
+    }
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    (slice, idx) = bsearch_step_u16(slice, idx, target);
+    if slice[0] == target {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn read_u64_from_u16(buf: &[u16], word_idx: usize) -> u64 {
+    (buf[word_idx] as u64)
+        | ((buf[word_idx + 1] as u64) << 16)
+        | ((buf[word_idx + 2] as u64) << 32)
+        | ((buf[word_idx + 3] as u64) << 48)
+}
+
+/// Populate `seed.decoy_mins` freshly from `seed.mins` via 2-pass MLP batched bucket lookups,
 /// completely avoiding any stale state left behind by `try_fast_inline_pair`.
 fn refresh_decoy_mins_from_fresh_mins(idx: &MmapIndex, seed: &mut SeedScratch) {
     seed.decoy_mins.clear();
     seed.has_any_decoy_posting = false;
     let table = idx.minimizer_table();
-    for &m in &seed.mins {
-        if let Some(slot) = table.lookup_raw_slot(m.hash) {
-            if (slot & SLOT_HAS_DECOY_BIT) != 0 {
-                seed.decoy_mins.push(m);
-                seed.has_any_decoy_posting = true;
+    if table.buckets.is_empty() || seed.mins.is_empty() {
+        seed.decoy_mins_fresh = true;
+        return;
+    }
+    if !table.key_lo_u16 {
+        for &m in &seed.mins {
+            if let Some(slot) = table.lookup_raw_slot(m.hash) {
+                if (slot & SLOT_HAS_DECOY_BIT) != 0 {
+                    seed.decoy_mins.push(m);
+                    seed.has_any_decoy_posting = true;
+                }
+            }
+        }
+        seed.decoy_mins_fresh = true;
+        return;
+    }
+
+    const BATCH: usize = 64;
+    let offsets = table.bucket_offsets;
+    let buckets = table.buckets;
+    let max_bucket = offsets.len().saturating_sub(1);
+    let mut los = [0u32; BATCH];
+    let mut lens = [0u32; BATCH];
+    let mut targets = [0u16; BATCH];
+
+    for chunk in seed.mins.chunks(BATCH) {
+        let n = chunk.len();
+        // Pass 1: overlap `bucket_offsets` cache misses across the whole batch.
+        for i in 0..n {
+            let h = chunk[i].hash;
+            let b = (h >> 16) as usize;
+            targets[i] = h as u16;
+            if b < max_bucket {
+                let lo = offsets[b];
+                let hi = offsets[b + 1];
+                los[i] = lo;
+                lens[i] = hi.wrapping_sub(lo);
+            } else {
+                los[i] = 0;
+                lens[i] = 0;
+            }
+        }
+        // Pass 2: binary-search non-empty buckets and check `SLOT_HAS_DECOY_BIT`.
+        for i in 0..n {
+            let blen = lens[i] as usize;
+            if blen == 0 {
+                continue;
+            }
+            let base = (los[i] as usize) * 5;
+            if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[i]) {
+                let slot = read_u64_from_u16(buckets, base + blen + rel * 4);
+                if (slot & SLOT_HAS_DECOY_BIT) != 0 {
+                    seed.decoy_mins.push(chunk[i]);
+                    seed.has_any_decoy_posting = true;
+                }
             }
         }
     }
     seed.decoy_mins_fresh = true;
+}
+
+/// Pair-level 2-pass MLP batched variant of `refresh_decoy_mins_from_fresh_mins`:
+/// overlaps `bucket_offsets` and `buckets` DRAM misses across R1 and R2 together when both
+/// mates need refresh after `try_fast_inline_pair`.
+fn refresh_decoy_mins_pair(idx: &MmapIndex, seed1: &mut SeedScratch, seed2: &mut SeedScratch) {
+    let table = idx.minimizer_table();
+    let n1 = seed1.mins.len();
+    let n2 = seed2.mins.len();
+    const BATCH: usize = 64;
+    if !table.key_lo_u16 || table.buckets.is_empty() || n1 + n2 > BATCH || n1 == 0 || n2 == 0 {
+        refresh_decoy_mins_from_fresh_mins(idx, seed1);
+        refresh_decoy_mins_from_fresh_mins(idx, seed2);
+        return;
+    }
+
+    seed1.decoy_mins.clear();
+    seed1.has_any_decoy_posting = false;
+    seed2.decoy_mins.clear();
+    seed2.has_any_decoy_posting = false;
+
+    let offsets = table.bucket_offsets;
+    let buckets = table.buckets;
+    let max_bucket = offsets.len().saturating_sub(1);
+    let tot = n1 + n2;
+    let mut los = [0u32; BATCH];
+    let mut lens = [0u32; BATCH];
+    let mut targets = [0u16; BATCH];
+
+    // Pass 1: issue all R1 + R2 `bucket_offsets` loads together for hardware MLP.
+    for i in 0..n1 {
+        let h = seed1.mins[i].hash;
+        let b = (h >> 16) as usize;
+        targets[i] = h as u16;
+        if b < max_bucket {
+            let lo = offsets[b];
+            let hi = offsets[b + 1];
+            los[i] = lo;
+            lens[i] = hi.wrapping_sub(lo);
+        } else {
+            lens[i] = 0;
+        }
+    }
+    for (j, m) in seed2.mins.iter().enumerate() {
+        let idx_out = n1 + j;
+        let h = m.hash;
+        let b = (h >> 16) as usize;
+        targets[idx_out] = h as u16;
+        if b < max_bucket {
+            let lo = offsets[b];
+            let hi = offsets[b + 1];
+            los[idx_out] = lo;
+            lens[idx_out] = hi.wrapping_sub(lo);
+        } else {
+            lens[idx_out] = 0;
+        }
+    }
+
+    // Pass 2: binary-search non-empty buckets across R1 then R2.
+    for i in 0..n1 {
+        let blen = lens[i] as usize;
+        if blen == 0 {
+            continue;
+        }
+        let base = (los[i] as usize) * 5;
+        if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[i]) {
+            let slot = read_u64_from_u16(buckets, base + blen + rel * 4);
+            if (slot & SLOT_HAS_DECOY_BIT) != 0 {
+                seed1.decoy_mins.push(seed1.mins[i]);
+                seed1.has_any_decoy_posting = true;
+            }
+        }
+    }
+    for idx_in in n1..tot {
+        let blen = lens[idx_in] as usize;
+        if blen == 0 {
+            continue;
+        }
+        let base = (los[idx_in] as usize) * 5;
+        if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[idx_in]) {
+            let slot = read_u64_from_u16(buckets, base + blen + rel * 4);
+            if (slot & SLOT_HAS_DECOY_BIT) != 0 {
+                seed2.decoy_mins.push(seed2.mins[idx_in - n1]);
+                seed2.has_any_decoy_posting = true;
+            }
+        }
+    }
+    seed1.decoy_mins_fresh = true;
+    seed2.decoy_mins_fresh = true;
 }
 
 /// Lightweight local window ungapped/gapped partner scorer on a decoy contig when only one mate
@@ -349,7 +534,7 @@ pub fn filter_paired_for_variants(
     decoy_margin: i32,
     scratch: &mut AlignScratch,
 ) -> VariantFilterOutcome<PairedAlignment> {
-    let pairs = match outcome {
+    let mut pairs = match outcome {
         PairedAlignOutcome::Mapped(p) if !p.is_empty() => p,
         PairedAlignOutcome::DecoyFiltered => return VariantFilterOutcome::DecoyAmbiguous,
         _ => return VariantFilterOutcome::Unmapped,
@@ -365,24 +550,26 @@ pub fn filter_paired_for_variants(
         }
     }
 
-    // Check paralog uniqueness in CANONICAL GENOMIC COORDINATES (preserving overlapping sense/antisense genes)
-    let best_fp = canonical_pair_footprint(idx, &pairs[best_idx]);
+    // Check paralog uniqueness in CANONICAL GENOMIC COORDINATES (skip completely when unique!)
     let mut overlapping_gene_tie = false;
-    let min_paralog_block = best_score.saturating_sub(paralog_margin);
-
-    for (i, pa) in pairs.iter().enumerate() {
-        if i == best_idx || pa.score < min_paralog_block {
-            continue;
-        }
-        let fp = canonical_pair_footprint(idx, pa);
-        if fp == best_fp {
-            overlapping_gene_tie = true;
-        } else {
-            return VariantFilterOutcome::ParalogAmbiguous;
+    if pairs.len() > 1 {
+        let min_paralog_block = best_score.saturating_sub(paralog_margin);
+        let mut best_fp: Option<(u32, GenomicIntervals, GenomicIntervals)> = None;
+        for (i, pa) in pairs.iter().enumerate() {
+            if i == best_idx || pa.score < min_paralog_block {
+                continue;
+            }
+            let bfp = best_fp.get_or_insert_with(|| canonical_pair_footprint(idx, &pairs[best_idx]));
+            let fp = canonical_pair_footprint(idx, pa);
+            if fp == *bfp {
+                overlapping_gene_tie = true;
+            } else {
+                return VariantFilterOutcome::ParalogAmbiguous;
+            }
         }
     }
 
-    let primary = pairs[best_idx].clone();
+    let primary = pairs.swap_remove(best_idx);
     if primary.mate_5p.has_circ || primary.mate_3p.has_circ {
         return VariantFilterOutcome::Unmapped;
     }
@@ -397,10 +584,16 @@ pub fn filter_paired_for_variants(
             || primary.mate_3p.total_mismatches() > 0);
 
     if needs_decoy_check {
+        let both_fresh_before = scratch.seed.decoy_mins_fresh && scratch.seed_r2.decoy_mins_fresh;
+        let mut r1_norm_state: Option<(bool, bool)> = None;
+        let mut r2_norm_state: Option<(bool, bool)> = None;
+
         // Fast path: `collect_paired_seeds_from_mins` already scanned all minimizers and set
         // `decoy_mins_fresh = true`. Only re-probe `MinimizerTable` when `try_fast_inline_pair`
         // short-circuited (`decoy_mins_fresh == false`).
-        if !scratch.seed.decoy_mins_fresh {
+        let need_r1_refresh = !scratch.seed.decoy_mins_fresh;
+        let need_r2_refresh = !scratch.seed_r2.decoy_mins_fresh;
+        if need_r1_refresh {
             let h = idx.header();
             let k = h.minimizer_k as usize;
             if scratch.seed.mins.is_empty() && r1_raw.len() >= k {
@@ -410,6 +603,7 @@ pub fn filter_paired_for_variants(
                     scratch.fwd_norm.clear();
                     (false, append_normalized(r1_raw, &mut scratch.fwd_norm))
                 };
+                r1_norm_state = Some((r1_clean, r1_has_n));
                 let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
                 scratch.seed.extract_minimizers(
                     r1_seq,
@@ -419,9 +613,8 @@ pub fn filter_paired_for_variants(
                     r1_has_n,
                 );
             }
-            refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
         }
-        if !scratch.seed_r2.decoy_mins_fresh {
+        if need_r2_refresh {
             let h = idx.header();
             let k = h.minimizer_k as usize;
             if scratch.seed_r2.mins.is_empty() && r2_raw.len() >= k {
@@ -431,6 +624,7 @@ pub fn filter_paired_for_variants(
                     scratch.r2_fwd_norm.clear();
                     (false, append_normalized(r2_raw, &mut scratch.r2_fwd_norm))
                 };
+                r2_norm_state = Some((r2_clean, r2_has_n));
                 let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
                 scratch.seed_r2.extract_minimizers(
                     r2_seq,
@@ -440,6 +634,12 @@ pub fn filter_paired_for_variants(
                     r2_has_n,
                 );
             }
+        }
+        if need_r1_refresh && need_r2_refresh {
+            refresh_decoy_mins_pair(idx, &mut scratch.seed, &mut scratch.seed_r2);
+        } else if need_r1_refresh {
+            refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
+        } else if need_r2_refresh {
             refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed_r2);
         }
 
@@ -447,35 +647,52 @@ pub fn filter_paired_for_variants(
         let d2_has = scratch.seed_r2.has_any_decoy_posting;
 
         if d1_has || d2_has {
-            let (r1_clean, r1_has_n) = if is_clean_upper_acgt(r1_raw) {
-                (true, false)
-            } else {
-                scratch.fwd_norm.clear();
-                (false, append_normalized(r1_raw, &mut scratch.fwd_norm))
+            let (r1_clean, r1_has_n) = match r1_norm_state {
+                Some(st) => st,
+                None => {
+                    if is_clean_upper_acgt(r1_raw) {
+                        (true, false)
+                    } else {
+                        scratch.fwd_norm.clear();
+                        (false, append_normalized(r1_raw, &mut scratch.fwd_norm))
+                    }
+                }
             };
-            let (r2_clean, r2_has_n) = if is_clean_upper_acgt(r2_raw) {
-                (true, false)
-            } else {
-                scratch.r2_fwd_norm.clear();
-                (false, append_normalized(r2_raw, &mut scratch.r2_fwd_norm))
+            let (r2_clean, r2_has_n) = match r2_norm_state {
+                Some(st) => st,
+                None => {
+                    if is_clean_upper_acgt(r2_raw) {
+                        (true, false)
+                    } else {
+                        scratch.r2_fwd_norm.clear();
+                        (false, append_normalized(r2_raw, &mut scratch.r2_fwd_norm))
+                    }
+                }
             };
             let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
             let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
             let max_r1 = (r1_seq.len() as i32) * cfg.match_score;
             let max_r2 = (r2_seq.len() as i32) * cfg.match_score;
+            let max_possible_pair = max_r1.saturating_add(max_r2);
             let reject_threshold = best_score.saturating_sub(decoy_margin);
+            let decoy_gapped = max_possible_pair.saturating_add(cfg.gap_open) >= reject_threshold;
             let mut r1_rc_ready = false;
             let mut r2_rc_ready = false;
 
             if d1_has && d2_has {
-                collect_decoy_seeds_pair(
-                    idx,
-                    r1_seq.len() as u32,
-                    r2_seq.len() as u32,
-                    cfg.max_decoy_candidates,
-                    &mut scratch.seed,
-                    &mut scratch.seed_r2,
-                );
+                // `align_paired_reads` already called `collect_decoy_seeds_pair` with the exact
+                // same arguments whenever both mates were fresh and `best_score < max_possible_pair`.
+                let already_collected = both_fresh_before && best_score < max_possible_pair;
+                if !already_collected {
+                    collect_decoy_seeds_pair(
+                        idx,
+                        r1_seq.len() as u32,
+                        r2_seq.len() as u32,
+                        cfg.max_decoy_candidates,
+                        &mut scratch.seed,
+                        &mut scratch.seed_r2,
+                    );
+                }
                 let max_rlen = r1_seq.len().max(r2_seq.len()) as u32;
                 let min_r1_req = reject_threshold.saturating_sub(max_r2);
 
@@ -520,7 +737,7 @@ pub fn filter_paired_for_variants(
                                 *d1,
                                 q1,
                                 r1_has_n,
-                                true, // always allow gapped decoy scoring under margin rule!
+                                decoy_gapped,
                                 min_r1_req,
                                 cfg,
                                 &mut scratch.work,
@@ -547,7 +764,7 @@ pub fn filter_paired_for_variants(
                             *d2,
                             q2,
                             r2_has_n,
-                            true,
+                            decoy_gapped,
                             min_r2_req,
                             cfg,
                             &mut scratch.work,
@@ -584,7 +801,7 @@ pub fn filter_paired_for_variants(
                         dc,
                         q1,
                         r1_has_n,
-                        true,
+                        decoy_gapped,
                         min_r1_req,
                         cfg,
                         &mut scratch.work,
@@ -636,7 +853,7 @@ pub fn filter_paired_for_variants(
                         dc,
                         q2,
                         r2_has_n,
-                        true,
+                        decoy_gapped,
                         min_r2_req,
                         cfg,
                         &mut scratch.work,
@@ -686,7 +903,7 @@ pub fn filter_single_for_variants(
     decoy_margin: i32,
     scratch: &mut AlignScratch,
 ) -> VariantFilterOutcome<ReadAlignment> {
-    let alns = match outcome {
+    let mut alns = match outcome {
         SingleAlignOutcome::Mapped(a) if !a.is_empty() => a,
         SingleAlignOutcome::DecoyFiltered => return VariantFilterOutcome::DecoyAmbiguous,
         _ => return VariantFilterOutcome::Unmapped,
@@ -701,22 +918,24 @@ pub fn filter_single_for_variants(
         }
     }
 
-    let best_fp = canonical_genomic_intervals(idx, &alns[best_idx]);
     let mut overlapping_gene_tie = false;
-    let min_paralog_block = best_score.saturating_sub(paralog_margin);
-
-    for (i, a) in alns.iter().enumerate() {
-        if i == best_idx || a.score < min_paralog_block {
-            continue;
-        }
-        if canonical_genomic_intervals(idx, a) == best_fp {
-            overlapping_gene_tie = true;
-        } else {
-            return VariantFilterOutcome::ParalogAmbiguous;
+    if alns.len() > 1 {
+        let min_paralog_block = best_score.saturating_sub(paralog_margin);
+        let mut best_fp: Option<(u32, GenomicIntervals)> = None;
+        for (i, a) in alns.iter().enumerate() {
+            if i == best_idx || a.score < min_paralog_block {
+                continue;
+            }
+            let bfp = best_fp.get_or_insert_with(|| canonical_genomic_intervals(idx, &alns[best_idx]));
+            if canonical_genomic_intervals(idx, a) == *bfp {
+                overlapping_gene_tie = true;
+            } else {
+                return VariantFilterOutcome::ParalogAmbiguous;
+            }
         }
     }
 
-    let primary = alns[best_idx].clone();
+    let primary = alns.swap_remove(best_idx);
     if primary.has_circ {
         return VariantFilterOutcome::Unmapped;
     }
@@ -726,7 +945,8 @@ pub fn filter_single_for_variants(
         && (decoy_mask.alignment_touches_decoy(idx, &primary) || primary.total_mismatches() > 0);
 
     if needs_decoy_check {
-        if !scratch.seed.decoy_mins_fresh {
+        let fresh_before = scratch.seed.decoy_mins_fresh;
+        if !fresh_before {
             refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
         }
 
@@ -738,13 +958,18 @@ pub fn filter_single_for_variants(
                 (false, append_normalized(raw_seq, &mut scratch.fwd_norm))
             };
             let q_seq = if clean { raw_seq } else { &scratch.fwd_norm };
-            collect_decoy_seeds(
-                idx,
-                q_seq.len() as u32,
-                cfg.max_decoy_candidates,
-                &mut scratch.seed,
-            );
+            let max_sc = (q_seq.len() as i32) * cfg.match_score;
             let reject_threshold = best_score.saturating_sub(decoy_margin);
+            let decoy_gapped = max_sc.saturating_add(cfg.gap_open) >= reject_threshold;
+            let already_collected = fresh_before && best_score < max_sc;
+            if !already_collected {
+                collect_decoy_seeds(
+                    idx,
+                    q_seq.len() as u32,
+                    cfg.max_decoy_candidates,
+                    &mut scratch.seed,
+                );
+            }
             let mut rc_ready = false;
             for &dc in &scratch.seed.decoy_candidates {
                 let q = if dc.read_is_fwd_on_decoy {
@@ -762,7 +987,7 @@ pub fn filter_single_for_variants(
                     dc,
                     q,
                     has_n,
-                    true,
+                    decoy_gapped,
                     reject_threshold,
                     cfg,
                     &mut scratch.work,

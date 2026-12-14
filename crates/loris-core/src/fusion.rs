@@ -548,8 +548,19 @@ fn detect_split_fusion_on_read(
     let a_start = (left.csg_anchor_off as i64) - (left.read_pos as i64);
     let b_start = (right.csg_anchor_off as i64) - (right.read_pos as i64);
 
-    // Prefix match counts in Gene A and suffix match counts in Gene B
-    let mut pref_a = vec![0i32; rlen + 1];
+    // Prefix match counts in Gene A and suffix match counts in Gene B (stack-allocated for <=511 bp)
+    let mut pref_stack = [0i32; 512];
+    let mut suff_stack = [0i32; 512];
+    let mut pref_heap: Vec<i32>;
+    let mut suff_heap: Vec<i32>;
+    let (pref_a, suff_b): (&mut [i32], &mut [i32]) = if rlen < 512 {
+        (&mut pref_stack[..=rlen], &mut suff_stack[..=rlen])
+    } else {
+        pref_heap = vec![0i32; rlen + 1];
+        suff_heap = vec![0i32; rlen + 1];
+        (&mut pref_heap[..], &mut suff_heap[..])
+    };
+    pref_a[0] = 0;
     let mut full_a_matches = 0i32;
     for p in 0..rlen {
         let ai = a_start + (p as i64);
@@ -562,7 +573,7 @@ fn detect_split_fusion_on_read(
         full_a_matches += m;
     }
 
-    let mut suff_b = vec![0i32; rlen + 1];
+    suff_b[rlen] = 0;
     let mut full_b_matches = 0i32;
     for p in (0..rlen).rev() {
         let bi = b_start + (p as i64);
@@ -727,74 +738,106 @@ pub fn screen_unmapped_pair_for_fusions(
     // Run strict single-mate alignment + paralog/decoy margin gating independently on R1 and R2!
     // (Use Unstranded for single-mate check so both sense and antisense mates align cleanly, then
     // verify their exact `read_is_sense` orientation matches the library strand!)
-    let mut se_cfg = cfg.clone();
-    se_cfg.strand_mode = StrandMode::Unstranded;
+    // Exact score-bound pruning: any alignment scoring below `min_sc - paralog_margin` can neither
+    // pass `score >= min_sc` nor act as a blocking paralog for a valid primary, and `adapter_rescue`
+    // only runs when normal alignment finds nothing >= `min_valid_score` (so it can never reach `min_sc`).
+    let c1_hits = c1.hit_count();
+    let c2_hits = c2.hit_count();
     let min_sc1 = ((s1.len() as f32) * (cfg.match_score as f32) * 0.80).floor() as i32;
     let min_sc2 = ((s2.len() as f32) * (cfg.match_score as f32) * 0.80).floor() as i32;
 
-    let out1 = align_single_read(idx, s1, &se_cfg, scratch);
-    let VariantFilterOutcome::Pass { primary: a1, .. } = filter_single_for_variants(
-        idx,
-        decoy_mask,
-        out1,
-        s1,
-        &se_cfg,
-        paralog_margin,
-        decoy_margin,
-        scratch,
-    ) else {
-        return;
+    let align_and_check_mate = |seq: &[u8],
+                                min_sc: i32,
+                                expected_sense: Option<bool>,
+                                scratch: &mut AlignScratch|
+     -> Option<langur_core::align::ReadAlignment> {
+        let mut se_cfg = cfg.clone();
+        se_cfg.strand_mode = StrandMode::Unstranded;
+        se_cfg.adapter_rescue = false;
+        let max_sc = (seq.len() as i32).saturating_mul(cfg.match_score);
+        if max_sc > 0 && cfg.min_score_abs == 0 {
+            let safe_floor = min_sc
+                .saturating_sub(paralog_margin)
+                .saturating_sub(2)
+                .max(0);
+            let raised = (safe_floor as f32) / (max_sc as f32);
+            if raised > se_cfg.min_score_frac {
+                se_cfg.min_score_frac = raised;
+            }
+        }
+        let out = align_single_read(idx, seq, &se_cfg, scratch);
+        // Reject below `min_sc` BEFORE running paralog canonical footprints & decoy screening!
+        if let langur_core::align::SingleAlignOutcome::Mapped(ref alns) = out {
+            let mut top_sc = i32::MIN;
+            for a in alns {
+                if a.score > top_sc {
+                    top_sc = a.score;
+                }
+            }
+            if top_sc < min_sc {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        let VariantFilterOutcome::Pass { primary: a, .. } = filter_single_for_variants(
+            idx,
+            decoy_mask,
+            out,
+            seq,
+            &se_cfg,
+            paralog_margin,
+            decoy_margin,
+            scratch,
+        ) else {
+            return None;
+        };
+        if a.score < min_sc || is_excluded_chrom_or_gene(idx, a.gene_id) {
+            return None;
+        }
+        if let Some(exp) = expected_sense {
+            if a.read_is_sense != exp {
+                return None;
+            }
+        }
+        Some(a)
     };
-    if a1.score < min_sc1 {
-        return;
-    }
 
-    let out2 = align_single_read(idx, s2, &se_cfg, scratch);
-    let VariantFilterOutcome::Pass { primary: a2, .. } = filter_single_for_variants(
-        idx,
-        decoy_mask,
-        out2,
-        s2,
-        &se_cfg,
-        paralog_margin,
-        decoy_margin,
-        scratch,
-    ) else {
-        return;
+    let (exp_s1, exp_s2) = match cfg.strand_mode {
+        StrandMode::ForwardFR => (Some(true), Some(false)),
+        StrandMode::ReverseRF => (Some(false), Some(true)),
+        StrandMode::Unstranded | StrandMode::Auto => (None, None),
     };
-    if a2.score < min_sc2 {
+
+    // Align the lower-hit-count mate first to maximize early-exit before touching the other mate
+    // (100% symmetric/commutative: both mates must pass before recording into `acc.spanning`).
+    let (a1, a2) = if c1_hits <= c2_hits {
+        let Some(a1) = align_and_check_mate(s1, min_sc1, exp_s1, scratch) else {
+            return;
+        };
+        let Some(a2) = align_and_check_mate(s2, min_sc2, exp_s2, scratch) else {
+            return;
+        };
+        (a1, a2)
+    } else {
+        let Some(a2) = align_and_check_mate(s2, min_sc2, exp_s2, scratch) else {
+            return;
+        };
+        let Some(a1) = align_and_check_mate(s1, min_sc1, exp_s1, scratch) else {
+            return;
+        };
+        (a1, a2)
+    };
+
+    if genes_overlap_or_same(idx, a1.gene_id, a2.gene_id) || a1.read_is_sense == a2.read_is_sense {
         return;
     }
 
-    if genes_overlap_or_same(idx, a1.gene_id, a2.gene_id)
-        || is_excluded_chrom_or_gene(idx, a1.gene_id)
-        || is_excluded_chrom_or_gene(idx, a2.gene_id)
-        || a1.read_is_sense == a2.read_is_sense
-    {
-        return;
-    }
-
-    // Determine ordered (5' partner = sense mate, 3' partner = antisense mate) and check library strand
-    let (m5, m3) = match cfg.strand_mode {
-        StrandMode::ForwardFR => {
-            if !a1.read_is_sense || a2.read_is_sense {
-                return;
-            }
-            (&a1, &a2)
-        }
-        StrandMode::ReverseRF => {
-            if a1.read_is_sense || !a2.read_is_sense {
-                return;
-            }
-            (&a2, &a1)
-        }
-        StrandMode::Unstranded | StrandMode::Auto => {
-            if a1.read_is_sense {
-                (&a1, &a2)
-            } else {
-                (&a2, &a1)
-            }
-        }
+    // Determine ordered (5' partner = sense mate, 3' partner = antisense mate)
+    let (m5, m3) = if a1.read_is_sense {
+        (&a1, &a2)
+    } else {
+        (&a2, &a1)
     };
 
     let n5 = idx.gene_nodes(m5.gene_id);

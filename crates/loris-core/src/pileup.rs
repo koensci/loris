@@ -4135,6 +4135,10 @@ pub(crate) fn process_paired_chunk_with_joint(
                 dctx.cfg,
                 dctx.align_cfg1,
                 dctx.align_cfg2,
+                Some((
+                    ws.scratch.seed.pass1_gene_count,
+                    ws.scratch.seed_r2.pass1_gene_count,
+                )),
                 dctx.scratch,
                 dctx.worker,
             );
@@ -4430,6 +4434,7 @@ pub(crate) fn process_single_chunk_with_joint(
                 s,
                 dctx.cfg,
                 dctx.align_cfg,
+                Some(ws.scratch.seed.pass1_gene_count),
                 dctx.scratch,
                 dctx.worker,
             );

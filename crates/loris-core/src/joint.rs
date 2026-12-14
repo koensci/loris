@@ -31,7 +31,9 @@ use langur_core::io::{
 };
 use langur_core::quant::{build_apa_index, ApaIndex, QuantShard, SampleCounts};
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
@@ -160,6 +162,53 @@ struct JointWorkerSlot {
     disc: Option<(AlignScratch, SinglePassDiscoverWorker)>,
 }
 
+enum MergerMsg {
+    Wave(Vec<QuantShard>),
+    Chunk(usize, Box<QuantShard>),
+}
+
+fn run_wave_merger(
+    mut sc: SampleCounts,
+    mrx: mpsc::Receiver<MergerMsg>,
+    chunks_per_wave: usize,
+) -> SampleCounts {
+    let mut pending: BTreeMap<usize, QuantShard> = BTreeMap::new();
+    let mut next_wave_start: usize = 0;
+    while let Ok(msg) = mrx.recv() {
+        match msg {
+            MergerMsg::Wave(shards) => {
+                if let Some(wave_shard) = reduce_wave_shards(shards) {
+                    sc.merge_shard(wave_shard);
+                }
+            }
+            MergerMsg::Chunk(chunk_idx, shard) => {
+                pending.insert(chunk_idx, *shard);
+                while (next_wave_start..next_wave_start + chunks_per_wave)
+                    .all(|k| pending.contains_key(&k))
+                {
+                    let mut wave = Vec::with_capacity(chunks_per_wave);
+                    for k in next_wave_start..next_wave_start + chunks_per_wave {
+                        if let Some(s) = pending.remove(&k) {
+                            wave.push(s);
+                        }
+                    }
+                    if let Some(wave_shard) = reduce_wave_shards(wave) {
+                        sc.merge_shard(wave_shard);
+                    }
+                    next_wave_start += chunks_per_wave;
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        let rem: Vec<QuantShard> = pending.into_values().collect();
+        if let Some(wave_shard) = reduce_wave_shards(rem) {
+            sc.merge_shard(wave_shard);
+        }
+    }
+    sc
+}
+
 /// Left-aligned pairwise binary reduction matching Langur's `WaveTree` merge order exactly.
 fn reduce_wave_shards(mut shards: Vec<QuantShard>) -> Option<QuantShard> {
     if shards.is_empty() {
@@ -268,7 +317,7 @@ pub fn run_single_pass_joint_compact_deferred(
         None
     };
 
-    let num_slots = if n_threads > 1 { n_threads + 1 } else { 1 };
+    let num_slots = n_threads;
     let t_align0 = Instant::now();
 
     let worker_accs: Vec<ChunkAccum> = if is_paired {
@@ -434,11 +483,27 @@ pub fn run_single_pass_joint_compact_deferred(
                         locked_primer = sc.lock_primer_weights();
                     }
                 }
+                let mut accs = Vec::new();
+                for (slot_idx, slot_m) in slots.into_iter().enumerate() {
+                    let mut slot = slot_m.into_inner().unwrap();
+                    if let (Some(col), Some((_, ref mut dworker))) =
+                        (disc_collector.as_ref(), slot.disc.as_mut())
+                    {
+                        dworker.flush_into(col);
+                    }
+                    if let Some(acc) = slot.ws.finish_into(sharded_ref, slot_idx) {
+                        accs.push(acc);
+                    }
+                }
+                accs
             } else {
-                // Overlap FASTQ reading/decompression AND `QuantShard` wave merging with Rayon alignment.
-                let chan_cap = chunks_per_wave + 2;
+                // Barrier-free streaming for Waves 1..N: persistent worker threads own their
+                // `JointWorkerSlot` exclusively (zero wave barriers, zero slot-mutex contention)
+                // while the background merger reorders `(chunk_idx, QuantShard)` into exact
+                // deterministic `chunks_per_wave` binary reduction trees.
+                let chan_cap = (n_threads * 2).max(chunks_per_wave + 2);
                 let (filled_tx, filled_rx) =
-                    mpsc::sync_channel::<Result<(QualFastqChunk, QualFastqChunk)>>(chan_cap);
+                    mpsc::sync_channel::<Result<(usize, (QualFastqChunk, QualFastqChunk))>>(chan_cap);
                 let (free_tx, free_rx) =
                     mpsc::sync_channel::<(QualFastqChunk, QualFastqChunk)>(chan_cap + chunks_per_wave);
                 for _ in 0..chan_cap {
@@ -449,15 +514,27 @@ pub fn run_single_pass_joint_compact_deferred(
                     .as_ref()
                     .is_some_and(|qc| qc.bias_correct);
 
-                let stream_res: Result<()> = std::thread::scope(|scope| {
+                let mut w0_shards = Some(run_wave(&wave0, None));
+                let mut owned_slots: Vec<JointWorkerSlot> = slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap())
+                    .collect();
+                let shared_rx = Mutex::new(filled_rx);
+                let err_slot: Mutex<Option<LorisError>> = Mutex::new(None);
+                let stop_flag = AtomicBool::new(false);
+
+                let accs: Vec<ChunkAccum> = std::thread::scope(|scope| {
                     let producer = scope.spawn(move || {
+                        let mut next_idx: usize = 0;
                         while let Ok(mut pair) = free_rx.recv() {
                             match reader.fill_chunks(&mut pair.0, &mut pair.1, chunk_size) {
                                 Ok(()) => {
                                     if pair.0.is_empty() {
                                         break;
                                     }
-                                    if filled_tx.send(Ok(pair)).is_err() {
+                                    let idx_c = next_idx;
+                                    next_idx += 1;
+                                    if filled_tx.send(Ok((idx_c, pair))).is_err() {
                                         break;
                                     }
                                 }
@@ -469,9 +546,6 @@ pub fn run_single_pass_joint_compact_deferred(
                         }
                     });
 
-                    // Wave 0 runs first; when `--bias-correct` is on, merge Wave 0 synchronously
-                    // to lock deterministic primer weights before launching the async merger thread.
-                    let mut w0_shards = Some(run_wave(&wave0, None));
                     for pair in wave0.drain(..) {
                         let _ = free_tx.try_send(pair);
                     }
@@ -486,21 +560,14 @@ pub fn run_single_pass_joint_compact_deferred(
                         }
                     }
 
-                    // Background merger thread owns `SampleCounts` for Waves 1..N (and Wave 0 when
-                    // `!bias_correct`), overlapping `reduce_wave_shards + merge_shard` with alignment.
-                    let (merge_tx, merger_handle) = if let Some(mut sc) = sample_counts.take() {
-                        let (mtx, mrx) = mpsc::sync_channel::<Vec<QuantShard>>(1);
-                        let handle = scope.spawn(move || {
-                            while let Ok(shards) = mrx.recv() {
-                                if let Some(wave_shard) = reduce_wave_shards(shards) {
-                                    sc.merge_shard(wave_shard);
-                                }
-                            }
-                            sc
-                        });
+                    let (merge_tx, merger_handle) = if let Some(sc) = sample_counts.take() {
+                        let (mtx, mrx) =
+                            mpsc::sync_channel::<MergerMsg>((chunks_per_wave * 2).max(4));
+                        let handle =
+                            scope.spawn(move || run_wave_merger(sc, mrx, chunks_per_wave));
                         if let Some(shards0) = w0_shards.take() {
                             if !shards0.is_empty() {
-                                let _ = mtx.send(shards0);
+                                let _ = mtx.send(MergerMsg::Wave(shards0));
                             }
                         }
                         (Some(mtx), Some(handle))
@@ -509,35 +576,108 @@ pub fn run_single_pass_joint_compact_deferred(
                     };
 
                     let pw_ref = locked_primer.as_deref().map(Vec::as_slice);
-                    let mut wave_buf = Vec::with_capacity(chunks_per_wave);
-                    let mut err_out: Option<LorisError> = None;
-                    loop {
-                        wave_buf.clear();
-                        while wave_buf.len() < chunks_per_wave {
-                            match filled_rx.recv() {
-                                Ok(Ok(pair)) => wave_buf.push(pair),
-                                Ok(Err(e)) => {
-                                    err_out = Some(e);
+                    let qcfg_ref = active_quant.as_ref();
+                    let apa_ref = apa_idx.as_ref();
+                    let dopt_ref = active_disc.as_ref();
+                    let dcfgs_ref = disc_cfgs.as_ref();
+                    let dcol_ref = disc_collector.as_ref();
+                    let align_cfg_ref = &align_cfg;
+                    let depths_ref = &depths;
+
+                    let mut worker_handles = Vec::with_capacity(owned_slots.len());
+                    for (slot_idx, mut slot) in owned_slots.drain(..).enumerate() {
+                        let rx_ref = &shared_rx;
+                        let free_tx_w = free_tx.clone();
+                        let merge_tx_w = merge_tx.clone();
+                        let err_ref = &err_slot;
+                        let stop_ref = &stop_flag;
+                        worker_handles.push(scope.spawn(move || {
+                            loop {
+                                if stop_ref.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                Err(_) => break,
+                                let next_item = {
+                                    let guard = rx_ref.lock().unwrap();
+                                    guard.recv()
+                                };
+                                let (chunk_idx, pair) = match next_item {
+                                    Ok(Ok(item)) => item,
+                                    Ok(Err(e)) => {
+                                        let mut eg = err_ref.lock().unwrap();
+                                        if eg.is_none() {
+                                            *eg = Some(e);
+                                        }
+                                        stop_ref.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                };
+                                let JointWorkerSlot { ws, disc } = &mut slot;
+                                let mut qctx = qcfg_ref.map(|qc| JointQuantChunkCtx {
+                                    cfg: qc,
+                                    locked_primer: pw_ref,
+                                    apa_idx: apa_ref,
+                                    shard: QuantShard::with_chunk_hint(
+                                        pw_ref.is_some() || !qc.bias_correct,
+                                        pair.0.len(),
+                                    ),
+                                });
+                                let mut dctx = match (dopt_ref, dcfgs_ref, disc.as_mut()) {
+                                    (Some(dopt), Some((dc1, dc2)), Some((dscratch, dworker))) => {
+                                        Some(JointDiscoverPairedCtx {
+                                            cfg: &dopt.config,
+                                            align_cfg1: dc1,
+                                            align_cfg2: dc2,
+                                            scratch: dscratch,
+                                            worker: dworker,
+                                        })
+                                    }
+                                    _ => None,
+                                };
+                                process_paired_chunk_with_joint(
+                                    idx,
+                                    decoy_mask,
+                                    tracked,
+                                    depths_ref,
+                                    microbial,
+                                    align_cfg_ref,
+                                    cfg,
+                                    &pair.0,
+                                    &pair.1,
+                                    ws,
+                                    qctx.as_mut(),
+                                    dctx.as_mut(),
+                                );
+                                let _ = free_tx_w.try_send(pair);
+                                if let Some(sh) = sharded_ref {
+                                    sh.maybe_flush_worker(ws, slot_idx);
+                                }
+                                if let (Some(col), Some((_, dworker))) = (dcol_ref, disc.as_mut()) {
+                                    dworker.maybe_flush_into(col);
+                                }
+                                if let (Some(ref mtx), Some(q)) = (&merge_tx_w, qctx) {
+                                    let _ = mtx.send(MergerMsg::Chunk(chunk_idx, Box::new(q.shard)));
+                                }
                             }
-                        }
-                        if err_out.is_some() || wave_buf.is_empty() {
-                            break;
-                        }
-                        let shards = run_wave(&wave_buf, pw_ref);
-                        for pair in wave_buf.drain(..) {
-                            let _ = free_tx.try_send(pair);
-                        }
-                        if let Some(ref mtx) = merge_tx {
-                            let _ = mtx.send(shards);
+                            if let (Some(col), Some((_, ref mut dworker))) =
+                                (dcol_ref, slot.disc.as_mut())
+                            {
+                                dworker.flush_into(col);
+                            }
+                            slot.ws.finish_into(sharded_ref, slot_idx)
+                        }));
+                    }
+                    drop(free_tx);
+                    drop(merge_tx);
+
+                    let mut accs = Vec::new();
+                    for h in worker_handles {
+                        match h.join() {
+                            Ok(Some(acc)) => accs.push(acc),
+                            Ok(None) => {}
+                            Err(payload) => std::panic::resume_unwind(payload),
                         }
                     }
-
-                    drop(merge_tx);
-                    drop(free_tx);
-                    drop(filled_rx);
                     if let Some(handle) = merger_handle {
                         match handle.join() {
                             Ok(sc) => sample_counts = Some(sc),
@@ -547,27 +687,14 @@ pub fn run_single_pass_joint_compact_deferred(
                     if let Err(payload) = producer.join() {
                         std::panic::resume_unwind(payload);
                     }
-                    if let Some(e) = err_out {
-                        return Err(e);
-                    }
-                    Ok(())
+                    accs
                 });
-                stream_res?;
-            }
-
-            let mut accs = Vec::new();
-            for (slot_idx, slot_m) in slots.into_iter().enumerate() {
-                let mut slot = slot_m.into_inner().unwrap();
-                if let (Some(col), Some((_, ref mut dworker))) =
-                    (disc_collector.as_ref(), slot.disc.as_mut())
-                {
-                    dworker.flush_into(col);
+                drop(shared_rx);
+                if let Some(e) = err_slot.into_inner().unwrap() {
+                    return Err(e);
                 }
-                if let Some(acc) = slot.ws.finish_into(sharded_ref, slot_idx) {
-                    accs.push(acc);
-                }
+                accs
             }
-            accs
         }
     } else {
         let mut reader = QualFastqReader::open(&cfg.r1, cfg.force_gz)?;
@@ -711,9 +838,23 @@ pub fn run_single_pass_joint_compact_deferred(
                         locked_primer = sc.lock_primer_weights();
                     }
                 }
+                let mut accs = Vec::new();
+                for (slot_idx, slot_m) in slots.into_iter().enumerate() {
+                    let mut slot = slot_m.into_inner().unwrap();
+                    if let (Some(col), Some((_, ref mut dworker))) =
+                        (disc_collector.as_ref(), slot.disc.as_mut())
+                    {
+                        dworker.flush_into(col);
+                    }
+                    if let Some(acc) = slot.ws.finish_into(sharded_ref, slot_idx) {
+                        accs.push(acc);
+                    }
+                }
+                accs
             } else {
-                let chan_cap = chunks_per_wave + 2;
-                let (filled_tx, filled_rx) = mpsc::sync_channel::<Result<QualFastqChunk>>(chan_cap);
+                let chan_cap = (n_threads * 2).max(chunks_per_wave + 2);
+                let (filled_tx, filled_rx) =
+                    mpsc::sync_channel::<Result<(usize, QualFastqChunk)>>(chan_cap);
                 let (free_tx, free_rx) =
                     mpsc::sync_channel::<QualFastqChunk>(chan_cap + chunks_per_wave);
                 for _ in 0..chan_cap {
@@ -724,15 +865,27 @@ pub fn run_single_pass_joint_compact_deferred(
                     .as_ref()
                     .is_some_and(|qc| qc.bias_correct);
 
-                let stream_res: Result<()> = std::thread::scope(|scope| {
+                let mut w0_shards = Some(run_wave(&wave0, None));
+                let mut owned_slots: Vec<JointWorkerSlot> = slots
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap())
+                    .collect();
+                let shared_rx = Mutex::new(filled_rx);
+                let err_slot: Mutex<Option<LorisError>> = Mutex::new(None);
+                let stop_flag = AtomicBool::new(false);
+
+                let accs: Vec<ChunkAccum> = std::thread::scope(|scope| {
                     let producer = scope.spawn(move || {
+                        let mut next_idx: usize = 0;
                         while let Ok(mut ch) = free_rx.recv() {
                             match reader.fill_chunk(&mut ch, chunk_size) {
                                 Ok(()) => {
                                     if ch.is_empty() {
                                         break;
                                     }
-                                    if filled_tx.send(Ok(ch)).is_err() {
+                                    let idx_c = next_idx;
+                                    next_idx += 1;
+                                    if filled_tx.send(Ok((idx_c, ch))).is_err() {
                                         break;
                                     }
                                 }
@@ -744,7 +897,6 @@ pub fn run_single_pass_joint_compact_deferred(
                         }
                     });
 
-                    let mut w0_shards = Some(run_wave(&wave0, None));
                     for ch in wave0.drain(..) {
                         let _ = free_tx.try_send(ch);
                     }
@@ -759,19 +911,14 @@ pub fn run_single_pass_joint_compact_deferred(
                         }
                     }
 
-                    let (merge_tx, merger_handle) = if let Some(mut sc) = sample_counts.take() {
-                        let (mtx, mrx) = mpsc::sync_channel::<Vec<QuantShard>>(1);
-                        let handle = scope.spawn(move || {
-                            while let Ok(shards) = mrx.recv() {
-                                if let Some(wave_shard) = reduce_wave_shards(shards) {
-                                    sc.merge_shard(wave_shard);
-                                }
-                            }
-                            sc
-                        });
+                    let (merge_tx, merger_handle) = if let Some(sc) = sample_counts.take() {
+                        let (mtx, mrx) =
+                            mpsc::sync_channel::<MergerMsg>((chunks_per_wave * 2).max(4));
+                        let handle =
+                            scope.spawn(move || run_wave_merger(sc, mrx, chunks_per_wave));
                         if let Some(shards0) = w0_shards.take() {
                             if !shards0.is_empty() {
-                                let _ = mtx.send(shards0);
+                                let _ = mtx.send(MergerMsg::Wave(shards0));
                             }
                         }
                         (Some(mtx), Some(handle))
@@ -780,35 +927,106 @@ pub fn run_single_pass_joint_compact_deferred(
                     };
 
                     let pw_ref = locked_primer.as_deref().map(Vec::as_slice);
-                    let mut wave_buf = Vec::with_capacity(chunks_per_wave);
-                    let mut err_out: Option<LorisError> = None;
-                    loop {
-                        wave_buf.clear();
-                        while wave_buf.len() < chunks_per_wave {
-                            match filled_rx.recv() {
-                                Ok(Ok(ch)) => wave_buf.push(ch),
-                                Ok(Err(e)) => {
-                                    err_out = Some(e);
+                    let qcfg_ref = active_quant.as_ref();
+                    let apa_ref = apa_idx.as_ref();
+                    let dopt_ref = active_disc.as_ref();
+                    let dcfg_ref = disc_cfg_se.as_ref();
+                    let dcol_ref = disc_collector.as_ref();
+                    let align_cfg_ref = &align_cfg;
+                    let depths_ref = &depths;
+
+                    let mut worker_handles = Vec::with_capacity(owned_slots.len());
+                    for (slot_idx, mut slot) in owned_slots.drain(..).enumerate() {
+                        let rx_ref = &shared_rx;
+                        let free_tx_w = free_tx.clone();
+                        let merge_tx_w = merge_tx.clone();
+                        let err_ref = &err_slot;
+                        let stop_ref = &stop_flag;
+                        worker_handles.push(scope.spawn(move || {
+                            loop {
+                                if stop_ref.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                Err(_) => break,
+                                let next_item = {
+                                    let guard = rx_ref.lock().unwrap();
+                                    guard.recv()
+                                };
+                                let (chunk_idx, ch) = match next_item {
+                                    Ok(Ok(item)) => item,
+                                    Ok(Err(e)) => {
+                                        let mut eg = err_ref.lock().unwrap();
+                                        if eg.is_none() {
+                                            *eg = Some(e);
+                                        }
+                                        stop_ref.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                };
+                                let JointWorkerSlot { ws, disc } = &mut slot;
+                                let mut qctx = qcfg_ref.map(|qc| JointQuantChunkCtx {
+                                    cfg: qc,
+                                    locked_primer: pw_ref,
+                                    apa_idx: apa_ref,
+                                    shard: QuantShard::with_chunk_hint(
+                                        pw_ref.is_some() || !qc.bias_correct,
+                                        ch.len(),
+                                    ),
+                                });
+                                let mut dctx = match (dopt_ref, dcfg_ref, disc.as_mut()) {
+                                    (Some(dopt), Some(dc), Some((dscratch, dworker))) => {
+                                        Some(JointDiscoverSingleCtx {
+                                            cfg: &dopt.config,
+                                            align_cfg: dc,
+                                            scratch: dscratch,
+                                            worker: dworker,
+                                        })
+                                    }
+                                    _ => None,
+                                };
+                                process_single_chunk_with_joint(
+                                    idx,
+                                    decoy_mask,
+                                    tracked,
+                                    depths_ref,
+                                    microbial,
+                                    align_cfg_ref,
+                                    cfg,
+                                    &ch,
+                                    ws,
+                                    qctx.as_mut(),
+                                    dctx.as_mut(),
+                                );
+                                let _ = free_tx_w.try_send(ch);
+                                if let Some(sh) = sharded_ref {
+                                    sh.maybe_flush_worker(ws, slot_idx);
+                                }
+                                if let (Some(col), Some((_, dworker))) = (dcol_ref, disc.as_mut()) {
+                                    dworker.maybe_flush_into(col);
+                                }
+                                if let (Some(ref mtx), Some(q)) = (&merge_tx_w, qctx) {
+                                    let _ = mtx.send(MergerMsg::Chunk(chunk_idx, Box::new(q.shard)));
+                                }
                             }
-                        }
-                        if err_out.is_some() || wave_buf.is_empty() {
-                            break;
-                        }
-                        let shards = run_wave(&wave_buf, pw_ref);
-                        for ch in wave_buf.drain(..) {
-                            let _ = free_tx.try_send(ch);
-                        }
-                        if let Some(ref mtx) = merge_tx {
-                            let _ = mtx.send(shards);
+                            if let (Some(col), Some((_, ref mut dworker))) =
+                                (dcol_ref, slot.disc.as_mut())
+                            {
+                                dworker.flush_into(col);
+                            }
+                            slot.ws.finish_into(sharded_ref, slot_idx)
+                        }));
+                    }
+                    drop(free_tx);
+                    drop(merge_tx);
+
+                    let mut accs = Vec::new();
+                    for h in worker_handles {
+                        match h.join() {
+                            Ok(Some(acc)) => accs.push(acc),
+                            Ok(None) => {}
+                            Err(payload) => std::panic::resume_unwind(payload),
                         }
                     }
-
-                    drop(merge_tx);
-                    drop(free_tx);
-                    drop(filled_rx);
                     if let Some(handle) = merger_handle {
                         match handle.join() {
                             Ok(sc) => sample_counts = Some(sc),
@@ -818,27 +1036,14 @@ pub fn run_single_pass_joint_compact_deferred(
                     if let Err(payload) = producer.join() {
                         std::panic::resume_unwind(payload);
                     }
-                    if let Some(e) = err_out {
-                        return Err(e);
-                    }
-                    Ok(())
+                    accs
                 });
-                stream_res?;
-            }
-
-            let mut accs = Vec::new();
-            for (slot_idx, slot_m) in slots.into_iter().enumerate() {
-                let mut slot = slot_m.into_inner().unwrap();
-                if let (Some(col), Some((_, ref mut dworker))) =
-                    (disc_collector.as_ref(), slot.disc.as_mut())
-                {
-                    dworker.flush_into(col);
+                drop(shared_rx);
+                if let Some(e) = err_slot.into_inner().unwrap() {
+                    return Err(e);
                 }
-                if let Some(acc) = slot.ws.finish_into(sharded_ref, slot_idx) {
-                    accs.push(acc);
-                }
+                accs
             }
-            accs
         }
     };
 
