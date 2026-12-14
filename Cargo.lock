@@ -468,9 +468,9 @@ dependencies = [
 
 [[package]]
 name = "langur-core"
-version = "1.6.0"
+version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e4aa1437ba6c2a74db5b8744e63488497dbbe15c9ca50c7b86df2ea9521f225"
+checksum = "1d76b42120ca7e21feb1344594dde0b128aa435692146df9381453901eab3248"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -593,7 +593,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "loris"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "flate2",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "loris-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "crc32fast",

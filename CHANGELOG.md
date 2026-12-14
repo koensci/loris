@@ -4,6 +4,26 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-13
+
+### Added
+- **Single-pass joint Loris + Langur `quant` + novel-SJ/PAS discovery (`loris profile`):**
+  - `--emit-langur-quant <PREFIX>` piggybacks full Langur alternative splicing (`PSI`), gene/isoform `TPM`, splice junctions, library QC, and optional 3'-UTR APA (`--apa-bed`, `--bias-correct`, `--gibbs-samples`) onto Loris's single alignment pass with 100% byte-identical `.gz` outputs and cleanly separated post-pass memory peaks (`run_single_pass_joint_compact_deferred`).
+  - `--emit-novel-sj <PATH>`, `--emit-novel-pas <PATH>`, `--genome-fasta <PATH>`, and `--discover-min-reads <N>` collect soft-clip and poly(A) evidence during the same pass and resolve canonical novel splice junctions and de novo poly(A) cleavage sites via Langur's `.fai` Pass-2 genomic resolver (`+0 MB` peak footprint overhead).
+- **Zero-disk `stdin` & interleaved FASTQ streaming (`--interleaved -1 -`, `-1 -`, `--force-gz`, comma-separated multi-lane FASTQs):**
+  - Enables direct zero-disk piping from `sracha fastq --split interleaved --qual-defline '+' -Z` (PE) or `--split split-spot -Z` (SE) into `loris profile` (`42.4 s` end-to-end on 32.75M PE `SRR8615581.sra` at `sracha -t 4 | loris -t 8 + quant`, `0 GB` temp FASTQs).
+- **Compact `loris cohort-merge` subcommand** for merging independently profiled per-sample outputs into `cohort_summary.tsv`, `cohort_pairwise_kinship.tsv`, and `cohort_median_baseline.tsv`.
+
+### Changed & Optimized
+- **Upgraded to `langur-core = "1.6.1"`:** inherits Langur `v1.6.1`'s alignment speedups, `−47%` `quant` memory footprint, `−24%` post-alignment speedup, and zero-cost `SeedScratch` `pass1_gene_count`/`pass1_max_hits`/`decoy_mins_fresh` hooks.
+- **Memory architecture (`−82%` peak footprint on 10M PE `H2228`, `~2.54 GB → ~465 MB` standalone / `~930 MB` joint):** compact sharded accumulators (`ShardedGlobalAccum`, `CompactAlleleObsMap`, `CompactCisAltMap`, `CompactJncReachMap`, `CompactAlleleStr`), deferred `PendingPostPass` phasing, and strict Peak #1 / Peak #2 separation.
+- **Hot-loop speedups (0 bitwise output changes, `#![deny(unsafe_code)]`):**
+  - `align_filter.rs`: 2-pass MLP batched `refresh_decoy_mins_pair`, reusing `align_paired_reads`/`align_single_read`'s already-collected `decoy_candidates`, lazy `canonical_pair_footprint`, zero-clone `swap_remove`, and exact `decoy_gapped` bound.
+  - `fusion.rs`: safe `min_score_frac` bound pruning, pre-`filter_single` score gate, hoisted exclusion/strand checks, lower-hit-count mate first, and stack split DP buffers.
+  - `joint.rs`: barrier-free persistent scoped worker threads for Waves 1..N (PE & SE) with a deterministic `BTreeMap` background `QuantShard` wave merger.
+  - `indel.rs`: vectorized Kogge-Stone `i16` banded Gotoh DP.
+  - `pileup.rs`: `pass1_gene_count`/`pass1_max_hits`-gated unmapped re-seeding and `langur-core 1.6.1` `pass1_gene_count == 0` discover fast-skip.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added

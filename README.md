@@ -2,7 +2,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.**
 
-Built in safe pure Rust (`#![deny(unsafe_code)]`) on top of [Langur](https://github.com/koensci/langur)'s zero-copy memory-mapped Contiguous Splice Graph (`.lidx v2`) engine (`langur-core`), **Loris** replaces multi-tool `STAR` + BAM + `GATK` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with a single streaming FASTQ pass (**~50–63 s per 65M PE pairs**, ~6.5–9 GB RAM, **0 GB intermediate BAMs**).
+Built in safe pure Rust (`#![deny(unsafe_code)]`) on top of [Langur](https://github.com/koensci/langur)'s zero-copy memory-mapped Contiguous Splice Graph (`.lidx v2`) engine (`langur-core = "1.6.1"`), **Loris** replaces multi-tool `STAR` + BAM + `GATK` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with a single streaming FASTQ pass (**~12 s per 10M PE pairs standalone / ~15 s joint with full Langur `quant`**, `~465–950 MB` dirty footprint, **0 GB intermediate BAMs**), and supports direct zero-disk piping from `sracha` (`--interleaved -1 -` / `-1 -`).
 
 ---
 
@@ -95,7 +95,7 @@ loris build-db \
 loris inspect-db --db loris_grch38.lann --index grch38_v50_variant.lidx
 ```
 
-### 3. Profile a Single Bulk RNA-seq Sample (Zero BAMs)
+### 3. Profile a Single Bulk RNA-seq Sample (Zero BAMs, Optional Joint Langur `quant` + Novel SJ/PAS)
 ```bash
 loris profile -t 8 \
   -x grch38_v50_variant.lidx \
@@ -104,7 +104,36 @@ loris profile -t 8 \
   --cnv-baseline diploid_normal_tpm.tsv \
   -1 sample_R1.fastq.gz \
   -2 sample_R2.fastq.gz \
-  -o results/sample1
+  -o results/sample1 \
+  --emit-langur-quant results/sample1_langur \
+  --emit-novel-sj results/sample1.novel_sj.tsv \
+  --emit-novel-pas results/sample1.novel_pas.bed \
+  --genome-fasta GRCh38.primary_assembly.genome.fa
+```
+
+#### Zero-Disk Streaming Pipe Directly from `sracha` (SRA → Loris + Langur)
+```bash
+# Paired-end (`-Z` already disables gzip; do not pass `--no-gzip` with `-Z`):
+sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progress \
+  | loris -t 8 profile \
+      -x grch38_v50_variant.lidx \
+      --db loris_grch38.lann \
+      --gtf gencode.v50.basic.annotation.gtf \
+      --interleaved -1 - \
+      --sample-name RUN \
+      -o results/RUN \
+      --emit-langur-quant results/RUN_langur
+
+# Single-end:
+sracha fastq RUN.sra --split split-spot --qual-defline '+' -t 2 -Z --no-progress \
+  | loris -t 4 profile \
+      -x grch38_v50_variant.lidx \
+      --db loris_grch38.lann \
+      --gtf gencode.v50.basic.annotation.gtf \
+      -1 - \
+      --sample-name RUN \
+      -o results/RUN \
+      --emit-langur-quant results/RUN_langur
 ```
 
 ### 4. Profile a Multi-Sample Cohort + Pairwise Sample-Swap Matrix
