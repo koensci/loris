@@ -310,6 +310,7 @@ struct RawVariantCandidate {
     in_normal: bool,
     in_pon: bool,
     splice_flank_gene_id: Option<u32>,
+    is_canonical_splice_flank: bool,
 }
 
 /// Intermediate variant candidates extracted from `ProfileResult` before ORF annotation,
@@ -355,7 +356,8 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                            overlapping_gene_tie: bool,
                            is_clustered_snv: bool,
                            is_adar_cluster: bool,
-                           splice_flank_gene_id: Option<u32>|
+                           splice_flank_gene_id: Option<u32>,
+                           is_canonical_splice_flank: bool|
      -> RawVariantCandidate {
         let vaf = if dp > 0 {
             ((alt_count as f64) / (dp as f64)).min(1.0)
@@ -448,6 +450,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
             in_normal,
             in_pon,
             splice_flank_gene_id,
+            is_canonical_splice_flank,
         }
     };
 
@@ -482,6 +485,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
             clustered_35bp.contains(&key),
             adar_150bp.contains(&key),
             None,
+            false,
         ));
     });
 
@@ -528,6 +532,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
             false,
             false,
             None,
+            false,
         ));
     }
 
@@ -562,6 +567,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
             false,
             false,
             None,
+            false,
         ));
     }
 
@@ -583,17 +589,17 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                 {
                     continue;
                 }
-                // Denominator: max of local exon-boundary depth and total flank-clip coverage
-                let near_exon_dp = profile
-                    .depths
-                    .genomic_depth(idx, sf.chrom_id, sf.pos.saturating_sub(3).max(1))
-                    .max(
-                        profile
-                            .depths
-                            .genomic_depth(idx, sf.chrom_id, sf.pos.saturating_add(3)),
-                    );
-                let dp = near_exon_dp.max(sf.total_flank_clips);
-                if dp < cfg.min_dp {
+                // Denominator: true intronic coverage at this splice-flank position (`total_flank_clips`),
+                // NOT mature spliced exon depth (spliced reads skip over the intron and do not cover `sf.pos`).
+                // Relax `min_dp` down to 5 ONLY at canonical `±1–2 bp` GT/AG sites (keeping full `cfg.min_dp`
+                // across `±3–20 bp` intronic polypyrimidine tracts to prevent low-depth noise).
+                let dp = sf.total_flank_clips;
+                let min_flank_dp = if sf.is_canonical_gt_ag {
+                    cfg.min_dp.min(5).max(cfg.min_alt)
+                } else {
+                    cfg.min_dp
+                };
+                if dp < min_flank_dp {
                     continue;
                 }
                 candidates.push(stage_candidate(
@@ -604,9 +610,9 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                     false,
                     dp,
                     sf.alt_count,
-                    sf.alt_count,
-                    0,
-                    35.0,
+                    sf.alt_fwd,
+                    sf.alt_rev,
+                    sf.mean_bq,
                     15.0,
                     sf.unique_starts,
                     1,
@@ -614,6 +620,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                     false,
                     false,
                     Some(sf.gene_id),
+                    sf.is_canonical_gt_ag,
                 ));
             }
         }
@@ -683,7 +690,12 @@ pub fn finalize_variant_candidates(
             .is_some_and(|af| af >= cfg.germline_gnomad_af);
 
         let mut filters: Vec<&'static str> = Vec::new();
-        if cand.dp < cfg.min_dp {
+        let min_dp_req = if cand.is_canonical_splice_flank {
+            cfg.min_dp.min(5).max(cfg.min_alt)
+        } else {
+            cfg.min_dp
+        };
+        if cand.dp < min_dp_req {
             filters.push("LOW_DP");
         }
         if cand.alt_count < cfg.min_alt

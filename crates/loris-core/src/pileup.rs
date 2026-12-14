@@ -38,8 +38,8 @@ use crate::io::{
 use crate::lann::format::{complement_base, decode_base_2bit, encode_base_2bit, LannBinding, MmapAnn};
 use crate::microbial::{MicrobialAccum, MicrobialScreenIndex};
 use crate::rescue::{
-    record_seeded_unmapped_clip, ClipBreakKey, ClipCluster, MAX_RESCUE_CLIP_LEN,
-    MIN_RESCUE_CLIP_LEN,
+    record_seeded_unmapped_clip, ClipBreakKey, ClipCluster, MAX_BOUNDARY_BLEED_BP,
+    MAX_RESCUE_CLIP_LEN, MIN_BOUNDARY_CLIP_LEN, MIN_RESCUE_CLIP_LEN,
 };
 use langur_core::align::seed::{
     collect_seeds_from_mins, collect_seeds_from_mins_pair, GeneAnchor,
@@ -3415,8 +3415,9 @@ fn record_indel_hit(
     }
 }
 
-/// Record clean `>= 15 bp` soft-clips from an aligned mate into `clip_clusters`
-/// for downstream long-ITD (`24–180 bp`) and `±20 bp` intronic splice-flank rescue.
+/// Record clean soft-clips from an aligned mate into `clip_clusters` for downstream
+/// long-ITD (`>= 15 bp`) and `±20 bp` intronic splice-flank (`>= 8 bp` at exon boundaries,
+/// snapping `1..=6 bp` alignment bleed across splice junctions cleanly back to the exon edge).
 #[allow(clippy::too_many_arguments)]
 fn record_alignment_clips(
     idx: &MmapIndex,
@@ -3430,12 +3431,29 @@ fn record_alignment_clips(
 ) {
     let sl = aln.soft_left as usize;
     let sr = aln.soft_right as usize;
-    if (sl < MIN_RESCUE_CLIP_LEN && sr < MIN_RESCUE_CLIP_LEN) || aln.segs.is_empty() {
+    if (sl < MIN_BOUNDARY_CLIP_LEN && sr < MIN_BOUNDARY_CLIP_LEN) || aln.segs.is_empty() {
         return;
     }
     let nodes = idx.gene_nodes(aln.gene_id);
+    let record_one = |clusters: &mut FxHashMap<ClipBreakKey, ClipCluster>,
+                      key: ClipBreakKey,
+                      outward: &[u8],
+                      mean_q: u8| {
+        use std::collections::hash_map::Entry;
+        match clusters.entry(key) {
+            Entry::Occupied(mut o) => {
+                o.get_mut()
+                    .record_outward_clip(outward, mean_q, is_fwd, frag_hash);
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(ClipCluster::from_single_clip(
+                    outward, mean_q, is_fwd, frag_hash,
+                ));
+            }
+        }
+    };
 
-    if sr >= MIN_RESCUE_CLIP_LEN && sr < oseq.len() {
+    if sr >= MIN_BOUNDARY_CLIP_LEN && sr < oseq.len() {
         let clip_s = oseq.len() - sr;
         let q_slice = &oqual[clip_s..];
         let q_sum: u32 = q_slice.iter().map(|&q| q.saturating_sub(33) as u32).sum();
@@ -3444,30 +3462,71 @@ fn record_alignment_clips(
             let last = aln.segs.last().unwrap();
             let nd = &nodes[last.node_id as usize];
             let csg_break = nd.gene_seq_offset + last.node_offset + last.ref_len;
-            let key = ClipBreakKey {
-                gene_id: aln.gene_id,
-                csg_pos: csg_break,
-                is_right_clip: true,
-            };
-            use std::collections::hash_map::Entry;
-            match clip_clusters.entry(key) {
-                Entry::Occupied(mut o) => {
-                    o.get_mut()
-                        .record_outward_clip(&oseq[clip_s..], mean_q, is_fwd, frag_hash);
-                }
-                Entry::Vacant(vac) => {
-                    vac.insert(ClipCluster::from_single_clip(
-                        &oseq[clip_s..],
+            let at_node_end = last.node_offset + last.ref_len == nd.len;
+
+            if sr >= MIN_RESCUE_CLIP_LEN || at_node_end {
+                record_one(
+                    clip_clusters,
+                    ClipBreakKey {
+                        gene_id: aln.gene_id,
+                        csg_pos: csg_break,
+                        is_right_clip: true,
+                    },
+                    &oseq[clip_s..],
+                    mean_q,
+                );
+            }
+
+            // Snap `1..=MAX_BOUNDARY_BLEED_BP` bleed past a donor exon boundary back to the exact
+            // exon end, prepending those bled bases so `outward[0]` aligns to intronic `+1`.
+            let bleed_len = last.ref_len as usize;
+            if aln.segs.len() >= 2
+                && last.node_offset == 0
+                && bleed_len > 0
+                && bleed_len <= MAX_BOUNDARY_BLEED_BP
+                && bleed_len <= clip_s
+            {
+                let prev = &aln.segs[aln.segs.len() - 2];
+                let prev_nd = &nodes[prev.node_id as usize];
+                if prev.node_offset + prev.ref_len == prev_nd.len {
+                    let bnd_csg = prev_nd.gene_seq_offset + prev_nd.len;
+                    record_one(
+                        clip_clusters,
+                        ClipBreakKey {
+                            gene_id: aln.gene_id,
+                            csg_pos: bnd_csg,
+                            is_right_clip: true,
+                        },
+                        &oseq[clip_s - bleed_len..],
                         mean_q,
-                        is_fwd,
-                        frag_hash,
-                    ));
+                    );
+                }
+            } else if !at_node_end
+                && last.node_id > 0
+                && (last.node_offset + last.ref_len) as usize <= MAX_BOUNDARY_BLEED_BP
+            {
+                let bleed = (last.node_offset + last.ref_len) as usize;
+                if bleed > 0 && bleed <= clip_s {
+                    let prev_nd = &nodes[(last.node_id - 1) as usize];
+                    let bnd_csg = prev_nd.gene_seq_offset + prev_nd.len;
+                    if bnd_csg == nd.gene_seq_offset {
+                        record_one(
+                            clip_clusters,
+                            ClipBreakKey {
+                                gene_id: aln.gene_id,
+                                csg_pos: bnd_csg,
+                                is_right_clip: true,
+                            },
+                            &oseq[clip_s - bleed..],
+                            mean_q,
+                        );
+                    }
                 }
             }
         }
     }
 
-    if sl >= MIN_RESCUE_CLIP_LEN && sl < oseq.len() {
+    if sl >= MIN_BOUNDARY_CLIP_LEN && sl < oseq.len() {
         let q_slice = &oqual[..sl];
         let q_sum: u32 = q_slice.iter().map(|&q| q.saturating_sub(33) as u32).sum();
         let mean_q = (q_sum / (q_slice.len().max(1) as u32)) as u8;
@@ -3475,29 +3534,82 @@ fn record_alignment_clips(
             let first = &aln.segs[0];
             let nd = &nodes[first.node_id as usize];
             let csg_break = nd.gene_seq_offset + first.node_offset;
-            let key = ClipBreakKey {
-                gene_id: aln.gene_id,
-                csg_pos: csg_break,
-                is_right_clip: false,
-            };
-            let take_n = sl.min(MAX_RESCUE_CLIP_LEN);
-            let mut rev_out = [0u8; MAX_RESCUE_CLIP_LEN];
-            for (d, slot) in rev_out.iter_mut().take(take_n).enumerate() {
-                *slot = oseq[sl - 1 - d];
-            }
-            use std::collections::hash_map::Entry;
-            match clip_clusters.entry(key) {
-                Entry::Occupied(mut o) => {
-                    o.get_mut()
-                        .record_outward_clip(&rev_out[..take_n], mean_q, is_fwd, frag_hash);
+            let at_node_start = first.node_offset == 0;
+
+            if sl >= MIN_RESCUE_CLIP_LEN || at_node_start {
+                let take_n = sl.min(MAX_RESCUE_CLIP_LEN);
+                let mut rev_out = [0u8; MAX_RESCUE_CLIP_LEN];
+                for (d, slot) in rev_out.iter_mut().take(take_n).enumerate() {
+                    *slot = oseq[sl - 1 - d];
                 }
-                Entry::Vacant(vac) => {
-                    vac.insert(ClipCluster::from_single_clip(
+                record_one(
+                    clip_clusters,
+                    ClipBreakKey {
+                        gene_id: aln.gene_id,
+                        csg_pos: csg_break,
+                        is_right_clip: false,
+                    },
+                    &rev_out[..take_n],
+                    mean_q,
+                );
+            }
+
+            // Snap `1..=MAX_BOUNDARY_BLEED_BP` bleed before an acceptor exon boundary back to the
+            // exact exon start, prepending those bled bases so `outward[0]` aligns to intronic `-1`.
+            let bleed_len = first.ref_len as usize;
+            if aln.segs.len() >= 2
+                && first.node_offset + first.ref_len == nd.len
+                && bleed_len > 0
+                && bleed_len <= MAX_BOUNDARY_BLEED_BP
+                && sl + bleed_len <= oseq.len()
+            {
+                let next = &aln.segs[1];
+                let next_nd = &nodes[next.node_id as usize];
+                if next.node_offset == 0 {
+                    let bnd_csg = next_nd.gene_seq_offset;
+                    let snap_sl = sl + bleed_len;
+                    let take_n = snap_sl.min(MAX_RESCUE_CLIP_LEN);
+                    let mut rev_out = [0u8; MAX_RESCUE_CLIP_LEN];
+                    for (d, slot) in rev_out.iter_mut().take(take_n).enumerate() {
+                        *slot = oseq[snap_sl - 1 - d];
+                    }
+                    record_one(
+                        clip_clusters,
+                        ClipBreakKey {
+                            gene_id: aln.gene_id,
+                            csg_pos: bnd_csg,
+                            is_right_clip: false,
+                        },
                         &rev_out[..take_n],
                         mean_q,
-                        is_fwd,
-                        frag_hash,
-                    ));
+                    );
+                }
+            } else if !at_node_start
+                && (first.node_id as usize) + 1 < nodes.len()
+                && (nd.len.saturating_sub(first.node_offset)) as usize <= MAX_BOUNDARY_BLEED_BP
+            {
+                let bleed = (nd.len.saturating_sub(first.node_offset)) as usize;
+                if bleed > 0 && sl + bleed <= oseq.len() {
+                    let next_nd = &nodes[(first.node_id as usize) + 1];
+                    let bnd_csg = next_nd.gene_seq_offset;
+                    if bnd_csg == nd.gene_seq_offset + nd.len {
+                        let snap_sl = sl + bleed;
+                        let take_n = snap_sl.min(MAX_RESCUE_CLIP_LEN);
+                        let mut rev_out = [0u8; MAX_RESCUE_CLIP_LEN];
+                        for (d, slot) in rev_out.iter_mut().take(take_n).enumerate() {
+                            *slot = oseq[snap_sl - 1 - d];
+                        }
+                        record_one(
+                            clip_clusters,
+                            ClipBreakKey {
+                                gene_id: aln.gene_id,
+                                csg_pos: bnd_csg,
+                                is_right_clip: false,
+                            },
+                            &rev_out[..take_n],
+                            mean_q,
+                        );
+                    }
                 }
             }
         }
@@ -4258,13 +4370,17 @@ pub(crate) fn process_paired_chunk_with_joint(
                     let s1_h = ws.scratch.seed.pass1_max_hits;
                     let s2_h = ws.scratch.seed_r2.pass1_max_hits;
                     if s1_n > 0 || s2_n > 0 {
-                        let same_single_gene = s1_n == 1
-                            && s2_n == 1
-                            && !ws.scratch.seed.gene_candidates.is_empty()
-                            && !ws.scratch.seed_r2.gene_candidates.is_empty();
-                        let need_span = s1_h >= 3 && s2_h >= 3 && !same_single_gene;
-                        let need_r1 = s1_n >= 2 || need_span;
-                        let need_r2 = s2_n >= 2 || need_span;
+                        // Repopulate per-mate `gene_candidates` whenever:
+                        // - a mate hit `>= 2` genes (potential split fusion), OR
+                        // - a mate had `>= 3` CSG hits and `R1 ∩ R2` intersection emptied its
+                        //   `gene_candidates` (discordant spanning fusion, retained-intron
+                        //   splice-flank read with an intronic mate, or long-ITD split read).
+                        // Same-gene concordant-seeded unmapped pairs already have populated
+                        // `gene_candidates`, so `is_empty()` avoids redundant work there too!
+                        let need_r1 = s1_n >= 2
+                            || (s1_h >= 3 && ws.scratch.seed.gene_candidates.is_empty());
+                        let need_r2 = s2_n >= 2
+                            || (s2_h >= 3 && ws.scratch.seed_r2.gene_candidates.is_empty());
                         if need_r1 || need_r2 {
                             let (r1_s, r1_a, r2_s, r2_a) = match align_cfg.strand_mode {
                                 StrandMode::ForwardFR => {

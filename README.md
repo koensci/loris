@@ -1,8 +1,12 @@
 # Loris (`loris`)
 
+<img src="docs/figures/loris_logo.png" align="right" width="165" alt="Loris logo" />
+
 **Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.**
 
 Built in safe pure Rust (`#![deny(unsafe_code)]`) on top of [Langur](https://github.com/koensci/langur)'s zero-copy memory-mapped Contiguous Splice Graph (`.lidx v2`) engine (`langur-core = "1.6.1"`), **Loris** replaces multi-tool `STAR` + BAM + `GATK` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with a single streaming FASTQ pass (**~12 s per 10M PE pairs standalone / ~15 s joint with full Langur `quant`**, `~465–950 MB` dirty footprint, **0 GB intermediate BAMs**), and supports direct zero-disk piping from `sracha` (`--interleaved -1 -` / `-1 -`).
+
+<br clear="right" />
 
 ---
 
@@ -54,14 +58,15 @@ cargo build --release
 
 ## Benchmark Summary (6 LongBench Human Cancer Cell Lines = 386.5M PE Pairs)
 
-Measured on native Apple Silicon (`arm64`, 16 CPUs, 64 GB RAM, `-t 16`) across `HCC827`, `H1975`, `H2228`, `H146`, `H69`, and `SHP77` against orthogonal **DepMap 24Q4 DNA somatic mutation & absolute copy-number/LOH truth**:
+Measured on native Apple Silicon (`arm64`, 16 CPUs, 64 GB RAM, `-t 16`, `loris v0.2.1`) across `HCC827`, `H1975`, `H2228`, `H146`, `H69`, and `SHP77` against orthogonal **DepMap 24Q4 DNA somatic mutation & absolute copy-number/LOH truth**:
 
-| Task / Metric | **Loris (single-pass)** | Multi-tool BAM Competitors |
+| Task / Metric | **Loris `v0.2.1` (single-pass)** | Multi-tool BAM Competitors |
 | :--- | :--- | :--- |
-| **Total wall-clock (all 6 lines, all 7 tasks)** | **`6.06 min`** (`48.8–62.6 s`/line) | `56.4 min` (`STAR` alone) / `~551 min` (parallelized 6-tool stack) |
-| **Peak RAM / Intermediate BAM disk** | **`9.06 GB` RSS (`6.49 GB` footprint) / `0.0 GB` BAMs** | `38.3 GB` RSS / `92.6 GB` BAMs |
-| **Expressed DNA somatic SNV recall (`DP >= 10`, `n=676`)** | **`93.5%`** (`211.8k` PASS SNVs, `31.7%` A>G+T>C) | `STAR+GATK -L`: `90.2%` (`546.6k` SNVs, `43.1%` A>G+T>C) · `STAR+bcftools`: `80.6%` (`1.61M` SNVs) |
-| **ASE vs. two-pass `STAR-WASP + GATK ASEReadCounter`** | **`Pearson r = 0.9693`, `MAE = 0.0221`** (`28,222` hets, 0 extra passes) | `78.2 min` + `25.9 GB` extra WASP BAMs (3 lines) |
+| **Total wall-clock (all 6 lines, all 7 tasks)** | **`5.23 min`** (`42.7–54.9 s`/line) | `56.4 min` (`STAR` alone) / `~551 min` (parallelized 6-tool stack) |
+| **Peak RAM / Intermediate BAM disk** | **`3.50 GB` RSS (`1.36 GB` dirty footprint) / `0.0 GB` BAMs** | `38.3 GB` RSS / `92.6 GB` BAMs |
+| **Expressed DNA somatic SNV recall (`DP >= 10`, `n=676`)** | **`93.8%`** (`210.3k` PASS SNVs, `Ti/Tv 2.22`, `31.8%` A>G+T>C) | `STAR+GATK -L`: `90.2%` (`546.6k` SNVs, `43.1%` A>G+T>C) · `STAR+bcftools`: `80.6%` (`1.61M` SNVs) |
+| **Expressed DNA somatic Indel recall (`n=49` union)** | **`57.1%`** (`28/49`, `34.5k` PASS indels, `EGFR` 15 bp del PASS) | `STAR+GATK -L`: `75.5%` (`37/49`, `89.8k` indels) · `STAR+bcftools`: `36.7%` (`18/49`, `87.9k` indels) |
+| **ASE vs. two-pass `STAR-WASP + GATK ASEReadCounter`** | **`Pearson r = 0.9697`, `MAE = 0.0221`** (`28,218` hets, 0 extra passes) | `78.2 min` + `25.9 GB` extra WASP BAMs (3 lines) |
 | **Arm-level CNV / LOH (5 lines, 195 arms, tumor-only)** | **`62.1%` 3-state CNV acc** · **`93.5%` LOH F1** (`94.7%` rec, `92.3%` prec) | `RNAseqCNV v1.2.2`: `59.5%` 3-state CNV acc (no LOH table) |
 | **Biosample QC, Fusions & Microbial Screen** | **`6/6` DepMap matches (`LOD 65.5–75.5`)**, `0.0–2.1%` contam, **`EML4–ALK` PASS**, `6/6` *Mycoplasma* `Clean` | `Somalier v0.3.7`: `3.7–9.5%` false `CHARR` contam on clean RNA-seq |
 

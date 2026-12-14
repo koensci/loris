@@ -1176,3 +1176,206 @@ chr3\tsim\texon\t2501\t3100\t.\t+\t.\tgene_id \"GPA\"; transcript_id \"TPA\"; ge
         );
     }
 }
+
+#[test]
+fn phase4_splice_flank_co_mismatch_veto_and_true_intron_dp() {
+    use loris_core::lann::{bind_lann_to_lidx, build_lann_from_files, BuildDbConfig, MmapAnn};
+    use loris_core::rescue::{ClipBreakKey, ClipCluster};
+
+    // 1. Unit check on `call_splice_flank_mutations`: mixed novel-splice-junction clips (70% WT intron
+    //    + 30% divergent novel exon) MUST emit 0 SNVs, while a genuine clonal +1 G>A splice mutation
+    //    (even with minor 12% novel-splice noise) MUST be called cleanly.
+    let intron_ref = b"GTAAGTCCATGCTTAGCTGA".to_vec();
+    let mut novel_exon = b"CCCGGATTGGCTAATTCGAC".to_vec();
+    // Ensure novel_exon differs at many positions from intron_ref
+    novel_exon[0] = b'C';
+
+    let mut mut_intron = intron_ref.clone();
+    mut_intron[0] = b'A'; // +1 G>A canonical donor mutation
+
+    let site_mixed = SpliceFlankSite {
+        gene_id: 0,
+        chrom_id: 0,
+        boundary_csg_pos: 100,
+        is_donor: true,
+        intron_base1_gpos: 1501,
+        is_pos_strand: true,
+        outward_intron_ref: intron_ref.clone(),
+    };
+    let site_clean = SpliceFlankSite {
+        gene_id: 1,
+        chrom_id: 0,
+        boundary_csg_pos: 200,
+        is_donor: true,
+        intron_base1_gpos: 2501,
+        is_pos_strand: true,
+        outward_intron_ref: intron_ref.clone(),
+    };
+
+    let mut clusters: FxHashMap<ClipBreakKey, ClipCluster> = FxHashMap::default();
+    let mixed_cl = clusters
+        .entry(ClipBreakKey {
+            gene_id: 0,
+            csg_pos: 100,
+            is_right_clip: true,
+        })
+        .or_default();
+    for i in 0..10u32 {
+        mixed_cl.record_outward_clip(&intron_ref, 35, true, 100 + i);
+    }
+    for i in 0..4u32 {
+        mixed_cl.record_outward_clip(&novel_exon, 35, false, 200 + i);
+    }
+
+    let clean_cl = clusters
+        .entry(ClipBreakKey {
+            gene_id: 1,
+            csg_pos: 200,
+            is_right_clip: true,
+        })
+        .or_default();
+    for i in 0..7u32 {
+        clean_cl.record_outward_clip(&mut_intron, 35, i % 2 == 0, 300 + i);
+    }
+    // Single unrelated divergent clip (~12.5%) must NOT veto the 7/8 clonal splice mutation
+    clean_cl.record_outward_clip(&novel_exon, 35, true, 400);
+
+    let sf_calls = call_splice_flank_mutations(&clusters, &[site_mixed, site_clean], 3, 2);
+    assert!(
+        !sf_calls.iter().any(|c| c.gene_id == 0),
+        "mixed novel-splice-junction cluster MUST emit 0 SNVs, got {sf_calls:#?}"
+    );
+    let clean_hit = sf_calls
+        .iter()
+        .find(|c| c.gene_id == 1 && c.pos == 2501 && c.ref_base == b'G' && c.alt_base == b'A')
+        .unwrap_or_else(|| panic!("expected clean +1 G>A call on gene 1, got {sf_calls:#?}"));
+    assert!(clean_hit.is_canonical_gt_ag);
+    assert_eq!(clean_hit.alt_count, 7);
+    assert_eq!(clean_hit.total_flank_clips, 8);
+
+    // 2. End-to-end check through `call_variants`:
+    //    - High mature-exon depth (1000x) MUST NOT dilute a 7/7 clonal +1 G>A canonical splice site
+    //      (which passes with `min_dp = 5` at ±1..2 bp),
+    //    - While a +6 intronic SNV at DP=7 MUST be filtered `LOW_DEPTH` (keeps `cfg.min_dp = 10`).
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_0409);
+    let mut chr1 = rng.random_dna(5000);
+    chr1[1500..1520].copy_from_slice(&intron_ref);
+    chr1[2498] = b'A';
+    chr1[2499] = b'G';
+
+    let fa_p = dir.path().join("ref.fa");
+    let gtf_p = dir.path().join("genes.gtf");
+    let lidx_p = dir.path().join("idx.lidx");
+    let lann_p = dir.path().join("db.lann");
+    std::fs::write(&fa_p, format!(">chr1\n{}\n", String::from_utf8_lossy(&chr1))).unwrap();
+    let gtf = concat!(
+        "chr1\ttest\tgene\t501\t3500\t.\t+\t.\tgene_id \"G1\"; gene_name \"AARS1_SIM\";\n",
+        "chr1\ttest\ttranscript\t501\t3500\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        "chr1\ttest\texon\t501\t1500\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        "chr1\ttest\texon\t2501\t3500\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        "chr1\ttest\tCDS\t601\t1500\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\";\n",
+        "chr1\ttest\tCDS\t2501\t3200\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\";\n",
+    );
+    std::fs::write(&gtf_p, gtf).unwrap();
+    let mut icfg = variant_grade_index_config();
+    icfg.minimizer_k = 13;
+    icfg.minimizer_w = 5;
+    build_variant_index(&fa_p, &gtf_p, &lidx_p, &icfg).unwrap();
+    build_lann_from_files(
+        &lann_p,
+        &BuildDbConfig {
+            lidx_path: Some(lidx_p.clone()),
+            fasta_path: Some(fa_p),
+            include_builtin_grch38_masks: false,
+            ..BuildDbConfig::default()
+        },
+    )
+    .unwrap();
+
+    let idx = MmapIndex::open(&lidx_p).unwrap();
+    let ann = MmapAnn::open(&lann_p).unwrap();
+    let binding = bind_lann_to_lidx(&ann, &idx).unwrap();
+    let orf = OrfAnnotator::from_gtf(&gtf_p, &idx).unwrap();
+
+    // Build synthetic ProfileResult with 1000x mature exon depth AND a 7-clip donor cluster
+    // carrying both a canonical +1 G>A (pos 1501) and a +6 T>C (pos 1506) substitution.
+    let depth_store = GeneDepthStore::new(&idx);
+    depth_store.add_csg_interval(0, 0, 1000);
+    for _ in 0..999 {
+        depth_store.add_csg_interval(0, 950, 1000);
+    }
+    let mut clip_clusters: FxHashMap<ClipBreakKey, ClipCluster> = FxHashMap::default();
+    let mut dual_mut = intron_ref.clone();
+    dual_mut[0] = b'A'; // +1 G>A (canonical GT/AG -> min_dp = 5 -> PASS)
+    dual_mut[5] = b'C'; // +6 T>C (non-canonical ±3..20 -> min_dp = 10 -> LOW_DEPTH)
+    let cl = clip_clusters
+        .entry(ClipBreakKey {
+            gene_id: 0,
+            csg_pos: 1000,
+            is_right_clip: true,
+        })
+        .or_default();
+    for i in 0..7u32 {
+        cl.record_outward_clip(&dual_mut, 35, i % 2 == 0, 500 + i);
+    }
+
+    let prof = ProfileResult {
+        total_reads: 1000,
+        mapped_reads: 1000,
+        variant_pass_reads: 1000,
+        paralog_filtered_reads: 0,
+        decoy_filtered_reads: 0,
+        overlapping_gene_tie_reads: 0,
+        resolved_strand_mode: StrandMode::ForwardFR,
+        mean_read_len: 100.0,
+        mean_frag_len: Some(200.0),
+        elapsed_secs: 0.01,
+        allele_obs: FxHashMap::<u64, AlleleObs>::default(),
+        indel_obs: Default::default(),
+        jnc_reach: Default::default(),
+        cis_alt_jnc: Default::default(),
+        clip_clusters,
+        fp_counts: Vec::new(),
+        microbial: Default::default(),
+        fusions: Default::default(),
+        depths: depth_store.finalize_depths(),
+        vbem: langur_core::quant::VbemResult {
+            tx_counts: vec![100.0; idx.transcripts().len()],
+            tx_tpm: vec![50.0; idx.transcripts().len()],
+            gene_counts: vec![100.0; idx.genes().len()],
+            gene_tpm: vec![50.0; idx.genes().len()],
+            tx_eff_len: vec![400.0; idx.transcripts().len()],
+            num_components: 0,
+            total_iters: 0,
+        },
+    };
+
+    let calls = call_variants(
+        &idx,
+        &prof,
+        Some(&ann),
+        Some(&binding),
+        Some(&orf),
+        None,
+        None,
+        &VariantCallConfig::default(),
+    );
+
+    let canon = calls
+        .iter()
+        .find(|c| c.pos == 1501 && c.ref_seq.as_str() == "G" && c.alt_seq.as_str() == "A")
+        .unwrap_or_else(|| panic!("expected +1 G>A call, got {calls:#?}"));
+    assert!(
+        canon.is_pass(),
+        "clonal +1 G>A (DP=7, ALT=7) MUST remain PASS even at 1000x mature exon depth, got {:?}",
+        canon.filters
+    );
+    assert_eq!(canon.dp, 7, "intronic DP must reflect true intronic clip coverage, not 1000x exon depth");
+    assert_eq!(canon.orf.consequence, CodingConsequence::SpliceRegion);
+
+    assert!(
+        !calls.iter().any(|c| c.pos == 1506),
+        "non-canonical +6 T>C at DP=7 MUST be suppressed (requires cfg.min_dp=10), got {calls:#?}"
+    );
+}

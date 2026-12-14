@@ -4,6 +4,15 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-13
+
+### Fixed & Improved
+- **Canonical `±20 bp` intronic splice-flank mutation rescue ([rescue.rs](crates/loris-core/src/rescue.rs), [pileup.rs](crates/loris-core/src/pileup.rs), [variants.rs](crates/loris-core/src/variants.rs)):**
+  - Switched intronic splice-flank `DP` from mature spliced-exon depth (`near_exon_dp`) to true intronic clip coverage (`total_flank_clips`), with real `alt_fwd`/`alt_rev`/`mean_bq` and `min_dp = 5` strictly restricted to canonical `±1–2 bp` `GT/AG` sites (keeping `cfg.min_dp = 10` across `±3–20 bp`).
+  - Added exon-boundary clip bleed snapping (`1..=6 bp` mapped / `1..=8 bp` unmapped) and single-mate unmapped re-seeding when the paired mate falls inside a retained intron, rescuing canonical DepMap `Splice_Site` mutations (`H69 EIF3J`, `SHP77 AARS1`) as `PASS`.
+  - Added a per-site co-mismatch veto (`>= 2` other intronic positions in `12–20 bp` carrying comparable `>= 12%` non-ref support) that rejects mixed novel-splice-junction clip sub-populations sharing an exon boundary, eliminating `1,472` false-positive `Splice_Region` calls across the 6-line LongBench cohort while raising pooled `Ti/Tv` (`2.20 → 2.22`) and DepMap DNA SNV recall (`93.5% → 93.8%`).
+- **Branding:** Added official Loris hex logo assets under `docs/figures/` and embedded the logo in `README.md`.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
