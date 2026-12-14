@@ -233,6 +233,7 @@ fn refresh_decoy_mins_from_fresh_mins(idx: &MmapIndex, seed: &mut SeedScratch) {
             }
         }
     }
+    seed.decoy_mins_fresh = true;
 }
 
 /// Lightweight local window ungapped/gapped partner scorer on a decoy contig when only one mate
@@ -396,47 +397,70 @@ pub fn filter_paired_for_variants(
             || primary.mate_3p.total_mismatches() > 0);
 
     if needs_decoy_check {
-        // Ensure scratch.seed.mins / seed_r2.mins are fresh (on paired reads >= k they already are,
-        // refresh defensively if empty).
-        let h = idx.header();
-        let k = h.minimizer_k as usize;
-        let w = h.minimizer_w as usize;
-        let hash_bits = idx.hash_bits();
-
-        let (r1_clean, r1_has_n) = if is_clean_upper_acgt(r1_raw) {
-            (true, false)
-        } else {
-            scratch.fwd_norm.clear();
-            (false, append_normalized(r1_raw, &mut scratch.fwd_norm))
-        };
-        let (r2_clean, r2_has_n) = if is_clean_upper_acgt(r2_raw) {
-            (true, false)
-        } else {
-            scratch.r2_fwd_norm.clear();
-            (false, append_normalized(r2_raw, &mut scratch.r2_fwd_norm))
-        };
-        let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
-        let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
-
-        if scratch.seed.mins.is_empty() && r1_seq.len() >= k {
-            scratch
-                .seed
-                .extract_minimizers(r1_seq, k, w, hash_bits, r1_has_n);
+        // Fast path: `collect_paired_seeds_from_mins` already scanned all minimizers and set
+        // `decoy_mins_fresh = true`. Only re-probe `MinimizerTable` when `try_fast_inline_pair`
+        // short-circuited (`decoy_mins_fresh == false`).
+        if !scratch.seed.decoy_mins_fresh {
+            let h = idx.header();
+            let k = h.minimizer_k as usize;
+            if scratch.seed.mins.is_empty() && r1_raw.len() >= k {
+                let (r1_clean, r1_has_n) = if is_clean_upper_acgt(r1_raw) {
+                    (true, false)
+                } else {
+                    scratch.fwd_norm.clear();
+                    (false, append_normalized(r1_raw, &mut scratch.fwd_norm))
+                };
+                let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
+                scratch.seed.extract_minimizers(
+                    r1_seq,
+                    k,
+                    h.minimizer_w as usize,
+                    idx.hash_bits(),
+                    r1_has_n,
+                );
+            }
+            refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
         }
-        if scratch.seed_r2.mins.is_empty() && r2_seq.len() >= k {
-            scratch
-                .seed_r2
-                .extract_minimizers(r2_seq, k, w, hash_bits, r2_has_n);
+        if !scratch.seed_r2.decoy_mins_fresh {
+            let h = idx.header();
+            let k = h.minimizer_k as usize;
+            if scratch.seed_r2.mins.is_empty() && r2_raw.len() >= k {
+                let (r2_clean, r2_has_n) = if is_clean_upper_acgt(r2_raw) {
+                    (true, false)
+                } else {
+                    scratch.r2_fwd_norm.clear();
+                    (false, append_normalized(r2_raw, &mut scratch.r2_fwd_norm))
+                };
+                let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
+                scratch.seed_r2.extract_minimizers(
+                    r2_seq,
+                    k,
+                    h.minimizer_w as usize,
+                    idx.hash_bits(),
+                    r2_has_n,
+                );
+            }
+            refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed_r2);
         }
-
-        // CRITICAL: rebuild decoy_mins directly from fresh `mins` (never trust stale `decoy_mins`!)
-        refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
-        refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed_r2);
 
         let d1_has = scratch.seed.has_any_decoy_posting;
         let d2_has = scratch.seed_r2.has_any_decoy_posting;
 
         if d1_has || d2_has {
+            let (r1_clean, r1_has_n) = if is_clean_upper_acgt(r1_raw) {
+                (true, false)
+            } else {
+                scratch.fwd_norm.clear();
+                (false, append_normalized(r1_raw, &mut scratch.fwd_norm))
+            };
+            let (r2_clean, r2_has_n) = if is_clean_upper_acgt(r2_raw) {
+                (true, false)
+            } else {
+                scratch.r2_fwd_norm.clear();
+                (false, append_normalized(r2_raw, &mut scratch.r2_fwd_norm))
+            };
+            let r1_seq = if r1_clean { r1_raw } else { &scratch.fwd_norm };
+            let r2_seq = if r2_clean { r2_raw } else { &scratch.r2_fwd_norm };
             let max_r1 = (r1_seq.len() as i32) * cfg.match_score;
             let max_r2 = (r2_seq.len() as i32) * cfg.match_score;
             let reject_threshold = best_score.saturating_sub(decoy_margin);
@@ -702,16 +726,18 @@ pub fn filter_single_for_variants(
         && (decoy_mask.alignment_touches_decoy(idx, &primary) || primary.total_mismatches() > 0);
 
     if needs_decoy_check {
-        let (clean, has_n) = if is_clean_upper_acgt(raw_seq) {
-            (true, false)
-        } else {
-            scratch.fwd_norm.clear();
-            (false, append_normalized(raw_seq, &mut scratch.fwd_norm))
-        };
-        let q_seq = if clean { raw_seq } else { &scratch.fwd_norm };
-        refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
+        if !scratch.seed.decoy_mins_fresh {
+            refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
+        }
 
         if scratch.seed.has_any_decoy_posting {
+            let (clean, has_n) = if is_clean_upper_acgt(raw_seq) {
+                (true, false)
+            } else {
+                scratch.fwd_norm.clear();
+                (false, append_normalized(raw_seq, &mut scratch.fwd_norm))
+            };
+            let q_seq = if clean { raw_seq } else { &scratch.fwd_norm };
             collect_decoy_seeds(
                 idx,
                 q_seq.len() as u32,

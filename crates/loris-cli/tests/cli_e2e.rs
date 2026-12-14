@@ -666,3 +666,171 @@ fn cli_multi_lane_sample_name_bq_floor_and_cohort_merge() {
         "expected HomAlt vs HomAlt concordant=1, got:\n{kin_txt}"
     );
 }
+
+#[test]
+fn cli_joint_emit_langur_quant_and_novel_sj_pe_and_se_stdin() {
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1214);
+    let mut chr1 = rng.random_dna(4000);
+    // Annotated E1 201..400, E2 1401..2200; cryptic exon 801..880; canonical AATAAA near 1920
+    chr1[400..402].copy_from_slice(b"GT");
+    chr1[798..800].copy_from_slice(b"AG");
+    chr1[880..882].copy_from_slice(b"GT");
+    chr1[1398..1400].copy_from_slice(b"AG");
+    chr1[1894..1900].copy_from_slice(b"AATAAA");
+    chr1[1920..1936].copy_from_slice(b"CGTGCGTGCGTGCGTG");
+
+    let fa_p = dir.path().join("ref.fa");
+    let gtf_p = dir.path().join("ref.gtf");
+    std::fs::write(
+        &fa_p,
+        format!(">chr1\n{}\n", std::str::from_utf8(&chr1).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        &gtf_p,
+        "chr1\tsim\texon\t201\t400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n\
+         chr1\tsim\texon\t1401\t2200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+    let pas_bed = dir.path().join("pas.bed");
+    std::fs::write(
+        &pas_bed,
+        "chr1\t1740\t1760\tPAS1\t10\t+\nchr1\t2170\t2190\tPAS2\t10\t+\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_loris");
+    let lidx_p = dir.path().join("joint.lidx");
+    assert!(Command::new(bin)
+        .args([
+            "index",
+            "--fasta",
+            fa_p.to_str().unwrap(),
+            "--gtf",
+            gtf_p.to_str().unwrap(),
+            "--k",
+            "13",
+            "--w",
+            "5",
+            "-o",
+            lidx_p.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let tx: Vec<u8> = [&chr1[200..400], &chr1[1400..2200]].concat();
+    let mut inter_pe = Vec::new();
+    let mut se_stream = Vec::new();
+    for i in 0..80usize {
+        let s = (i * 7) % (tx.len() - 220);
+        let r1 = &tx[s..s + 80];
+        let r2 = langur_core::seq::revcomp(&tx[s + 140..s + 220]);
+        let q = "I".repeat(80);
+        writeln!(inter_pe, "@p{i}/1\n{}\n+\n{q}", std::str::from_utf8(r1).unwrap()).unwrap();
+        writeln!(inter_pe, "@p{i}/2\n{}\n+\n{q}", std::str::from_utf8(&r2).unwrap()).unwrap();
+        let se_len = if i % 2 == 0 { 50 } else { 80 };
+        let se = &tx[s..s + se_len];
+        let qs = "I".repeat(se_len);
+        writeln!(se_stream, "@s{i}\n{}\n+\n{qs}", std::str::from_utf8(se).unwrap()).unwrap();
+    }
+    // Add 5 cryptic donor + 5 poly(A) pairs to the interleaved stream
+    let mate_e2 = langur_core::seq::revcomp(&chr1[1500..1580]);
+    for i in 0..5usize {
+        let mut r1 = Vec::new();
+        r1.extend_from_slice(&chr1[335 - i..400]);
+        r1.extend_from_slice(&chr1[800..835 - i]);
+        let q1 = "I".repeat(r1.len());
+        let q2 = "I".repeat(mate_e2.len());
+        writeln!(inter_pe, "@c{i}/1\n{}\n+\n{q1}", std::str::from_utf8(&r1).unwrap()).unwrap();
+        writeln!(inter_pe, "@c{i}/2\n{}\n+\n{q2}", std::str::from_utf8(&mate_e2).unwrap()).unwrap();
+
+        let mut pa = Vec::new();
+        pa.extend_from_slice(&chr1[1845 - i..1920]);
+        pa.extend_from_slice(&[b'A'; 20]);
+        let qp = "I".repeat(pa.len());
+        writeln!(inter_pe, "@pa{i}/1\n{}\n+\n{qp}", std::str::from_utf8(&pa).unwrap()).unwrap();
+        writeln!(inter_pe, "@pa{i}/2\n{}\n+\n{q2}", std::str::from_utf8(&mate_e2).unwrap()).unwrap();
+    }
+
+    // 1. PE interleaved stdin (`sracha` style) -> Loris + Langur quant + APA + novel SJ/PAS
+    let pe_loris = dir.path().join("pe_loris");
+    let pe_quant = dir.path().join("pe_quant/sample");
+    let pe_sj = dir.path().join("pe_disc/novel_sj.tsv");
+    let pe_pas = dir.path().join("pe_disc/novel_pas.bed");
+    let mut child = Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "profile",
+            "-x",
+            lidx_p.to_str().unwrap(),
+            "--interleaved",
+            "-1",
+            "-",
+            "--sample-name",
+            "SRA_PE",
+            "-o",
+            pe_loris.to_str().unwrap(),
+            "--emit-langur-quant",
+            pe_quant.to_str().unwrap(),
+            "--apa-bed",
+            pas_bed.to_str().unwrap(),
+            "--bias-correct",
+            "--emit-novel-sj",
+            pe_sj.to_str().unwrap(),
+            "--emit-novel-pas",
+            pe_pas.to_str().unwrap(),
+            "--genome-fasta",
+            fa_p.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&inter_pe).unwrap();
+    assert!(child.wait().unwrap().success(), "PE joint stdin profile failed");
+
+    for suf in [".psi.gz", ".apa.gz", ".gene.tpm.gz", ".isoform.tpm.gz", ".jnc.gz", ".map.gz"] {
+        let p = std::path::PathBuf::from(format!("{}{suf}", pe_quant.display()));
+        assert!(p.exists(), "missing joint PE quant output {p:?}");
+    }
+    let sj_txt = std::fs::read_to_string(&pe_sj).unwrap();
+    assert!(sj_txt.contains("401\t800"), "expected cryptic junction 401..800 in {sj_txt}");
+    let pas_txt = std::fs::read_to_string(&pe_pas).unwrap();
+    assert!(pas_txt.contains("chr1\t"), "expected de novo PAS in {pas_txt}");
+
+    // 2. SE stdin (`sracha --split split-spot` style) -> Loris + Langur quant + APA
+    let se_loris = dir.path().join("se_loris");
+    let se_quant = dir.path().join("se_quant/sample");
+    let mut child_se = Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "profile",
+            "-x",
+            lidx_p.to_str().unwrap(),
+            "-1",
+            "-",
+            "--sample-name",
+            "SRA_SE",
+            "-o",
+            se_loris.to_str().unwrap(),
+            "--emit-langur-quant",
+            se_quant.to_str().unwrap(),
+            "--apa-bed",
+            pas_bed.to_str().unwrap(),
+            "--bias-correct",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_se.stdin.take().unwrap().write_all(&se_stream).unwrap();
+    assert!(child_se.wait().unwrap().success(), "SE joint stdin profile failed");
+
+    for suf in [".psi.gz", ".apa.gz", ".gene.tpm.gz", ".isoform.tpm.gz", ".jnc.gz", ".map.gz"] {
+        let p = std::path::PathBuf::from(format!("{}{suf}", se_quant.display()));
+        assert!(p.exists(), "missing joint SE quant output {p:?}");
+    }
+    assert!(dir.path().join("se_loris.qc.tsv").exists());
+}

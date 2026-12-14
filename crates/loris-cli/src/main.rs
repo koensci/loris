@@ -7,7 +7,10 @@ use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use langur_core::align::StrandMode;
+use langur_core::discover::DiscoverConfig;
 use langur_core::index::MmapIndex;
+use langur_core::io::QuantConfig;
+use langur_core::quant::ApaConfig;
 use loris_core::align_filter::DecoyNodeMask;
 use loris_core::ase::{call_ase, write_ase_genes_tsv_gz, write_ase_snps_tsv_gz, AseConfig};
 use loris_core::cis_splice::{
@@ -33,6 +36,9 @@ use loris_core::fusion::{
     StagedFusionCandidates,
 };
 use loris_core::index_preset::{build_variant_index, variant_grade_index_config};
+use loris_core::joint::{
+    run_single_pass_joint_compact_deferred, JointDiscoverOptions, JointOptions,
+};
 use loris_core::lann::{
     bind_lann_to_lidx, build_lann_from_files, BuildDbConfig, LannBinding, MicrobialCategory, MmapAnn,
 };
@@ -41,8 +47,8 @@ use loris_core::microbial::{
 };
 use loris_core::orf::OrfAnnotator;
 use loris_core::pileup::{
-    run_single_pass_profile_compact, run_single_pass_profile_compact_deferred, CompactAlleleObsMap,
-    PendingPostPass, ProfileConfig, ProfileResult, TrackedSiteIndex,
+    run_single_pass_profile_compact, CompactAlleleObsMap, PendingPostPass, ProfileConfig,
+    ProfileResult, TrackedSiteIndex,
 };
 use loris_core::variants::{
     extract_variant_candidates, finalize_variant_candidates, write_variants_tsv_gz,
@@ -230,6 +236,32 @@ enum Commands {
         /// Minimum alignment-score margin over genomic decoys (default 6).
         #[arg(long = "decoy-margin", default_value_t = 6)]
         decoy_margin: i32,
+        /// Optional Langur `quant` output prefix to emit splicing PSI, gene/isoform TPM, junctions,
+        /// and library QC (`.psi.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.jnc.gz`, `.map.gz`, plus
+        /// `.apa.gz` with `--apa-bed`) in the exact same single alignment pass.
+        #[arg(long = "emit-langur-quant")]
+        emit_langur_quant: Option<PathBuf>,
+        /// Optional 3'-UTR PAS BED/TSV file for Langur APA quantification (requires `--emit-langur-quant`).
+        #[arg(long = "apa-bed")]
+        apa_bed: Option<PathBuf>,
+        /// Enable Langur 5'-hexamer + GC bias correction when `--emit-langur-quant` is set.
+        #[arg(long = "bias-correct", default_value_t = false)]
+        bias_correct: bool,
+        /// Number of complex-event Gibbs posterior draws for Langur PSI (default 100; 0 disables Gibbs).
+        #[arg(long = "gibbs-samples", default_value_t = 100)]
+        gibbs_samples: usize,
+        /// Optional single-pass novel cryptic splice-junction TSV output (requires `--genome-fasta`; no `.lidx` rebuild).
+        #[arg(long = "emit-novel-sj")]
+        emit_novel_sj: Option<PathBuf>,
+        /// Optional single-pass de novo poly(A) cleavage-site BED output (requires `--genome-fasta`; no `.lidx` rebuild).
+        #[arg(long = "emit-novel-pas")]
+        emit_novel_pas: Option<PathBuf>,
+        /// Reference genome FASTA (ideally with companion `.fai`) for Pass-2 resolution of `--emit-novel-sj` / `--emit-novel-pas`.
+        #[arg(long = "genome-fasta")]
+        genome_fasta: Option<PathBuf>,
+        /// Minimum supporting reads per discovered novel junction/PAS (default 3).
+        #[arg(long = "discover-min-reads", default_value_t = 3)]
+        discover_min_reads: u32,
     },
 
     /// Run multi-sample cohort profiling + pairwise sample-swap kinship matrix (mmap `.lidx` once).
@@ -1565,12 +1597,30 @@ fn run(cli: Cli) -> Result<()> {
             min_vaf,
             paralog_margin,
             decoy_margin,
+            emit_langur_quant,
+            apa_bed,
+            bias_correct,
+            gibbs_samples,
+            emit_novel_sj,
+            emit_novel_pas,
+            genome_fasta,
+            discover_min_reads,
         } => {
             let strand_mode = StrandMode::parse_keyword(&stranded).ok_or_else(|| {
                 LorisError::InvalidParam(format!(
                     "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
                 ))
             })?;
+            if apa_bed.is_some() && emit_langur_quant.is_none() {
+                return Err(LorisError::InvalidParam(
+                    "--apa-bed requires --emit-langur-quant <prefix>".into(),
+                ));
+            }
+            if (emit_novel_sj.is_some() || emit_novel_pas.is_some()) && genome_fasta.is_none() {
+                return Err(LorisError::InvalidParam(
+                    "--emit-novel-sj / --emit-novel-pas requires --genome-fasta <path>".into(),
+                ));
+            }
             if let Some(ref gp) = gtf {
                 verify_readable_file(gp)?;
             }
@@ -1582,6 +1632,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(ref bp) = cnv_baseline {
                 verify_readable_file(bp)?;
+            }
+            if let Some(ref ap) = apa_bed {
+                verify_readable_file(ap)?;
+            }
+            if let Some(ref fa) = genome_fasta {
+                verify_readable_file(fa)?;
             }
             let idx = MmapIndex::open(&index)?;
             let decoy_mask = DecoyNodeMask::build(&idx);
@@ -1595,8 +1651,8 @@ fn run(cli: Cli) -> Result<()> {
             };
 
             let mut cfg = ProfileConfig {
-                r1,
-                r2,
+                r1: r1.clone(),
+                r2: r2.clone(),
                 interleaved,
                 min_bq,
                 paralog_margin,
@@ -1605,14 +1661,64 @@ fn run(cli: Cli) -> Result<()> {
             };
             cfg.align.strand_mode = strand_mode;
 
+            let n_threads = rayon::current_num_threads().max(1);
+            let joint_quant = emit_langur_quant.map(|q_prefix| {
+                let mut qcfg = QuantConfig {
+                    r1: r1.clone(),
+                    r2: r2.clone(),
+                    interleaved,
+                    out_prefix: q_prefix,
+                    index_label: index
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("graph.lidx")
+                        .to_owned(),
+                    bias_correct,
+                    chunk_size: 8_192,
+                    chunks_per_wave: (n_threads * 2).clamp(4, 16),
+                    ..QuantConfig::default()
+                };
+                qcfg.align.strand_mode = strand_mode;
+                qcfg.events.gibbs_samples = gibbs_samples;
+                if let Some(ref pas_path) = apa_bed {
+                    qcfg.apa = ApaConfig {
+                        enabled: true,
+                        pas_bed: Some(pas_path.clone()),
+                        ..ApaConfig::default()
+                    };
+                }
+                qcfg
+            });
+            let joint_discover = if emit_novel_sj.is_some() || emit_novel_pas.is_some() {
+                Some(JointDiscoverOptions {
+                    genome_fasta: genome_fasta.expect("validated above"),
+                    sj_out: emit_novel_sj,
+                    pas_out: emit_novel_pas.clone(),
+                    config: DiscoverConfig {
+                        strand_mode,
+                        min_reads: discover_min_reads,
+                        discover_pas: emit_novel_pas.is_some(),
+                        ..DiscoverConfig::default()
+                    },
+                })
+            } else {
+                None
+            };
+            let joint_opts = JointOptions {
+                quant: joint_quant,
+                discover: joint_discover,
+            };
+
             let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
-            let (mut profile, pending_vbem) = run_single_pass_profile_compact_deferred(
-                &idx,
-                &decoy_mask,
-                &tracked,
-                Some(&microbial_screen),
-                &cfg,
-            )?;
+            let (mut profile, pending_vbem, mut pending_joint) =
+                run_single_pass_joint_compact_deferred(
+                    &idx,
+                    &decoy_mask,
+                    &tracked,
+                    Some(&microbial_screen),
+                    &cfg,
+                    &joint_opts,
+                )?;
             // Streaming-only pre-pass indices are never read in post-pass; drop immediately.
             drop(microbial_screen);
             drop(tracked);
@@ -1687,6 +1793,28 @@ fn run(cli: Cli) -> Result<()> {
                 metrics.resolved_strand_mode.short_code(),
                 summary,
             );
+            // Run Langur post-passes sequentially AFTER all Loris heap is released so Peak #2 never overlaps.
+            if let Some(qsum) = pending_joint.finish_quant(&idx)? {
+                println!(
+                    "Langur quant (joint) done | events={} apa_genes={} strand={} (vbem={:.2}s events={:.2}s write={:.2}s)",
+                    qsum.num_events,
+                    qsum.num_apa_genes,
+                    qsum.resolved_strand_mode.short_code(),
+                    qsum.vbem_secs,
+                    qsum.events_secs,
+                    qsum.write_secs,
+                );
+            }
+            if let Some((jncs, pas, dsum)) = pending_joint.finish_discover(&idx)? {
+                println!(
+                    "Langur discover (joint) done | novel_sj={} novel_pas={} (clips={} polya={} pass2={:.2}s)",
+                    jncs.len(),
+                    pas.len(),
+                    dsum.boundary_clips_collected,
+                    dsum.polya_clips_collected,
+                    dsum.pass2_secs,
+                );
+            }
         }
 
         Commands::CohortQc {

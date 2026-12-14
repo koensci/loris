@@ -14,6 +14,7 @@ pub mod fusion;
 pub mod indel;
 pub mod index_preset;
 pub mod io;
+pub mod joint;
 pub mod lann;
 pub mod microbial;
 pub mod orf;

@@ -41,16 +41,25 @@ use crate::rescue::{
     record_seeded_unmapped_clip, ClipBreakKey, ClipCluster, MAX_RESCUE_CLIP_LEN,
     MIN_RESCUE_CLIP_LEN,
 };
-use langur_core::align::seed::{collect_seeds_from_mins_pair, GeneAnchor};
+use langur_core::align::seed::{
+    collect_seeds_from_mins, collect_seeds_from_mins_pair, GeneAnchor,
+};
 use langur_core::align::{
     align_paired_reads, align_single_read, AlignConfig, AlignScratch,
     PairedAlignOutcome, PairedAlignment, ReadAlignment, SingleAlignOutcome, StrandMode,
 };
+use langur_core::discover::{
+    observe_paired_outcome_for_discover, observe_single_outcome_for_discover, DiscoverConfig,
+    SinglePassDiscoverWorker,
+};
 use langur_core::index::MmapIndex;
+use langur_core::io::{
+    record_paired_outcome_into_shard, record_single_outcome_into_shard, QuantConfig,
+};
 use langur_core::quant::{
     fld::{single_end_effective_length, FragLenAccum, FragLenDist},
     shard::compatible_txs_for_single,
-    solve_cc_vbem, VbemConfig, VbemResult,
+    solve_cc_vbem, ApaIndex, QuantShard, VbemConfig, VbemResult,
 };
 use langur_core::seq::{append_normalized, append_revcomp_normalized, is_clean_upper_acgt};
 use rayon::prelude::*;
@@ -1719,7 +1728,7 @@ const fn shard_for_fusion_span(k: &(u32, u32)) -> usize {
 
 /// Per-worker bounded local accumulator flushed periodically into `ShardedGlobalAccum` (when
 /// `n_threads > 1`) or accumulated directly (when `n_threads == 1`).
-struct ChunkAccum {
+pub(crate) struct ChunkAccum {
     total_reads: u64,
     mapped_reads: u64,
     variant_pass_reads: u64,
@@ -1740,7 +1749,7 @@ struct ChunkAccum {
 }
 
 impl ChunkAccum {
-    fn new(num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
+    pub(crate) fn new(num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
         Self {
             total_reads: 0,
             mapped_reads: 0,
@@ -1808,7 +1817,7 @@ impl GlobalScalars {
 }
 
 /// Shared 64-shard global accumulator eliminating `N`-worker HashMap replication and merge spikes.
-struct ShardedGlobalAccum {
+pub(crate) struct ShardedGlobalAccum {
     shards: [Mutex<AccumShard>; NUM_ACCUM_SHARDS],
     scalars: Mutex<GlobalScalars>,
     num_microbial_taxa: usize,
@@ -2049,7 +2058,7 @@ fn flush_jnc_reach_to_shards(
 }
 
 impl ShardedGlobalAccum {
-    fn new(num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
+    pub(crate) fn new(num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
         Self {
             shards: std::array::from_fn(|_| Mutex::new(AccumShard::default())),
             scalars: Mutex::new(GlobalScalars::new(num_fp_snps, num_microbial_taxa)),
@@ -2057,7 +2066,7 @@ impl ShardedGlobalAccum {
         }
     }
 
-    fn maybe_flush_worker(&self, ws: &mut WorkerState, worker_id: usize) {
+    pub(crate) fn maybe_flush_worker(&self, ws: &mut WorkerState, worker_id: usize) {
         ws.chunks_processed += 1;
         let acc = &mut ws.acc;
         if acc.clip_clusters.len() >= CLIP_FLUSH_THRESHOLD {
@@ -2902,7 +2911,7 @@ fn classify_auto_strand(n_sense: u64, n_anti: u64) -> StrandMode {
     }
 }
 
-fn probe_strand_paired(
+pub(crate) fn probe_strand_paired(
     idx: &MmapIndex,
     wave: &[(QualFastqChunk, QualFastqChunk)],
     base_cfg: &AlignConfig,
@@ -2955,7 +2964,7 @@ fn probe_strand_paired(
     classify_auto_strand(ts, ta)
 }
 
-fn probe_strand_single(
+pub(crate) fn probe_strand_single(
     idx: &MmapIndex,
     wave: &[QualFastqChunk],
     base_cfg: &AlignConfig,
@@ -3976,7 +3985,7 @@ fn rescue_unmapped_single_indels(
 }
 
 /// Reusable per-worker state persisted across all streamed chunks on one Rayon thread.
-struct WorkerState {
+pub(crate) struct WorkerState {
     acc: ChunkAccum,
     chunk_clips: FxHashMap<ClipBreakKey, ClipCluster>,
     scratch: AlignScratch,
@@ -3987,7 +3996,11 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    fn new(align_cfg: &AlignConfig, num_fp_snps: usize, num_microbial_taxa: usize) -> Self {
+    pub(crate) fn new(
+        align_cfg: &AlignConfig,
+        num_fp_snps: usize,
+        num_microbial_taxa: usize,
+    ) -> Self {
         Self {
             acc: ChunkAccum::new(num_fp_snps, num_microbial_taxa),
             chunk_clips: FxHashMap::default(),
@@ -3999,7 +4012,7 @@ impl WorkerState {
         }
     }
 
-    fn finish_into(
+    pub(crate) fn finish_into(
         self,
         sharded: Option<&ShardedGlobalAccum>,
         worker_id: usize,
@@ -4023,7 +4036,30 @@ impl WorkerState {
     }
 }
 
+pub(crate) struct JointQuantChunkCtx<'a> {
+    pub(crate) cfg: &'a QuantConfig,
+    pub(crate) locked_primer: Option<&'a [f64]>,
+    pub(crate) apa_idx: Option<&'a ApaIndex>,
+    pub(crate) shard: QuantShard,
+}
+
+pub(crate) struct JointDiscoverPairedCtx<'a> {
+    pub(crate) cfg: &'a DiscoverConfig,
+    pub(crate) align_cfg1: &'a AlignConfig,
+    pub(crate) align_cfg2: &'a AlignConfig,
+    pub(crate) scratch: &'a mut AlignScratch,
+    pub(crate) worker: &'a mut SinglePassDiscoverWorker,
+}
+
+pub(crate) struct JointDiscoverSingleCtx<'a> {
+    pub(crate) cfg: &'a DiscoverConfig,
+    pub(crate) align_cfg: &'a AlignConfig,
+    pub(crate) scratch: &'a mut AlignScratch,
+    pub(crate) worker: &'a mut SinglePassDiscoverWorker,
+}
+
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn process_paired_chunk(
     idx: &MmapIndex,
     decoy_mask: &DecoyNodeMask,
@@ -4036,6 +4072,37 @@ fn process_paired_chunk(
     c2: &QualFastqChunk,
     ws: &mut WorkerState,
 ) {
+    process_paired_chunk_with_joint(
+        idx,
+        decoy_mask,
+        tracked,
+        depths,
+        microbial,
+        align_cfg,
+        cfg,
+        c1,
+        c2,
+        ws,
+        None,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_paired_chunk_with_joint(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    depths: &GeneDepthStore,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
+    align_cfg: &AlignConfig,
+    cfg: &ProfileConfig,
+    c1: &QualFastqChunk,
+    c2: &QualFastqChunk,
+    ws: &mut WorkerState,
+    mut quant_ctx: Option<&mut JointQuantChunkCtx<'_>>,
+    mut disc_ctx: Option<&mut JointDiscoverPairedCtx<'_>>,
+) {
     let n = c1.len();
     ws.acc.total_reads += n as u64;
     for i in 0..n {
@@ -4046,6 +4113,32 @@ fn process_paired_chunk(
         ws.acc.read_len_sum += (s1.len() + s2.len()) as u64;
 
         let outcome = align_paired_reads(idx, s1, s2, align_cfg, &mut ws.scratch);
+        if let Some(qctx) = quant_ctx.as_deref_mut() {
+            record_paired_outcome_into_shard(
+                idx,
+                &outcome,
+                s1,
+                s2,
+                qctx.cfg,
+                qctx.locked_primer,
+                qctx.apa_idx,
+                &mut qctx.shard,
+                None,
+            );
+        }
+        if let Some(dctx) = disc_ctx.as_deref_mut() {
+            observe_paired_outcome_for_discover(
+                idx,
+                &outcome,
+                s1,
+                s2,
+                dctx.cfg,
+                dctx.align_cfg1,
+                dctx.align_cfg2,
+                dctx.scratch,
+                dctx.worker,
+            );
+        }
         if let PairedAlignOutcome::Mapped(ref pairs) = outcome {
             ws.acc.mapped_reads += 1;
             record_paired_ec(pairs, &mut ws.acc);
@@ -4150,68 +4243,110 @@ fn process_paired_chunk(
                 // Starting in `langur-core 1.6.1`, `align_paired_reads` intersects Pass-1 R1∩R2
                 // before Pass-2 anchor building, so `gene_candidates` on discordant/fusion/unmapped
                 // pairs omits non-intersecting partner genes (spanning pairs and split-fusion reads).
-                // Repopulate independent per-mate top-K candidates from the already-extracted `mins`
-                // so both `rescue_unmapped_pair_indels` and `screen_unmapped_pair_for_fusions` see
-                // complete per-mate candidates identically across `langur-core` 1.6.0 and 1.6.1+.
+                // Use `pass1_gene_count` and `pass1_max_hits` to skip redundant `.lidx` re-probing
+                // on 0-hit microbial/intronic/intergenic pairs, 1-2 hit noise, and same-gene pairs,
+                // repopulating independent per-mate candidates ONLY when a split fusion (>= 2 genes)
+                // or discordant spanning pair (both mates >= 3 hits on distinct genes) is possible.
                 let k = idx.header().minimizer_k as usize;
                 if s1.len() >= 12 && s2.len() >= 12 && (s1.len() >= k || s2.len() >= k) {
-                    let (r1_s, r1_a, r2_s, r2_a) = match align_cfg.strand_mode {
-                        StrandMode::ForwardFR => {
-                            if align_cfg.pair_is_rc {
-                                (true, false, false, true)
+                    let s1_n = ws.scratch.seed.pass1_gene_count;
+                    let s2_n = ws.scratch.seed_r2.pass1_gene_count;
+                    let s1_h = ws.scratch.seed.pass1_max_hits;
+                    let s2_h = ws.scratch.seed_r2.pass1_max_hits;
+                    if s1_n > 0 || s2_n > 0 {
+                        let same_single_gene = s1_n == 1
+                            && s2_n == 1
+                            && !ws.scratch.seed.gene_candidates.is_empty()
+                            && !ws.scratch.seed_r2.gene_candidates.is_empty();
+                        let need_span = s1_h >= 3 && s2_h >= 3 && !same_single_gene;
+                        let need_r1 = s1_n >= 2 || need_span;
+                        let need_r2 = s2_n >= 2 || need_span;
+                        if need_r1 || need_r2 {
+                            let (r1_s, r1_a, r2_s, r2_a) = match align_cfg.strand_mode {
+                                StrandMode::ForwardFR => {
+                                    if align_cfg.pair_is_rc {
+                                        (true, false, false, true)
+                                    } else {
+                                        (true, false, true, false)
+                                    }
+                                }
+                                StrandMode::ReverseRF => {
+                                    if align_cfg.pair_is_rc {
+                                        (false, true, true, false)
+                                    } else {
+                                        (false, true, false, true)
+                                    }
+                                }
+                                StrandMode::Unstranded | StrandMode::Auto => {
+                                    (true, true, true, true)
+                                }
+                            };
+                            if need_r1 && need_r2 {
+                                collect_seeds_from_mins_pair(
+                                    idx,
+                                    s1.len() as u32,
+                                    r1_s,
+                                    r1_a,
+                                    s2.len() as u32,
+                                    r2_s,
+                                    r2_a,
+                                    align_cfg.max_gene_candidates,
+                                    &mut ws.scratch.seed,
+                                    &mut ws.scratch.seed_r2,
+                                );
+                            } else if need_r1 {
+                                collect_seeds_from_mins(
+                                    idx,
+                                    s1.len() as u32,
+                                    r1_s,
+                                    r1_a,
+                                    align_cfg.max_gene_candidates,
+                                    &mut ws.scratch.seed,
+                                );
                             } else {
-                                (true, false, true, false)
+                                collect_seeds_from_mins(
+                                    idx,
+                                    s2.len() as u32,
+                                    r2_s,
+                                    r2_a,
+                                    align_cfg.max_gene_candidates,
+                                    &mut ws.scratch.seed_r2,
+                                );
                             }
                         }
-                        StrandMode::ReverseRF => {
-                            if align_cfg.pair_is_rc {
-                                (false, true, true, false)
-                            } else {
-                                (false, true, false, true)
-                            }
+                        if !ws.scratch.seed.gene_candidates.is_empty()
+                            || !ws.scratch.seed_r2.gene_candidates.is_empty()
+                        {
+                            rescue_unmapped_pair_indels(
+                                idx,
+                                decoy_mask,
+                                &ws.scratch,
+                                s1,
+                                q1,
+                                s2,
+                                q2,
+                                align_cfg,
+                                cfg.min_bq,
+                                &mut ws.acc,
+                                &mut ws.chunk_clips,
+                                &mut ws.indel_scratch,
+                                &mut ws.buf_a,
+                                &mut ws.buf_b,
+                            );
+                            screen_unmapped_pair_for_fusions(
+                                idx,
+                                decoy_mask,
+                                &mut ws.scratch,
+                                s1,
+                                s2,
+                                align_cfg,
+                                cfg.paralog_margin,
+                                cfg.decoy_margin,
+                                &mut ws.buf_a,
+                                &mut ws.acc.fusions,
+                            );
                         }
-                        StrandMode::Unstranded | StrandMode::Auto => (true, true, true, true),
-                    };
-                    collect_seeds_from_mins_pair(
-                        idx,
-                        s1.len() as u32,
-                        r1_s,
-                        r1_a,
-                        s2.len() as u32,
-                        r2_s,
-                        r2_a,
-                        align_cfg.max_gene_candidates,
-                        &mut ws.scratch.seed,
-                        &mut ws.scratch.seed_r2,
-                    );
-                    rescue_unmapped_pair_indels(
-                        idx,
-                        decoy_mask,
-                        &ws.scratch,
-                        s1,
-                        q1,
-                        s2,
-                        q2,
-                        align_cfg,
-                        cfg.min_bq,
-                        &mut ws.acc,
-                        &mut ws.chunk_clips,
-                        &mut ws.indel_scratch,
-                        &mut ws.buf_a,
-                        &mut ws.buf_b,
-                    );
-                    screen_unmapped_pair_for_fusions(
-                        idx,
-                        decoy_mask,
-                        &mut ws.scratch,
-                        s1,
-                        s2,
-                        align_cfg,
-                        cfg.paralog_margin,
-                        cfg.decoy_margin,
-                        &mut ws.buf_a,
-                        &mut ws.acc.fusions,
-                    );
+                    }
                 }
                 if let Some(ms) = microbial {
                     if !ms.is_empty() {
@@ -4227,6 +4362,7 @@ fn process_paired_chunk(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn process_single_chunk(
     idx: &MmapIndex,
     decoy_mask: &DecoyNodeMask,
@@ -4238,6 +4374,35 @@ fn process_single_chunk(
     ch: &QualFastqChunk,
     ws: &mut WorkerState,
 ) {
+    process_single_chunk_with_joint(
+        idx,
+        decoy_mask,
+        tracked,
+        depths,
+        microbial,
+        align_cfg,
+        cfg,
+        ch,
+        ws,
+        None,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_single_chunk_with_joint(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    depths: &GeneDepthStore,
+    microbial: Option<&MicrobialScreenIndex<'_>>,
+    align_cfg: &AlignConfig,
+    cfg: &ProfileConfig,
+    ch: &QualFastqChunk,
+    ws: &mut WorkerState,
+    mut quant_ctx: Option<&mut JointQuantChunkCtx<'_>>,
+    mut disc_ctx: Option<&mut JointDiscoverSingleCtx<'_>>,
+) {
     let n = ch.len();
     ws.acc.total_reads += n as u64;
     for i in 0..n {
@@ -4246,6 +4411,29 @@ fn process_single_chunk(
         ws.acc.read_len_sum += s.len() as u64;
 
         let outcome = align_single_read(idx, s, align_cfg, &mut ws.scratch);
+        if let Some(qctx) = quant_ctx.as_deref_mut() {
+            record_single_outcome_into_shard(
+                idx,
+                &outcome,
+                s,
+                qctx.cfg,
+                qctx.locked_primer,
+                qctx.apa_idx,
+                &mut qctx.shard,
+                None,
+            );
+        }
+        if let Some(dctx) = disc_ctx.as_deref_mut() {
+            observe_single_outcome_for_discover(
+                idx,
+                &outcome,
+                s,
+                dctx.cfg,
+                dctx.align_cfg,
+                dctx.scratch,
+                dctx.worker,
+            );
+        }
         if let SingleAlignOutcome::Mapped(ref alns) = outcome {
             ws.acc.mapped_reads += 1;
             record_single_ec(idx, alns, &mut ws.acc);
@@ -5029,6 +5217,31 @@ pub fn run_single_pass_profile_compact_deferred(
         }
     };
 
+    Ok(finalize_deferred_profile(
+        sharded,
+        worker_accs,
+        depths,
+        tracked.num_fp_snps,
+        num_microbial_taxa,
+        is_paired,
+        align_cfg.strand_mode,
+        &cfg.vbem,
+        t0,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_deferred_profile(
+    sharded: Option<ShardedGlobalAccum>,
+    worker_accs: Vec<ChunkAccum>,
+    depths: GeneDepthStore,
+    num_fp_snps: usize,
+    num_microbial_taxa: usize,
+    is_paired: bool,
+    resolved_strand_mode: StrandMode,
+    vbem_cfg: &VbemConfig,
+    t0: Instant,
+) -> (ProfileResult<CompactAlleleObsMap>, PendingPostPass) {
     if let Some(sharded) = sharded {
         let scalars = sharded.scalars.into_inner().unwrap();
         let shards: Vec<AccumShard> = sharded
@@ -5084,11 +5297,11 @@ pub fn run_single_pass_profile_compact_deferred(
             clip_clusters_shards,
             fld: fld_opt,
             mean_read_len,
-            vbem_cfg: cfg.vbem.clone(),
+            vbem_cfg: vbem_cfg.clone(),
         };
         let reconstructed = depths.finalize_depths();
 
-        return Ok((
+        return (
             ProfileResult {
                 total_reads: scalars.total_reads,
                 mapped_reads: scalars.mapped_reads,
@@ -5096,7 +5309,7 @@ pub fn run_single_pass_profile_compact_deferred(
                 paralog_filtered_reads: scalars.paralog_filtered_reads,
                 decoy_filtered_reads: scalars.decoy_filtered_reads,
                 overlapping_gene_tie_reads: scalars.overlapping_gene_tie_reads,
-                resolved_strand_mode: align_cfg.strand_mode,
+                resolved_strand_mode,
                 mean_read_len,
                 mean_frag_len,
                 elapsed_secs: t0.elapsed().as_secs_f64(),
@@ -5112,13 +5325,13 @@ pub fn run_single_pass_profile_compact_deferred(
                 vbem: empty_vbem_result(),
             },
             pending,
-        ));
+        );
     }
 
     let global_acc = worker_accs
         .into_iter()
         .next()
-        .unwrap_or_else(|| ChunkAccum::new(tracked.num_fp_snps, num_microbial_taxa));
+        .unwrap_or_else(|| ChunkAccum::new(num_fp_snps, num_microbial_taxa));
 
     let mean_read_len = if global_acc.total_reads > 0 {
         let denom = if is_paired {
@@ -5149,11 +5362,11 @@ pub fn run_single_pass_profile_compact_deferred(
         clip_clusters_shards: vec![global_acc.clip_clusters],
         fld: fld_opt,
         mean_read_len,
-        vbem_cfg: cfg.vbem.clone(),
+        vbem_cfg: vbem_cfg.clone(),
     };
     let reconstructed = depths.finalize_depths();
 
-    Ok((
+    (
         ProfileResult {
             total_reads: global_acc.total_reads,
             mapped_reads: global_acc.mapped_reads,
@@ -5161,7 +5374,7 @@ pub fn run_single_pass_profile_compact_deferred(
             paralog_filtered_reads: global_acc.paralog_filtered_reads,
             decoy_filtered_reads: global_acc.decoy_filtered_reads,
             overlapping_gene_tie_reads: global_acc.overlapping_gene_tie_reads,
-            resolved_strand_mode: align_cfg.strand_mode,
+            resolved_strand_mode,
             mean_read_len,
             mean_frag_len,
             elapsed_secs: t0.elapsed().as_secs_f64(),
@@ -5177,5 +5390,5 @@ pub fn run_single_pass_profile_compact_deferred(
             vbem: empty_vbem_result(),
         },
         pending,
-    ))
+    )
 }
