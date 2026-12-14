@@ -1674,8 +1674,8 @@ fn run(cli: Cli) -> Result<()> {
                         .unwrap_or("graph.lidx")
                         .to_owned(),
                     bias_correct,
-                    chunk_size: 8_192,
-                    chunks_per_wave: (n_threads * 2).clamp(4, 16),
+                    chunk_size: 16_384,
+                    chunks_per_wave: n_threads.clamp(4, 16),
                     ..QuantConfig::default()
                 };
                 qcfg.align.strand_mode = strand_mode;

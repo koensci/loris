@@ -355,11 +355,9 @@ pub fn run_single_pass_joint_compact_deferred(
                 .collect();
 
             let run_wave = |wave: &[(QualFastqChunk, QualFastqChunk)],
-                                wave_idx: usize,
-                                sample_counts: &mut Option<SampleCounts>,
-                                locked_primer: &mut Option<Arc<Vec<f64>>>| {
+                            pw_ref: Option<&[f64]>|
+             -> Vec<QuantShard> {
                 let qcfg_ref = active_quant.as_ref();
-                let pw_ref = locked_primer.as_deref().map(Vec::as_slice);
                 let apa_ref = apa_idx.as_ref();
                 let dopt_ref = active_disc.as_ref();
                 let dcfgs_ref = disc_cfgs.as_ref();
@@ -423,22 +421,21 @@ pub fn run_single_pass_joint_compact_deferred(
                         qctx.map(|q| q.shard)
                     })
                     .collect();
-
-                if let (Some(sc), Some(qcfg)) = (sample_counts.as_mut(), qcfg_ref) {
-                    let shards: Vec<QuantShard> = chunk_shards.into_iter().flatten().collect();
-                    if let Some(wave_shard) = reduce_wave_shards(shards) {
-                        sc.merge_shard(wave_shard);
-                    }
-                    if wave_idx == 0 && qcfg.bias_correct && locked_primer.is_none() {
-                        *locked_primer = sc.lock_primer_weights();
-                    }
-                }
+                chunk_shards.into_iter().flatten().collect()
             };
 
             if eof_reached {
-                run_wave(&wave0, 0, &mut sample_counts, &mut locked_primer);
+                let w0_shards = run_wave(&wave0, None);
+                if let (Some(sc), Some(qcfg)) = (sample_counts.as_mut(), active_quant.as_ref()) {
+                    if let Some(wave_shard) = reduce_wave_shards(w0_shards) {
+                        sc.merge_shard(wave_shard);
+                    }
+                    if qcfg.bias_correct && locked_primer.is_none() {
+                        locked_primer = sc.lock_primer_weights();
+                    }
+                }
             } else {
-                // Overlap producer reading/decompression for Waves 1..N while Wave 0 aligns.
+                // Overlap FASTQ reading/decompression AND `QuantShard` wave merging with Rayon alignment.
                 let chan_cap = chunks_per_wave + 2;
                 let (filled_tx, filled_rx) =
                     mpsc::sync_channel::<Result<(QualFastqChunk, QualFastqChunk)>>(chan_cap);
@@ -447,6 +444,10 @@ pub fn run_single_pass_joint_compact_deferred(
                 for _ in 0..chan_cap {
                     let _ = free_tx.send(make_chunk());
                 }
+
+                let need_wave0_lock = active_quant
+                    .as_ref()
+                    .is_some_and(|qc| qc.bias_correct);
 
                 let stream_res: Result<()> = std::thread::scope(|scope| {
                     let producer = scope.spawn(move || {
@@ -468,12 +469,46 @@ pub fn run_single_pass_joint_compact_deferred(
                         }
                     });
 
-                    run_wave(&wave0, 0, &mut sample_counts, &mut locked_primer);
+                    // Wave 0 runs first; when `--bias-correct` is on, merge Wave 0 synchronously
+                    // to lock deterministic primer weights before launching the async merger thread.
+                    let mut w0_shards = Some(run_wave(&wave0, None));
                     for pair in wave0.drain(..) {
                         let _ = free_tx.try_send(pair);
                     }
+                    if need_wave0_lock {
+                        if let Some(sc) = sample_counts.as_mut() {
+                            if let Some(wave_shard) =
+                                w0_shards.take().and_then(reduce_wave_shards)
+                            {
+                                sc.merge_shard(wave_shard);
+                            }
+                            locked_primer = sc.lock_primer_weights();
+                        }
+                    }
 
-                    let mut wave_idx = 1usize;
+                    // Background merger thread owns `SampleCounts` for Waves 1..N (and Wave 0 when
+                    // `!bias_correct`), overlapping `reduce_wave_shards + merge_shard` with alignment.
+                    let (merge_tx, merger_handle) = if let Some(mut sc) = sample_counts.take() {
+                        let (mtx, mrx) = mpsc::sync_channel::<Vec<QuantShard>>(1);
+                        let handle = scope.spawn(move || {
+                            while let Ok(shards) = mrx.recv() {
+                                if let Some(wave_shard) = reduce_wave_shards(shards) {
+                                    sc.merge_shard(wave_shard);
+                                }
+                            }
+                            sc
+                        });
+                        if let Some(shards0) = w0_shards.take() {
+                            if !shards0.is_empty() {
+                                let _ = mtx.send(shards0);
+                            }
+                        }
+                        (Some(mtx), Some(handle))
+                    } else {
+                        (None, None)
+                    };
+
+                    let pw_ref = locked_primer.as_deref().map(Vec::as_slice);
                     let mut wave_buf = Vec::with_capacity(chunks_per_wave);
                     let mut err_out: Option<LorisError> = None;
                     loop {
@@ -491,15 +526,24 @@ pub fn run_single_pass_joint_compact_deferred(
                         if err_out.is_some() || wave_buf.is_empty() {
                             break;
                         }
-                        run_wave(&wave_buf, wave_idx, &mut sample_counts, &mut locked_primer);
+                        let shards = run_wave(&wave_buf, pw_ref);
                         for pair in wave_buf.drain(..) {
                             let _ = free_tx.try_send(pair);
                         }
-                        wave_idx += 1;
+                        if let Some(ref mtx) = merge_tx {
+                            let _ = mtx.send(shards);
+                        }
                     }
 
+                    drop(merge_tx);
                     drop(free_tx);
                     drop(filled_rx);
+                    if let Some(handle) = merger_handle {
+                        match handle.join() {
+                            Ok(sc) => sample_counts = Some(sc),
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        }
+                    }
                     if let Err(payload) = producer.join() {
                         std::panic::resume_unwind(payload);
                     }
@@ -591,12 +635,8 @@ pub fn run_single_pass_joint_compact_deferred(
                 })
                 .collect();
 
-            let run_wave = |wave: &[QualFastqChunk],
-                                wave_idx: usize,
-                                sample_counts: &mut Option<SampleCounts>,
-                                locked_primer: &mut Option<Arc<Vec<f64>>>| {
+            let run_wave = |wave: &[QualFastqChunk], pw_ref: Option<&[f64]>| -> Vec<QuantShard> {
                 let qcfg_ref = active_quant.as_ref();
-                let pw_ref = locked_primer.as_deref().map(Vec::as_slice);
                 let apa_ref = apa_idx.as_ref();
                 let dopt_ref = active_disc.as_ref();
                 let dcfg_ref = disc_cfg_se.as_ref();
@@ -658,20 +698,19 @@ pub fn run_single_pass_joint_compact_deferred(
                         qctx.map(|q| q.shard)
                     })
                     .collect();
-
-                if let (Some(sc), Some(qcfg)) = (sample_counts.as_mut(), qcfg_ref) {
-                    let shards: Vec<QuantShard> = chunk_shards.into_iter().flatten().collect();
-                    if let Some(wave_shard) = reduce_wave_shards(shards) {
-                        sc.merge_shard(wave_shard);
-                    }
-                    if wave_idx == 0 && qcfg.bias_correct && locked_primer.is_none() {
-                        *locked_primer = sc.lock_primer_weights();
-                    }
-                }
+                chunk_shards.into_iter().flatten().collect()
             };
 
             if eof_reached {
-                run_wave(&wave0, 0, &mut sample_counts, &mut locked_primer);
+                let w0_shards = run_wave(&wave0, None);
+                if let (Some(sc), Some(qcfg)) = (sample_counts.as_mut(), active_quant.as_ref()) {
+                    if let Some(wave_shard) = reduce_wave_shards(w0_shards) {
+                        sc.merge_shard(wave_shard);
+                    }
+                    if qcfg.bias_correct && locked_primer.is_none() {
+                        locked_primer = sc.lock_primer_weights();
+                    }
+                }
             } else {
                 let chan_cap = chunks_per_wave + 2;
                 let (filled_tx, filled_rx) = mpsc::sync_channel::<Result<QualFastqChunk>>(chan_cap);
@@ -680,6 +719,10 @@ pub fn run_single_pass_joint_compact_deferred(
                 for _ in 0..chan_cap {
                     let _ = free_tx.send(make_chunk());
                 }
+
+                let need_wave0_lock = active_quant
+                    .as_ref()
+                    .is_some_and(|qc| qc.bias_correct);
 
                 let stream_res: Result<()> = std::thread::scope(|scope| {
                     let producer = scope.spawn(move || {
@@ -701,12 +744,42 @@ pub fn run_single_pass_joint_compact_deferred(
                         }
                     });
 
-                    run_wave(&wave0, 0, &mut sample_counts, &mut locked_primer);
+                    let mut w0_shards = Some(run_wave(&wave0, None));
                     for ch in wave0.drain(..) {
                         let _ = free_tx.try_send(ch);
                     }
+                    if need_wave0_lock {
+                        if let Some(sc) = sample_counts.as_mut() {
+                            if let Some(wave_shard) =
+                                w0_shards.take().and_then(reduce_wave_shards)
+                            {
+                                sc.merge_shard(wave_shard);
+                            }
+                            locked_primer = sc.lock_primer_weights();
+                        }
+                    }
 
-                    let mut wave_idx = 1usize;
+                    let (merge_tx, merger_handle) = if let Some(mut sc) = sample_counts.take() {
+                        let (mtx, mrx) = mpsc::sync_channel::<Vec<QuantShard>>(1);
+                        let handle = scope.spawn(move || {
+                            while let Ok(shards) = mrx.recv() {
+                                if let Some(wave_shard) = reduce_wave_shards(shards) {
+                                    sc.merge_shard(wave_shard);
+                                }
+                            }
+                            sc
+                        });
+                        if let Some(shards0) = w0_shards.take() {
+                            if !shards0.is_empty() {
+                                let _ = mtx.send(shards0);
+                            }
+                        }
+                        (Some(mtx), Some(handle))
+                    } else {
+                        (None, None)
+                    };
+
+                    let pw_ref = locked_primer.as_deref().map(Vec::as_slice);
                     let mut wave_buf = Vec::with_capacity(chunks_per_wave);
                     let mut err_out: Option<LorisError> = None;
                     loop {
@@ -724,15 +797,24 @@ pub fn run_single_pass_joint_compact_deferred(
                         if err_out.is_some() || wave_buf.is_empty() {
                             break;
                         }
-                        run_wave(&wave_buf, wave_idx, &mut sample_counts, &mut locked_primer);
+                        let shards = run_wave(&wave_buf, pw_ref);
                         for ch in wave_buf.drain(..) {
                             let _ = free_tx.try_send(ch);
                         }
-                        wave_idx += 1;
+                        if let Some(ref mtx) = merge_tx {
+                            let _ = mtx.send(shards);
+                        }
                     }
 
+                    drop(merge_tx);
                     drop(free_tx);
                     drop(filled_rx);
+                    if let Some(handle) = merger_handle {
+                        match handle.join() {
+                            Ok(sc) => sample_counts = Some(sc),
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        }
+                    }
                     if let Err(payload) = producer.join() {
                         std::panic::resume_unwind(payload);
                     }
