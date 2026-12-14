@@ -725,6 +725,8 @@ pub fn summarize_microbial(
     let mut myco_reads = accum.shared_reads[MicrobialCategory::Mycoplasma as usize];
     let mut myco_unique_kmers = accum.shared_unique_kmers[MicrobialCategory::Mycoplasma as usize].len();
     let mut best_myco_sp: Option<(String, u64, usize)> = None;
+    let mut has_broad_myco_contam = false;
+    let mut has_broad_myco_trace = false;
 
     let mut viral_hits: Vec<MicrobialTaxonSummary> = Vec::new();
     let mut cross_species_hits: Vec<MicrobialTaxonSummary> = Vec::new();
@@ -753,6 +755,18 @@ pub fn summarize_microbial(
             MicrobialCategory::Mycoplasma => {
                 myco_reads = myco_reads.saturating_add(reads);
                 myco_unique_kmers = myco_unique_kmers.saturating_add(uk);
+                // Require genuine species-level genomic breadth (>= 0.15% for Contaminated,
+                // >= 0.05% for Low_Trace) so conserved 16S/23S rRNA pileups in ribo-depleted
+                // total-RNA clinical libraries (~0.01-0.03% breadth) never trigger false
+                // Mycoplasma contamination flags.
+                let broad_contam = uk >= 100 && (t.indexed_kmers == 0 || breadth_pct >= 0.15);
+                let broad_trace = uk >= 25 && (t.indexed_kmers == 0 || breadth_pct >= 0.05);
+                if broad_contam {
+                    has_broad_myco_contam = true;
+                }
+                if broad_trace {
+                    has_broad_myco_trace = true;
+                }
                 if reads >= 5 && uk >= 10 {
                     let take = match &best_myco_sp {
                         None => true,
@@ -762,9 +776,9 @@ pub fn summarize_microbial(
                         best_myco_sp = Some((name.clone(), reads, uk));
                     }
                 }
-                if rpm >= 100.0 && uk >= 100 {
+                if rpm >= 100.0 && broad_contam {
                     "Contaminated"
-                } else if rpm >= 10.0 && uk >= 25 {
+                } else if rpm >= 10.0 && broad_trace {
                     "Low_Trace"
                 } else {
                     "Trace"
@@ -828,6 +842,15 @@ pub fn summarize_microbial(
         let uk = accum.shared_unique_kmers[cat as usize].len();
         if r > 0 {
             let rpm = 1e6 * (r as f64) / denom;
+            let shared_status = if r >= 25 && uk >= 20 {
+                if cat == MicrobialCategory::Mycoplasma && !has_broad_myco_trace {
+                    "Low_Breadth_rRNA"
+                } else {
+                    "Detected"
+                }
+            } else {
+                "Trace"
+            };
             all_detected.push(MicrobialTaxonSummary {
                 name: label.to_owned(),
                 accession: "LCA".to_owned(),
@@ -837,11 +860,7 @@ pub fn summarize_microbial(
                 unique_kmers: uk,
                 indexed_kmers: 0,
                 breadth_pct: 0.0,
-                status: if r >= 25 && uk >= 20 {
-                    "Detected"
-                } else {
-                    "Trace"
-                },
+                status: shared_status,
             });
         }
     }
@@ -852,13 +871,14 @@ pub fn summarize_microbial(
         .sort_unstable_by(|a, b| b.reads.cmp(&a.reads).then_with(|| a.name.cmp(&b.name)));
 
     let mycoplasma_rpm = 1e6 * (myco_reads as f64) / denom;
-    let mycoplasma_status = if mycoplasma_rpm >= 100.0 && myco_unique_kmers >= 100 {
-        "Contaminated"
-    } else if mycoplasma_rpm >= 10.0 && myco_unique_kmers >= 25 {
-        "Low_Trace"
-    } else {
-        "Clean"
-    };
+    let mycoplasma_status =
+        if mycoplasma_rpm >= 100.0 && myco_unique_kmers >= 100 && has_broad_myco_contam {
+            "Contaminated"
+        } else if mycoplasma_rpm >= 10.0 && myco_unique_kmers >= 25 && has_broad_myco_trace {
+            "Low_Trace"
+        } else {
+            "Clean"
+        };
 
     let top_mycoplasma_species = if mycoplasma_status == "Clean" {
         "None".to_owned()

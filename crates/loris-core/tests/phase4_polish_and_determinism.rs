@@ -1379,3 +1379,146 @@ fn phase4_splice_flank_co_mismatch_veto_and_true_intron_dp() {
         "non-canonical +6 T>C at DP=7 MUST be suppressed (requires cfg.min_dp=10), got {calls:#?}"
     );
 }
+
+#[test]
+fn phase4_short_read_75bp_se_split_fusion_and_microbial_rrna_breadth_guard() {
+    use loris_core::fusion::{call_fusions, FusionConfig};
+    use loris_core::lann::format::MicrobialCategory;
+    use loris_core::lann::{build_lann_from_files, BuildDbConfig, MmapAnn};
+    use loris_core::microbial::{summarize_microbial, MicrobialAccum};
+
+    // 1. 75 bp single-end split-junction fusion recovery with real-world `k = 17, w = 8`
+    //    (anchors of 24-34 bp frequently yield only 1 minimizer hit per gene).
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_0522);
+    let chr_a = rng.random_dna(2500);
+    let chr_b = rng.random_dna(2500);
+    let fa_str = format!(
+        ">chr22\n{}\n>chr11\n{}\n",
+        std::str::from_utf8(&chr_a).unwrap(),
+        std::str::from_utf8(&chr_b).unwrap(),
+    );
+    // In-frame fusion: EWSR1 exon1 (300 bp CDS) -> FLI1 exon2 (300 bp CDS)
+    let gtf_str = concat!(
+        "chr22\tsim\tgene\t501\t1500\t.\t+\t.\tgene_id \"G_EWS\"; gene_name \"EWSR1\";\n",
+        "chr22\tsim\ttranscript\t501\t1500\t.\t+\t.\tgene_id \"G_EWS\"; transcript_id \"T_EWS\"; gene_name \"EWSR1\";\n",
+        "chr22\tsim\texon\t501\t800\t.\t+\t.\tgene_id \"G_EWS\"; transcript_id \"T_EWS\"; gene_name \"EWSR1\";\n",
+        "chr22\tsim\texon\t1201\t1500\t.\t+\t.\tgene_id \"G_EWS\"; transcript_id \"T_EWS\"; gene_name \"EWSR1\";\n",
+        "chr22\tsim\tCDS\t501\t800\t.\t+\t0\tgene_id \"G_EWS\"; transcript_id \"T_EWS\"; gene_name \"EWSR1\";\n",
+        "chr22\tsim\tCDS\t1201\t1500\t.\t+\t0\tgene_id \"G_EWS\"; transcript_id \"T_EWS\"; gene_name \"EWSR1\";\n",
+        "chr11\tsim\tgene\t501\t1500\t.\t+\t.\tgene_id \"G_FLI\"; gene_name \"FLI1\";\n",
+        "chr11\tsim\ttranscript\t501\t1500\t.\t+\t.\tgene_id \"G_FLI\"; transcript_id \"T_FLI\"; gene_name \"FLI1\";\n",
+        "chr11\tsim\texon\t501\t800\t.\t+\t.\tgene_id \"G_FLI\"; transcript_id \"T_FLI\"; gene_name \"FLI1\";\n",
+        "chr11\tsim\texon\t1201\t1500\t.\t+\t.\tgene_id \"G_FLI\"; transcript_id \"T_FLI\"; gene_name \"FLI1\";\n",
+        "chr11\tsim\tCDS\t501\t800\t.\t+\t0\tgene_id \"G_FLI\"; transcript_id \"T_FLI\"; gene_name \"FLI1\";\n",
+        "chr11\tsim\tCDS\t1201\t1500\t.\t+\t0\tgene_id \"G_FLI\"; transcript_id \"T_FLI\"; gene_name \"FLI1\";\n",
+    );
+    let fa_p = dir.path().join("fus.fa");
+    let gtf_p = dir.path().join("fus.gtf");
+    let lidx_p = dir.path().join("fus.lidx");
+    std::fs::write(&fa_p, &fa_str).unwrap();
+    std::fs::write(&gtf_p, gtf_str).unwrap();
+    let icfg = variant_grade_index_config(); // real default k=17, w=8!
+    build_variant_index(&fa_p, &gtf_p, &lidx_p, &icfg).unwrap();
+
+    let idx = MmapIndex::open(&lidx_p).unwrap();
+    let decoy_mask = DecoyNodeMask::build(&idx);
+    let orf = OrfAnnotator::from_gtf(&gtf_p, &idx).unwrap();
+
+    let mut fusion_tx = Vec::new();
+    fusion_tx.extend_from_slice(&chr_a[500..800]);   // 300 bp EWSR1_SIM exon 1
+    fusion_tx.extend_from_slice(&chr_b[1200..1500]); // 300 bp FLI1_SIM exon 2
+
+    // Emit 75 bp single-end split reads spanning the breakpoint (left anchor 24..51 bp)
+    let mut se_reads: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let q75 = vec![b'I'; 75];
+    for left_anchor in [24usize, 28, 32, 37, 42, 47, 51] {
+        let start = 300 - left_anchor;
+        se_reads.push((fusion_tx[start..start + 75].to_vec(), q75.clone()));
+    }
+    let r1_p = dir.path().join("se75.fq");
+    write_fastq(&r1_p, &se_reads, "se75").unwrap();
+
+    let mut pcfg = ProfileConfig {
+        r1: r1_p,
+        r2: None,
+        ..ProfileConfig::default()
+    };
+    pcfg.align.strand_mode = StrandMode::ForwardFR;
+    let prof = run_single_pass_profile(&idx, &decoy_mask, &TrackedSiteIndex::empty(), &pcfg).unwrap();
+    let fcalls = call_fusions(&idx, &prof.fusions, Some(&orf), &FusionConfig::default());
+    let ef = fcalls
+        .iter()
+        .find(|f| f.gene_5p == "EWSR1" && f.gene_3p == "FLI1")
+        .unwrap_or_else(|| panic!("expected 75 bp SE EWSR1::FLI1 fusion, got {fcalls:#?}"));
+    assert!(ef.is_pass(), "75 bp SE fusion must be PASS, got {ef:#?}");
+    assert!(ef.exon_boundary, "expected exact exon-boundary breakpoint");
+    assert_eq!(ef.reading_frame, "In_Frame");
+    assert!(
+        ef.split_reads >= 4,
+        "expected >= 4 of 7 short-anchor 75 bp SE split reads recovered, got {}",
+        ef.split_reads
+    );
+
+    // 2. Microbial rRNA low-breadth guard: conserved 16S/23S pileup (11,000 reads on 130 LCA
+    //    k-mers + 45 species k-mers across a realistic ~100,000-kmer genome = 0.045% breadth)
+    //    MUST report `Clean` (with `Low_Breadth_rRNA`), while a real broad infection (>= 0.15%
+    //    breadth) MUST still report `Contaminated`.
+    let myco_big = rng.random_dna(800_000); // ~100,000 indexed k-mers at stride=8
+    let myco_fa = dir.path().join("myco_big.fa");
+    std::fs::write(&myco_fa, format!(">myco\n{}\n", std::str::from_utf8(&myco_big).unwrap())).unwrap();
+    let mf_p = dir.path().join("manifest.tsv");
+    std::fs::write(
+        &mf_p,
+        format!(
+            "Taxon\tCategory\tAccession\tFasta\nAcholeplasma_laidlawii\tMycoplasma\tNC_010163.1\t{}\n",
+            myco_fa.display()
+        ),
+    )
+    .unwrap();
+    let lann_p = dir.path().join("micro_guard.lann");
+    build_lann_from_files(
+        &lann_p,
+        &BuildDbConfig {
+            lidx_path: Some(lidx_p),
+            fasta_path: Some(fa_p),
+            microbial_manifest_path: Some(mf_p),
+            include_builtin_grch38_masks: false,
+            ..BuildDbConfig::default()
+        },
+    )
+    .unwrap();
+    let ann = MmapAnn::open(&lann_p).unwrap();
+
+    // Case A: Ribo-depleted rRNA pileup (high RPM, tiny 0.04% species breadth)
+    let mut acc_rrna = MicrobialAccum::new(1);
+    acc_rrna.shared_reads[MicrobialCategory::Mycoplasma as usize] = 11_000;
+    for k in 0..130u32 {
+        acc_rrna.shared_unique_kmers[MicrobialCategory::Mycoplasma as usize].insert(k);
+    }
+    acc_rrna.taxon_reads[0] = 2_000;
+    for k in 0..40u32 {
+        acc_rrna.taxon_unique_kmers[0].insert(k); // ~0.04% breadth (< 0.05%)
+    }
+    let rep_rrna = summarize_microbial(&ann, &acc_rrna, 45_000_000);
+    assert_eq!(
+        rep_rrna.mycoplasma_status, "Clean",
+        "rRNA pileup at 0.04% species breadth MUST NOT be flagged Contaminated: {rep_rrna:#?}"
+    );
+    let lca_row = rep_rrna
+        .all_detected
+        .iter()
+        .find(|r| r.name == "Mycoplasma_spp_conserved")
+        .expect("expected LCA row");
+    assert_eq!(lca_row.status, "Low_Breadth_rRNA");
+
+    // Case B: True Mycoplasma infection (high RPM + 0.5% species breadth)
+    let mut acc_real = MicrobialAccum::new(1);
+    acc_real.taxon_reads[0] = 8_000;
+    for k in 0..500u32 {
+        acc_real.taxon_unique_kmers[0].insert(k); // ~0.5% breadth (>= 0.15%)
+    }
+    let rep_real = summarize_microbial(&ann, &acc_real, 45_000_000);
+    assert_eq!(rep_real.mycoplasma_status, "Contaminated");
+    assert_eq!(rep_real.top_mycoplasma_species, "Acholeplasma_laidlawii");
+}

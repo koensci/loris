@@ -20,7 +20,7 @@ path = "src/main.rs"
 clap.workspace = true
 flate2.workspace = true
 langur-core.workspace = true
-loris-core = { version = "0.2.1", path = "../loris-core" }
+loris-core = { version = "0.2.2", path = "../loris-core" }
 rayon.workspace = true
 rustc-hash.workspace = true
 

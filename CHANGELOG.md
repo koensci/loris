@@ -4,6 +4,14 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-14
+
+### Fixed & Improved
+- **Short-read (`<= 85 bp`) split-junction gene fusion sensitivity ([fusion.rs](crates/loris-core/src/fusion.rs)):**
+  - Relaxed `detect_split_fusion_on_read` seed-hit threshold from `>= 2` to `>= 1` minimizer hit per partner gene on `<= 85 bp` unmapped reads (zero `.lidx` rebuild required; retains all downstream `MIN_SPLIT_ANCHOR = 20 bp`, end-to-end DP, `MIN_SPLIT_ADVANTAGE_OVER_PARENT = 6`, and exon-boundary specificity guards), widening the 75–79 bp split-fusion window ~4–5× for short clinical SE/PE libraries.
+- **Ribo-depleted rRNA genomic-breadth guard in `MicrobialScreen` ([microbial.rs](crates/loris-core/src/microbial.rs)):**
+  - Required genuine species-level genomic breadth (`>= 0.15%` for `Contaminated`, `>= 0.05%` for `Low_Trace`) for *Mycoplasma* sample-level calls, preventing conserved 16S/23S rRNA pileups (`~0.01–0.03%` breadth) in ribo-depleted total-RNA clinical libraries from triggering false `Contaminated` flags while tagging isolated LCA hits transparently as `Low_Breadth_rRNA` in `.microbial.tsv`.
+
 ## [0.2.1] - 2026-12-13
 
 ### Fixed & Improved

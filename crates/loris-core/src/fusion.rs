@@ -453,7 +453,13 @@ fn detect_split_fusion_on_read(
         return;
     }
 
-    // Extract top <= 4 distinct-gene candidates with >= 2 seed hits and a clean CsgNode anchor
+    // Extract top <= 4 distinct-gene candidates with clean CsgNode anchors.
+    // On short reads (<= 85 bp), requiring >= 2 minimizers (k=17, w=8) on BOTH halves leaves
+    // only a ~5-15 bp central split window; relaxing to >= 1 seed hit on <= 85 bp unmapped reads
+    // widens split-fusion sensitivity ~4-5x while keeping all downstream MIN_SPLIT_ANCHOR (20 bp),
+    // end-to-end match, MIN_SPLIT_ADVANTAGE_OVER_PARENT (6), and exon-boundary guards intact.
+    let min_seed_hits: u32 = if rlen <= 85 { 1 } else { 2 };
+    let max_cands_scan: usize = if rlen <= 85 { 8 } else { 6 };
     struct AnchorCand {
         gene_id: u32,
         is_sense: bool,
@@ -462,8 +468,8 @@ fn detect_split_fusion_on_read(
         node_id: u16,
     }
     let mut top: Vec<AnchorCand> = Vec::with_capacity(4);
-    for c in cands.iter().take(6) {
-        if c.hit_count() < 2 {
+    for c in cands.iter().take(max_cands_scan) {
+        if c.hit_count() < min_seed_hits {
             continue;
         }
         let gid = c.gene_id();
