@@ -4,6 +4,7 @@
 /refs/
 **/*.lidx
 **/*.lann
+**/*.xeno
 **/*.bam
 **/*.bai
 **/*.cram

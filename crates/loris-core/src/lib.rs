@@ -22,5 +22,6 @@ pub mod pileup;
 pub mod rescue;
 pub mod sim;
 pub mod variants;
+pub mod xeno;
 
 pub use error::{LorisError, Result};

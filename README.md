@@ -4,7 +4,7 @@
 
 **Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.**
 
-Built in safe pure Rust (`#![deny(unsafe_code)]`) on top of [Langur](https://github.com/koensci/langur)'s zero-copy memory-mapped Contiguous Splice Graph (`.lidx v2`) engine (`langur-core = "1.6.1"`), **Loris** replaces multi-tool `STAR` + BAM + `GATK` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines with a single streaming FASTQ pass (**~12 s per 10M PE pairs standalone / ~15 s joint with full Langur `quant`**, `~465–950 MB` dirty footprint, **0 GB intermediate BAMs**), and supports direct zero-disk piping from `sracha` (`--interleaved -1 -` / `-1 -`).
+Built in safe pure Rust (`#![deny(unsafe_code)]`) on top of [Langur](https://github.com/koensci/langur)'s zero-copy memory-mapped Contiguous Splice Graph (`.lidx v2`) engine (`langur-core = "1.6.1"`), **Loris** consolidates multi-tool `STAR` + BAM + `GATK` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines into a single streaming FASTQ pass (**~12 s per 10M PE pairs standalone / ~15 s joint with full Langur `quant`**, `~465–950 MB` dirty footprint at 10M PE or `~1.36 GB` dirty / `3.50 GB` RSS including mmap'd indexes at 65M PE, **0 GB intermediate BAMs**), and supports direct zero-disk piping from `sracha` (`--interleaved -1 -` / `-1 -`).
 
 <br clear="right" />
 
@@ -48,7 +48,7 @@ cargo build --release
    - Screens unmapped and `>= 20 bp` soft-clipped mapped reads for discordant inter-genic spanning mate pairs (independently paralog/decoy-margin gated, strand-oriented to identify 5'→3' partner order) and split-junction breakpoint reads preferring annotated CSG exon boundaries (e.g., `EML4–ALK`).
    - Built-in 17-mer breakpoint-exon paralog homology guard (`HOMOLOGOUS_PARTNERS`), pseudogene-root & paralog-family filter, same-strand cis-neighbor guard (`READTHROUGH`), immune/ribosomal/chrM exclusion (`IMMUNE_OR_RIBO`), promiscuous partner cap, and `OrfAnnotator` reading-frame annotation.
 6. **Paired Case-vs-Control Comparison (`loris compare`)**
-   - Unified paired engine for **drug-resistant vs. parental cell lines**, **tumor vs. matched normal**, or **relapse vs. primary tumors**: verifies same-donor SNP identity (`Same_Donor_Confirmed` vs. `SAMPLE_SWAP_MISMATCH`), classifies variants into `Acquired`, `Clonal_Expansion`, `Lost_or_Depleted`, `Control_Unexpressed`, and `Shared` (2×2 Fisher + BH FDR), runs control-anchored CNV/focal amplicons + control-het-anchored per-arm `Delta_BAF` acquired LOH, differential ASE (`Delta_ASE`), and differential gene expression (`Log2FC`).
+   - Unified paired engine for **drug-resistant vs. parental cell lines**, **tumor vs. matched normal**, or **relapse vs. primary tumors**: verifies same-donor SNP identity (`Same_Donor_Confirmed`, `Same_Donor_Subline`, `Same_Donor_High_LOH`, `Related_or_Contaminated`, vs. `SAMPLE_SWAP_MISMATCH`), classifies variants into `Acquired`, `Clonal_Expansion`, `Lost_or_Depleted`, `Control_Unexpressed`, and `Shared` (2×2 Fisher + BH FDR), runs control-anchored CNV/focal amplicons + control-het-anchored per-arm `Delta_BAF` acquired LOH, differential ASE (`Delta_ASE`), and differential gene expression (`Log2FC`).
 7. **Cell-Line SNP Fingerprinting, Cohort Sample-Swap & Microbial/Cross-Species Contamination QC (`.qc.tsv`, `.fingerprint.tsv`, `.microbial.tsv`, `cohort_pairwise_kinship.tsv`, `cohort_summary.tsv`)**
    - Ingests openly licensed **DepMap/CCLE** (`Model.csv` + cell-line genotypes) + **Cellosaurus** synonyms/PatientIDs into `.lann v1` mmap databases.
    - RNA-aware Beta-Binomial LOD cell-line authentication (tolerant of cancer LOH), BIC-penalized 2-line cross-contamination mixture deconvolution, reference-free contamination MLE, non-PAR `chrX` + `chrY` + `XIST` genetic sex inference (rescuing `XIST`-silenced female lines), and O(1)-RAM panel-free cohort pairwise kinship.
@@ -100,6 +100,14 @@ loris build-db \
 loris inspect-db --db loris_grch38.lann --index grch38_v50_variant.lidx
 ```
 
+`build-db` accepts plain or `.gz` inputs:
+- `--gnomad`: 5-column TSV (`chrom`, `pos`, `ref`, `alt`, `af_popmax`) or sites VCF with `AF`/`AF_popmax` in `INFO`.
+- `--clinvar`: standard ClinVar GRCh38 VCF (ingests `CLNSIG=Pathogenic`/`Likely_pathogenic` and somatic `ONC=Oncogenic`/`Likely_oncogenic`).
+- `--hotspots`: TSV (`chrom`, `pos`, `ref`, `alt`, `gene`, `label`, `flags`).
+- `--cell-lines-gt`: multi-sample VCF or wide genotype TSV (`chrom`, `pos`, `ref`, `alt`, `<sample_1>`, ... with `0/1/2` or `0/0`, `0/1`, `1/1` calls); `--cell-lines-meta`: DepMap `Model.csv`.
+- `--microbial-manifest`: TSV (`taxon_name`, `category` [`Mycoplasma`|`Virus`|`Cross_Species`], `accession`, `fasta_path`).
+- `--cnv-baseline` (for `profile` / `cohort-qc`): 2-column TSV (`gene_id` or `gene_name`, `median_tpm`) — matches `cohort_median_baseline.tsv` emitted by `cohort-qc` and `cohort-merge`.
+
 ### 3. Profile a Single Bulk RNA-seq Sample (Zero BAMs, Optional Joint Langur `quant` + Novel SJ/PAS)
 ```bash
 loris profile -t 8 \
@@ -150,6 +158,11 @@ loris cohort-qc -t 8 \
   --gtf gencode.v50.basic.annotation.gtf.gz \
   -s samples.tsv \
   -o results/cohort_out
+
+# Or merge independently distributed `loris profile` runs (e.g., EC2/Slurm scatter-gather):
+loris cohort-merge \
+  -i results/samples_dir \
+  -o results/cohort_merged
 ```
 
 ### 5. Compare a Paired Case vs. Control (Resistant vs. Parental or Tumor vs. Normal)
@@ -178,6 +191,15 @@ loris compare -t 8 \
 | `<prefix>.gene.tpm.tsv.gz` | Single-pass VBEM gene counts and TPMs |
 | `<prefix>.qc.tsv` / `.fingerprint.tsv` / `.microbial.tsv` | Alignment/decoy QC, genetic sex, cell-line identity, 2-line cross-contamination, and Mycoplasma/viral/cross-species screening |
 | `cohort_summary.tsv` / `cohort_pairwise_kinship.tsv` / `cohort_median_baseline.tsv` | Cross-sample cohort summary, pairwise swap/kinship matrix, and reusable cohort-median CNV baseline |
+
+---
+
+## Limitations & Scope
+
+- **RNA expression dependence:** Variant calling, ASE, and BAF inference only observe expressed exonic and `±20 bp` splice-flank loci; unexpressed genes, deep intronic/intergenic mutations, and strongly NMD-depleted transcripts without sufficient read coverage will not be called from RNA-seq alone.
+- **Tumor-only vs. matched-normal somatic status:** Without `--normal` or `loris compare`, gnomAD population filtering (`--germline-gnomad-af`, default `0.001`) tags common SNPs as `Likely_Germline` while rare private germline SNPs and unindexed germline indels remain `Unclassified_Rare`.
+- **CNV baseline matching:** Tumor-only CNV calling downweights gene expression relative to BAF (`sigma` widened); supplying a library-protocol-matched `--cnv-baseline` (e.g., poly(A) normals for poly(A) tumors, avoiding cross-protocol capture/3'-bias mismatches) gives full expression-ratio sensitivity. Built-in centromeres and HLA/Ig/imprinted masks target GRCh38 (`--no-builtin-masks` disables them for other assemblies).
+- **Short single-end fusions & complex indels:** Short (`<= 75 bp`) single-end 3'-biased libraries cannot generate spanning mate pairs and have reduced split-read sensitivity on 5'-proximal fusion breakpoints. On complex or low-VAF indels, single-pass realigned RNA-seq recall trails local-assembly BAM callers (`GATK HaplotypeCaller`).
 
 ---
 

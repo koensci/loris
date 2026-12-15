@@ -54,12 +54,14 @@ use loris_core::variants::{
     extract_variant_candidates, finalize_variant_candidates, write_variants_tsv_gz,
     write_variants_vcf_gz, StagedVariantCandidates, VariantCallConfig, VariantSiteSet,
 };
+use loris_core::xeno::{build_xeno_file, XenoFilterIndex};
 use loris_core::{LorisError, Result};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -179,6 +181,29 @@ enum Commands {
         lidx: Option<PathBuf>,
     },
 
+    /// Build a compact human-subtracted `.xeno v1` full-transcriptome cross-species read filter
+    /// (e.g., full Ensembl `Mus musculus` GRCm39 transcriptome for PDX / MEF-feeder / index-hopping).
+    BuildXeno {
+        /// One or more non-human reference FASTA files (plain or `.fa.gz`).
+        #[arg(long = "fasta", required = true)]
+        fasta: Vec<PathBuf>,
+        /// Optional human reference genome FASTA (plain or `.fa.gz`) to subtract exact human 25-mers.
+        #[arg(long = "human-fasta")]
+        human_fasta: Option<PathBuf>,
+        /// Optional human `.lidx v2` index to subtract CSG exonic and spliced exon-exon junction 25-mers.
+        #[arg(short = 'x', long = "lidx")]
+        lidx: Option<PathBuf>,
+        /// Species label stored in header (max 28 ASCII bytes, default `Mus_musculus_GRCm39`).
+        #[arg(long = "label", default_value = "Mus_musculus_GRCm39")]
+        label: String,
+        /// Log2 hash-subsampling stride (`3` => 1/8 = 12.5% density, ~20 MB for full mouse cDNA).
+        #[arg(long = "stride-shift", default_value_t = DEFAULT_MICROBIAL_STRIDE_SHIFT)]
+        stride_shift: u8,
+        /// Output `.xeno` file path.
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+    },
+
     /// Run single-pass zero-BAM genomic profiling (pileup, expressed SNVs, TPMs, sex & cell-line QC).
     Profile {
         /// Path to `.lidx v2` splice-graph index.
@@ -230,12 +255,23 @@ enum Commands {
         /// Minimum VAF for baseline PASS calls (default 0.05; guarded NMD rescue reaches 0.03).
         #[arg(long = "min-vaf", default_value_t = 0.05)]
         min_vaf: f64,
+        /// Minimum gnomAD popmax AF to classify non-hotspot SNVs as `Likely_Germline` (default 0.001).
+        #[arg(long = "germline-gnomad-af", default_value_t = 0.001)]
+        germline_gnomad_af: f32,
         /// Minimum alignment-score margin over paralogs (default 6).
         #[arg(long = "paralog-margin", default_value_t = 6)]
         paralog_margin: i32,
         /// Minimum alignment-score margin over genomic decoys (default 6).
         #[arg(long = "decoy-margin", default_value_t = 6)]
         decoy_margin: i32,
+        /// Exclude mapped reads carrying mismatches (`>= 2`) or soft-clips (`>= 8 bp`) that match
+        /// `>= 2` human-subtracted cross-species k-mers in `.lann` (e.g., *Mus musculus* PDX/feeder/index-hopping)
+        /// before pileup, variants, ASE, and TPM/Langur quantification.
+        #[arg(long = "filter-xspecies", default_value_t = false)]
+        filter_xspecies: bool,
+        /// Optional compact full-transcriptome `.xeno v1` cross-species read filter (built via `loris build-xeno`).
+        #[arg(long = "xeno-filter")]
+        xeno_filter: Option<PathBuf>,
         /// Optional Langur `quant` output prefix to emit splicing PSI, gene/isoform TPM, junctions,
         /// and library QC (`.psi.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.jnc.gz`, `.map.gz`, plus
         /// `.apa.gz` with `--apa-bed`) in the exact same single alignment pass.
@@ -284,12 +320,18 @@ enum Commands {
         /// Library strandedness (`auto`, `fr`, `rf`, `unstranded`; default `auto`).
         #[arg(long = "stranded", default_value = "auto")]
         stranded: String,
-        /// Minimum depth for panel-free pairwise kinship SNPs (default 20).
-        #[arg(long = "kinship-min-dp", default_value_t = 20)]
+        /// Minimum depth for panel-free pairwise kinship SNPs (default 15).
+        #[arg(long = "kinship-min-dp", default_value_t = 15)]
         kinship_min_dp: u32,
         /// Optional diploid normal/panel gene TPM baseline TSV (plain or `.gz`) for per-sample CNV calling.
         #[arg(long = "cnv-baseline")]
         cnv_baseline: Option<PathBuf>,
+        /// Exclude mapped reads matching human-subtracted cross-species k-mers in `.lann` (PDX/feeder/index-hopping).
+        #[arg(long = "filter-xspecies", default_value_t = false)]
+        filter_xspecies: bool,
+        /// Optional compact full-transcriptome `.xeno v1` cross-species read filter (built via `loris build-xeno`).
+        #[arg(long = "xeno-filter")]
+        xeno_filter: Option<PathBuf>,
     },
 
     /// Merge distributed `loris profile` outputs into `cohort_summary.tsv`, `cohort_pairwise_kinship.tsv`,
@@ -302,8 +344,8 @@ enum Commands {
         /// Output directory for merged cohort tables (`cohort_summary.tsv`, `cohort_pairwise_kinship.tsv`, `cohort_median_baseline.tsv`).
         #[arg(short = 'o', long = "out-dir")]
         out_dir: PathBuf,
-        /// Minimum site depth in `.fp_sites.tsv.gz` for pairwise kinship (default 10).
-        #[arg(long = "kinship-min-dp", default_value_t = 10)]
+        /// Minimum site depth in `.fp_sites.tsv.gz` for pairwise kinship (default 15).
+        #[arg(long = "kinship-min-dp", default_value_t = 15)]
         kinship_min_dp: u32,
     },
 
@@ -357,12 +399,21 @@ enum Commands {
         /// Minimum VAF for baseline PASS calls (default 0.05).
         #[arg(long = "min-vaf", default_value_t = 0.05)]
         min_vaf: f64,
+        /// Minimum gnomAD popmax AF to classify non-hotspot SNVs as `Likely_Germline` (default 0.001).
+        #[arg(long = "germline-gnomad-af", default_value_t = 0.001)]
+        germline_gnomad_af: f32,
         /// Minimum alignment-score margin over paralogs (default 6).
         #[arg(long = "paralog-margin", default_value_t = 6)]
         paralog_margin: i32,
         /// Minimum alignment-score margin over genomic decoys (default 6).
         #[arg(long = "decoy-margin", default_value_t = 6)]
         decoy_margin: i32,
+        /// Exclude mapped reads matching human-subtracted cross-species k-mers in `.lann` (PDX/feeder/index-hopping).
+        #[arg(long = "filter-xspecies", default_value_t = false)]
+        filter_xspecies: bool,
+        /// Optional compact full-transcriptome `.xeno v1` cross-species read filter (built via `loris build-xeno`).
+        #[arg(long = "xeno-filter")]
+        xeno_filter: Option<PathBuf>,
     },
 }
 
@@ -402,6 +453,7 @@ struct ProfileQcMetrics {
     variant_pass_reads: u64,
     paralog_filtered_reads: u64,
     decoy_filtered_reads: u64,
+    xspecies_filtered_reads: u64,
     overlapping_gene_tie_reads: u64,
     resolved_strand_mode: StrandMode,
     mean_read_len: f64,
@@ -418,6 +470,7 @@ impl ProfileQcMetrics {
             variant_pass_reads: profile.variant_pass_reads,
             paralog_filtered_reads: profile.paralog_filtered_reads,
             decoy_filtered_reads: profile.decoy_filtered_reads,
+            xspecies_filtered_reads: profile.xspecies_filtered_reads,
             overlapping_gene_tie_reads: profile.overlapping_gene_tie_reads,
             resolved_strand_mode: profile.resolved_strand_mode,
             mean_read_len: profile.mean_read_len,
@@ -849,6 +902,7 @@ fn finish_orf_profile_outputs(
                  Variant_Pass_Reads\t{} ({:.2}%)\n\
                  Paralog_Filtered\t{}\n\
                  Decoy_Filtered\t{}\n\
+                 XSpecies_Filtered\t{}\n\
                  Overlapping_Gene_Ties\t{}\n\
                  Resolved_Strand\t{}\n\
                  Mean_Read_Len\t{:.1}\n\
@@ -886,6 +940,7 @@ fn finish_orf_profile_outputs(
                 pass_pct,
                 metrics.paralog_filtered_reads,
                 metrics.decoy_filtered_reads,
+                metrics.xspecies_filtered_reads,
                 metrics.overlapping_gene_tie_reads,
                 metrics.resolved_strand_mode.short_code(),
                 metrics.mean_read_len,
@@ -1023,6 +1078,7 @@ fn finish_orf_profile_outputs(
                  Variant_Pass_Reads\t{} ({:.2}%)\n\
                  Paralog_Filtered\t{}\n\
                  Decoy_Filtered\t{}\n\
+                 XSpecies_Filtered\t{}\n\
                  Overlapping_Gene_Ties\t{}\n\
                  Resolved_Strand\t{}\n\
                  Mean_Read_Len\t{:.1}\n\
@@ -1047,6 +1103,7 @@ fn finish_orf_profile_outputs(
                 pass_pct,
                 metrics.paralog_filtered_reads,
                 metrics.decoy_filtered_reads,
+                metrics.xspecies_filtered_reads,
                 metrics.overlapping_gene_tie_reads,
                 metrics.resolved_strand_mode.short_code(),
                 metrics.mean_read_len,
@@ -1451,6 +1508,16 @@ fn run(cli: Cli) -> Result<()> {
             decoy_max_csg_occ,
             max_decoy_occ,
         } => {
+            if !(13..=31).contains(&k) || k % 2 == 0 {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid --k value {k} (expected odd integer in 13..=31)"
+                )));
+            }
+            if w == 0 || w > 64 {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid --w value {w} (expected integer in 1..=64)"
+                )));
+            }
             let mut cfg = variant_grade_index_config();
             cfg.minimizer_k = k;
             cfg.minimizer_w = w;
@@ -1578,6 +1645,36 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
+        Commands::BuildXeno {
+            fasta,
+            human_fasta,
+            lidx,
+            label,
+            stride_shift,
+            out,
+        } => {
+            let t0 = Instant::now();
+            let sum = build_xeno_file(
+                &fasta,
+                human_fasta.as_deref(),
+                lidx.as_deref(),
+                &label,
+                stride_shift,
+                &out,
+            )?;
+            println!(
+                "Built .xeno v1 in {:.2}s: {} ({:.2} MB) | label={} stride={} raw_kmers={} human_subtracted={} retained_kmers={}",
+                t0.elapsed().as_secs_f64(),
+                out.display(),
+                (sum.file_bytes as f64) / 1_048_576.0,
+                sum.label,
+                1u32 << sum.stride_shift,
+                sum.raw_candidate_kmers,
+                sum.human_subtracted,
+                sum.retained_kmers,
+            );
+        }
+
         Commands::Profile {
             index,
             db,
@@ -1595,8 +1692,11 @@ fn run(cli: Cli) -> Result<()> {
             min_dp,
             min_alt,
             min_vaf,
+            germline_gnomad_af,
             paralog_margin,
             decoy_margin,
+            filter_xspecies,
+            xeno_filter,
             emit_langur_quant,
             apa_bed,
             bias_correct,
@@ -1606,6 +1706,21 @@ fn run(cli: Cli) -> Result<()> {
             genome_fasta,
             discover_min_reads,
         } => {
+            if !min_vaf.is_finite() || !(0.0..=1.0).contains(&min_vaf) {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid --min-vaf value {min_vaf} (expected finite value in 0.0..=1.0)"
+                )));
+            }
+            if !germline_gnomad_af.is_finite() || !(0.0..=1.0).contains(&germline_gnomad_af) {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid --germline-gnomad-af value {germline_gnomad_af} (expected finite value in 0.0..=1.0)"
+                )));
+            }
+            if paralog_margin < 0 || decoy_margin < 0 {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid alignment margins (--paralog-margin={paralog_margin}, --decoy-margin={decoy_margin}; expected >= 0)"
+                )));
+            }
             let strand_mode = StrandMode::parse_keyword(&stranded).ok_or_else(|| {
                 LorisError::InvalidParam(format!(
                     "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
@@ -1650,6 +1765,10 @@ fn run(cli: Cli) -> Result<()> {
                 (None, None, TrackedSiteIndex::empty())
             };
 
+            let xeno_idx = match xeno_filter {
+                Some(ref xp) => Some(Arc::new(XenoFilterIndex::open(xp)?)),
+                None => None,
+            };
             let mut cfg = ProfileConfig {
                 r1: r1.clone(),
                 r2: r2.clone(),
@@ -1657,6 +1776,8 @@ fn run(cli: Cli) -> Result<()> {
                 min_bq,
                 paralog_margin,
                 decoy_margin,
+                filter_xspecies,
+                xeno_filter: xeno_idx,
                 ..ProfileConfig::default()
             };
             cfg.align.strand_mode = strand_mode;
@@ -1743,6 +1864,7 @@ fn run(cli: Cli) -> Result<()> {
                 min_dp,
                 min_alt,
                 min_vaf,
+                germline_gnomad_af,
                 ..VariantCallConfig::default()
             };
             let staged = stage_non_orf_profile_outputs(
@@ -1782,13 +1904,14 @@ fn run(cli: Cli) -> Result<()> {
             )?;
             drop(orf_opt);
             println!(
-                "Loris profile done in {:.2}s | reads={} mapped={:.1}% variant_pass={:.1}% (paralog_drop={} decoy_drop={} overlap_ties={}) strand={} | {}",
+                "Loris profile done in {:.2}s | reads={} mapped={:.1}% variant_pass={:.1}% (paralog_drop={} decoy_drop={} xsp_drop={} overlap_ties={}) strand={} | {}",
                 metrics.elapsed_secs,
                 metrics.total_reads,
                 100.0 * (metrics.mapped_reads as f64) / (metrics.total_reads.max(1) as f64),
                 100.0 * (metrics.variant_pass_reads as f64) / (metrics.total_reads.max(1) as f64),
                 metrics.paralog_filtered_reads,
                 metrics.decoy_filtered_reads,
+                metrics.xspecies_filtered_reads,
                 metrics.overlapping_gene_tie_reads,
                 metrics.resolved_strand_mode.short_code(),
                 summary,
@@ -1826,6 +1949,8 @@ fn run(cli: Cli) -> Result<()> {
             stranded,
             kinship_min_dp,
             cnv_baseline,
+            filter_xspecies,
+            xeno_filter,
         } => {
             let strand_mode = StrandMode::parse_keyword(&stranded).ok_or_else(|| {
                 LorisError::InvalidParam(format!(
@@ -1881,11 +2006,17 @@ fn run(cli: Cli) -> Result<()> {
             let mut cohort_tpms: Vec<Vec<f64>> = Vec::with_capacity(entries.len());
             let mut cohort_summaries: Vec<CohortSampleSummary> = Vec::with_capacity(entries.len());
 
+            let xeno_idx = match xeno_filter {
+                Some(ref xp) => Some(Arc::new(XenoFilterIndex::open(xp)?)),
+                None => None,
+            };
             let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
             for (name, r1, r2) in entries {
                 let mut cfg = ProfileConfig {
                     r1,
                     r2,
+                    filter_xspecies,
+                    xeno_filter: xeno_idx.clone(),
                     ..ProfileConfig::default()
                 };
                 cfg.align.strand_mode = strand_mode;
@@ -1926,7 +2057,7 @@ fn run(cli: Cli) -> Result<()> {
                     &profile,
                     kinship_min_dp,
                 );
-                let mask = profile.depths.to_covered_bitset(kinship_min_dp);
+                let mask = profile.to_homref_eligible_mask(&idx, kinship_min_dp);
                 gt_vecs.push(gv);
                 cov_masks.push(mask);
                 cohort_tpms.push(profile.vbem.gene_tpm.clone());
@@ -2065,9 +2196,27 @@ fn run(cli: Cli) -> Result<()> {
             min_dp,
             min_alt,
             min_vaf,
+            germline_gnomad_af,
             paralog_margin,
             decoy_margin,
+            filter_xspecies,
+            xeno_filter,
         } => {
+            if !min_vaf.is_finite() || !(0.0..=1.0).contains(&min_vaf) {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid --min-vaf value {min_vaf} (expected finite value in 0.0..=1.0)"
+                )));
+            }
+            if !germline_gnomad_af.is_finite() || !(0.0..=1.0).contains(&germline_gnomad_af) {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid --germline-gnomad-af value {germline_gnomad_af} (expected finite value in 0.0..=1.0)"
+                )));
+            }
+            if paralog_margin < 0 || decoy_margin < 0 {
+                return Err(LorisError::InvalidParam(format!(
+                    "invalid alignment margins (--paralog-margin={paralog_margin}, --decoy-margin={decoy_margin}; expected >= 0)"
+                )));
+            }
             let strand_mode = StrandMode::parse_keyword(&stranded).ok_or_else(|| {
                 LorisError::InvalidParam(format!(
                     "invalid --stranded value '{stranded}' (expected auto|fr|rf|unstranded)"
@@ -2097,12 +2246,18 @@ fn run(cli: Cli) -> Result<()> {
             };
             let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
 
+            let xeno_idx = match xeno_filter {
+                Some(ref xp) => Some(Arc::new(XenoFilterIndex::open(xp)?)),
+                None => None,
+            };
             let mut ctrl_cfg = ProfileConfig {
                 r1: control_r1,
                 r2: control_r2,
                 min_bq,
                 paralog_margin,
                 decoy_margin,
+                filter_xspecies,
+                xeno_filter: xeno_idx.clone(),
                 ..ProfileConfig::default()
             };
             ctrl_cfg.align.strand_mode = strand_mode;
@@ -2120,6 +2275,8 @@ fn run(cli: Cli) -> Result<()> {
                 min_bq,
                 paralog_margin,
                 decoy_margin,
+                filter_xspecies,
+                xeno_filter: xeno_idx,
                 ..ProfileConfig::default()
             };
             case_cfg.align.strand_mode = strand_mode;
@@ -2149,6 +2306,7 @@ fn run(cli: Cli) -> Result<()> {
             cmp_cfg.var_cfg.min_dp = min_dp;
             cmp_cfg.var_cfg.min_alt = min_alt;
             cmp_cfg.var_cfg.min_vaf = min_vaf;
+            cmp_cfg.var_cfg.germline_gnomad_af = germline_gnomad_af;
 
             let cmp = compare_profiles(
                 &idx,

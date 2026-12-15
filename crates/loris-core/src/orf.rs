@@ -124,6 +124,18 @@ impl VariantOrfAnnotation {
     }
 }
 
+/// Lightweight exon+CDS coordinates for a non-canonical coding isoform (no sequence buffer),
+/// used exclusively for alternative-exon fusion reading-frame annotation (e.g. `EML4` exon 6b).
+#[derive(Clone, Debug)]
+struct AltCodingTx {
+    is_pos: bool,
+    exons_tx_order: Vec<(u32, u32)>,
+    exon_tx_offsets: Vec<usize>,
+    cds_start_tx: usize,
+    cds_end_tx: usize,
+    cds_start_phase: u8,
+}
+
 /// Canonical transcript model extracted from GTF + `.lidx` `CsgSeq`.
 #[derive(Clone, Debug)]
 struct CanonicalTx {
@@ -144,6 +156,8 @@ struct CanonicalTx {
     cds_end_tx: Option<usize>,
     /// Phase (`0/1/2`) of the 5'-most CDS feature.
     cds_start_phase: u8,
+    /// Secondary coding isoforms for alternative-exon fusion reading-frame resolution.
+    alt_coding_txs: Vec<AltCodingTx>,
 }
 
 /// Fast per-chromosome interval index of canonical transcripts for variant ORF/NMD annotation.
@@ -915,10 +929,57 @@ fn exon_covered_in_lidx(
     filled == len
 }
 
+fn build_alt_coding_tx(mut raw: RawTxAccum) -> Option<AltCodingTx> {
+    if raw.exons.is_empty() || raw.cds.is_empty() {
+        return None;
+    }
+    raw.exons.sort_unstable();
+    raw.exons.dedup();
+    if !raw.is_pos {
+        raw.exons.reverse();
+    }
+    let mut exon_tx_offsets = Vec::with_capacity(raw.exons.len() + 1);
+    let mut acc_len = 0usize;
+    exon_tx_offsets.push(0);
+    for &(es, ee) in &raw.exons {
+        acc_len += (ee - es + 1) as usize;
+        exon_tx_offsets.push(acc_len);
+    }
+    raw.cds.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    let (cds_5p_genomic, cds_start_phase) = if raw.is_pos {
+        (raw.cds.first().unwrap().0, raw.cds.first().unwrap().2)
+    } else {
+        (raw.cds.last().unwrap().1, raw.cds.last().unwrap().2)
+    };
+    let mut cds_3p_genomic = if raw.is_pos {
+        raw.cds.last().unwrap().1
+    } else {
+        raw.cds.first().unwrap().0
+    };
+    for &(ss, se) in &raw.stops {
+        if raw.is_pos {
+            cds_3p_genomic = cds_3p_genomic.max(se);
+        } else {
+            cds_3p_genomic = cds_3p_genomic.min(ss);
+        }
+    }
+    let cds_start_tx = genomic_to_tx_offset(&raw.exons, &exon_tx_offsets, raw.is_pos, cds_5p_genomic)?;
+    let cds_end_tx = genomic_to_tx_offset(&raw.exons, &exon_tx_offsets, raw.is_pos, cds_3p_genomic)? + 1;
+    Some(AltCodingTx {
+        is_pos: raw.is_pos,
+        exons_tx_order: raw.exons,
+        exon_tx_offsets,
+        cds_start_tx,
+        cds_end_tx,
+        cds_start_phase,
+    })
+}
+
 fn build_canonical_tx(
     idx: &MmapIndex,
     mut raw: RawTxAccum,
     exon_len: u64,
+    alt_coding_txs: Vec<AltCodingTx>,
     genomic_buf: &mut Vec<u8>,
 ) -> Option<(u32, CanonicalTx, bool)> {
     let lidx_cid = raw.lidx_cid;
@@ -1003,13 +1064,16 @@ fn build_canonical_tx(
             cds_start_tx,
             cds_end_tx,
             cds_start_phase,
+            alt_coding_txs,
         },
         is_coding,
     ))
 }
 
-fn select_best_tx_for_gene(txs: &mut Vec<RawTxAccum>) -> Option<(RawTxAccum, u64)> {
-    let mut best: Option<(RawTxAccum, u64, u64)> = None;
+fn select_best_tx_for_gene(
+    txs: &mut Vec<RawTxAccum>,
+) -> Option<(RawTxAccum, u64, Vec<AltCodingTx>)> {
+    let mut candidates: Vec<(RawTxAccum, u64, u64)> = Vec::with_capacity(txs.len());
     for mut tx in txs.drain(..) {
         if tx.exons.is_empty() {
             continue;
@@ -1018,33 +1082,27 @@ fn select_best_tx_for_gene(txs: &mut Vec<RawTxAccum>) -> Option<(RawTxAccum, u64
         tx.exons.dedup();
         let cds_len: u64 = tx.cds.iter().map(|&(s, e, _)| e as u64 - s as u64 + 1).sum();
         let exon_len: u64 = tx.exons.iter().map(|&(s, e)| e as u64 - s as u64 + 1).sum();
-        let replace = match &best {
-            None => true,
-            Some((cur, cur_cds, cur_ex)) => {
-                let new_key = (
-                    cds_len == 0,
-                    tx.biotype_rank,
-                    tx.tag_rank,
-                    std::cmp::Reverse(cds_len),
-                    std::cmp::Reverse(exon_len),
-                    &tx.tx_id,
-                );
-                let cur_key = (
-                    *cur_cds == 0,
-                    cur.biotype_rank,
-                    cur.tag_rank,
-                    std::cmp::Reverse(*cur_cds),
-                    std::cmp::Reverse(*cur_ex),
-                    &cur.tx_id,
-                );
-                new_key < cur_key
+        candidates.push((tx, cds_len, exon_len));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|(a, a_cds, a_ex), (b, b_cds, b_ex)| {
+        let ka = (*a_cds == 0, a.biotype_rank, a.tag_rank, std::cmp::Reverse(*a_cds), std::cmp::Reverse(*a_ex), &a.tx_id);
+        let kb = (*b_cds == 0, b.biotype_rank, b.tag_rank, std::cmp::Reverse(*b_cds), std::cmp::Reverse(*b_ex), &b.tx_id);
+        ka.cmp(&kb)
+    });
+    let mut it = candidates.into_iter();
+    let (winner, _, exon_len) = it.next()?;
+    let mut alt_coding = Vec::new();
+    for (other, other_cds, _) in it {
+        if other_cds > 0 {
+            if let Some(alt) = build_alt_coding_tx(other) {
+                alt_coding.push(alt);
             }
-        };
-        if replace {
-            best = Some((tx, cds_len, exon_len));
         }
     }
-    best.map(|(tx, _, exon_len)| (tx, exon_len))
+    Some((winner, exon_len, alt_coding))
 }
 
 struct StreamingChunkOut {
@@ -1125,8 +1183,8 @@ fn parse_gtf_stream_streaming<R: Read>(
             if *first_gene_hash == Some(gh) || !seen_interior_genes.insert(gh) {
                 return Ok(false);
             }
-            if let Some((winner, exon_len)) = select_best_tx_for_gene(cur_gene_txs) {
-                if let Some(canon) = build_canonical_tx(idx, winner, exon_len, genomic_buf) {
+            if let Some((winner, exon_len, alt_coding)) = select_best_tx_for_gene(cur_gene_txs) {
+                if let Some(canon) = build_canonical_tx(idx, winner, exon_len, alt_coding, genomic_buf) {
                     built.push(canon);
                 }
             }
@@ -1404,62 +1462,36 @@ fn select_canonical_from_unreduced(
         }
     }
 
-    // Select one canonical transcript per `(lidx_cid, gene_id)` (MANE -> canonical -> APPRIS -> longest CDS -> longest exon)
-    let mut best_per_gene: FxHashMap<(u32, String), (RawTxAccum, u64, u64)> = FxHashMap::default();
+    // Group all transcripts per `(lidx_cid, gene_id)`, select canonical winner + compact secondary coding isoforms
+    let mut by_gene: FxHashMap<(u32, String), Vec<RawTxAccum>> = FxHashMap::default();
     for mut tx in txs {
         if tx.exons.is_empty() {
             continue;
         }
-        let cds_len: u64 = tx.cds.iter().map(|&(s, e, _)| e as u64 - s as u64 + 1).sum();
-        let exon_len: u64 = tx.exons.iter().map(|&(s, e)| e as u64 - s as u64 + 1).sum();
         let gkey = (tx.lidx_cid, std::mem::take(&mut tx.gene_id));
+        by_gene.entry(gkey).or_default().push(tx);
+    }
 
-        match best_per_gene.entry(gkey) {
-            Entry::Vacant(v) => {
-                v.insert((tx, cds_len, exon_len));
-            }
-            Entry::Occupied(mut e) => {
-                let (cur, cur_cds, cur_ex) = e.get();
-                let new_key = (
-                    cds_len == 0,
-                    tx.biotype_rank,
-                    tx.tag_rank,
-                    std::cmp::Reverse(cds_len),
-                    std::cmp::Reverse(exon_len),
-                    &tx.tx_id,
-                );
-                let cur_key = (
-                    *cur_cds == 0,
-                    cur.biotype_rank,
-                    cur.tag_rank,
-                    std::cmp::Reverse(*cur_cds),
-                    std::cmp::Reverse(*cur_ex),
-                    &cur.tx_id,
-                );
-                if new_key < cur_key {
-                    *e.get_mut() = (tx, cds_len, exon_len);
-                }
-            }
+    let mut raw_canon: Vec<(RawTxAccum, u64, Vec<AltCodingTx>)> = Vec::with_capacity(by_gene.len());
+    for (_, mut gtxs) in by_gene {
+        if let Some(selected) = select_best_tx_for_gene(&mut gtxs) {
+            raw_canon.push(selected);
         }
     }
 
-    if n_threads > 1 && best_per_gene.len() >= n_threads * 4 {
-        let raw_canon: Vec<(RawTxAccum, u64)> = best_per_gene
-            .into_values()
-            .map(|(raw, _, exon_len)| (raw, exon_len))
-            .collect();
+    if n_threads > 1 && raw_canon.len() >= n_threads * 4 {
         raw_canon
             .into_par_iter()
-            .map_init(Vec::new, |genomic_buf, (raw, exon_len)| {
-                build_canonical_tx(idx, raw, exon_len, genomic_buf)
+            .map_init(Vec::new, |genomic_buf, (raw, exon_len, alt_coding)| {
+                build_canonical_tx(idx, raw, exon_len, alt_coding, genomic_buf)
             })
             .filter_map(|x| x)
             .collect()
     } else {
         let mut genomic_buf = Vec::new();
-        let mut out = Vec::with_capacity(best_per_gene.len());
-        for (_, (raw, _, exon_len)) in best_per_gene {
-            if let Some(built) = build_canonical_tx(idx, raw, exon_len, &mut genomic_buf) {
+        let mut out = Vec::with_capacity(raw_canon.len());
+        for (raw, exon_len, alt_coding) in raw_canon {
+            if let Some(built) = build_canonical_tx(idx, raw, exon_len, alt_coding, &mut genomic_buf) {
                 out.push(built);
             }
         }
@@ -1850,27 +1882,86 @@ impl OrfAnnotator {
         let (Some(tx_a), Some(tx_b)) = (find_tx(chrom_a, gene_a, bp_a), find_tx(chrom_b, gene_b, bp_b)) else {
             return "Unknown";
         };
-        let (Some(cs_a), Some(ce_a)) = (tx_a.cds_start_tx, tx_a.cds_end_tx) else {
-            return "NonCoding";
-        };
-        let (Some(cs_b), Some(ce_b)) = (tx_b.cds_start_tx, tx_b.cds_end_tx) else {
-            return "NonCoding";
-        };
-        let Some(off_a) = genomic_to_tx_offset(&tx_a.exons_tx_order, &tx_a.exon_tx_offsets, tx_a.is_pos, bp_a) else {
-            return "Unknown";
-        };
-        let Some(off_b) = genomic_to_tx_offset(&tx_b.exons_tx_order, &tx_b.exon_tx_offsets, tx_b.is_pos, bp_b) else {
-            return "Unknown";
+        let resolve_partner = |tx: &CanonicalTx, bp: u32, is_5p_partner: bool| -> Option<(usize, usize, usize, u8)> {
+            // 1. Canonical transcript exact hit
+            if let (Some(cs), Some(ce)) = (tx.cds_start_tx, tx.cds_end_tx) {
+                if let Some(off) = genomic_to_tx_offset_tol(
+                    &tx.exons_tx_order,
+                    &tx.exon_tx_offsets,
+                    tx.is_pos,
+                    bp,
+                    0,
+                    is_5p_partner,
+                ) {
+                    return Some((off, cs, ce, tx.cds_start_phase));
+                }
+            }
+            // 2. Secondary coding isoforms exact hit (resolves alternative fusion exons e.g. EML4 ex6b)
+            for alt in &tx.alt_coding_txs {
+                if let Some(off) = genomic_to_tx_offset_tol(
+                    &alt.exons_tx_order,
+                    &alt.exon_tx_offsets,
+                    alt.is_pos,
+                    bp,
+                    0,
+                    is_5p_partner,
+                ) {
+                    return Some((off, alt.cds_start_tx, alt.cds_end_tx, alt.cds_start_phase));
+                }
+            }
+            // 3. Canonical transcript within ±4 bp exon-boundary snap tolerance
+            if let (Some(cs), Some(ce)) = (tx.cds_start_tx, tx.cds_end_tx) {
+                if let Some(off) = genomic_to_tx_offset_tol(
+                    &tx.exons_tx_order,
+                    &tx.exon_tx_offsets,
+                    tx.is_pos,
+                    bp,
+                    4,
+                    is_5p_partner,
+                ) {
+                    return Some((off, cs, ce, tx.cds_start_phase));
+                }
+            }
+            // 4. Secondary coding isoforms within ±4 bp exon-boundary snap tolerance
+            for alt in &tx.alt_coding_txs {
+                if let Some(off) = genomic_to_tx_offset_tol(
+                    &alt.exons_tx_order,
+                    &alt.exon_tx_offsets,
+                    alt.is_pos,
+                    bp,
+                    4,
+                    is_5p_partner,
+                ) {
+                    return Some((off, alt.cds_start_tx, alt.cds_end_tx, alt.cds_start_phase));
+                }
+            }
+            None
         };
 
-        let eff_cs_a = cs_a + (tx_a.cds_start_phase as usize);
-        let eff_cs_b = cs_b + (tx_b.cds_start_phase as usize);
-
-        if off_a < eff_cs_a && off_b <= ce_b {
-            return "5UTR_to_CDS";
+        let has_coding_a = tx_a.cds_start_tx.is_some() || !tx_a.alt_coding_txs.is_empty();
+        let has_coding_b = tx_b.cds_start_tx.is_some() || !tx_b.alt_coding_txs.is_empty();
+        if !has_coding_a || !has_coding_b {
+            return "NonCoding";
         }
+        let Some((off_a, cs_a, ce_a, phase_start_a)) = resolve_partner(tx_a, bp_a, true) else {
+            return "Unknown";
+        };
+        let Some((off_b, cs_b, ce_b, phase_start_b)) = resolve_partner(tx_b, bp_b, false) else {
+            return "Unknown";
+        };
+
+        let eff_cs_a = cs_a + (phase_start_a as usize);
+        let eff_cs_b = cs_b + (phase_start_b as usize);
+
+        // `ce_a` / `ce_b` are exclusive 0-based CDS ends.
         if off_a >= ce_a || off_b >= ce_b {
             return "UTR";
+        }
+        if off_a < eff_cs_a && off_b < eff_cs_b {
+            return "UTR";
+        }
+        if off_a < eff_cs_a {
+            return "5UTR_to_CDS";
         }
         if off_b < eff_cs_b {
             return "CDS_to_5UTR";
@@ -1920,6 +2011,51 @@ fn genomic_to_tx_offset(
         }
     }
     None
+}
+
+fn genomic_to_tx_offset_tol(
+    exons_tx_order: &[(u32, u32)],
+    exon_tx_offsets: &[usize],
+    is_pos: bool,
+    gpos: u32,
+    max_tol: u32,
+    is_5p_partner: bool,
+) -> Option<usize> {
+    if let Some(off) = genomic_to_tx_offset(exons_tx_order, exon_tx_offsets, is_pos, gpos) {
+        return Some(off);
+    }
+    if max_tol == 0 {
+        return None;
+    }
+    let mut best: Option<(u32, bool, usize)> = None;
+    for (ei, &(s, e)) in exons_tx_order.iter().enumerate() {
+        // Exon 5'-end and 3'-end in transcript orientation
+        let (tx_5p_g, tx_3p_g) = if is_pos { (s, e) } else { (e, s) };
+        let (pref_g, alt_g) = if is_5p_partner {
+            (tx_3p_g, tx_5p_g)
+        } else {
+            (tx_5p_g, tx_3p_g)
+        };
+        for (cand_g, is_pref) in [(pref_g, true), (alt_g, false)] {
+            let dist = gpos.abs_diff(cand_g);
+            if dist <= max_tol {
+                let rel = if is_pos {
+                    (cand_g - s) as usize
+                } else {
+                    (e - cand_g) as usize
+                };
+                let off = exon_tx_offsets[ei] + rel;
+                let replace = match best {
+                    None => true,
+                    Some((bd, bp, _)) => (dist, !is_pref) < (bd, !bp),
+                };
+                if replace {
+                    best = Some((dist, is_pref, off));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, off)| off)
 }
 
 fn evaluate_variant_on_tx(

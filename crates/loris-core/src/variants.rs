@@ -721,7 +721,15 @@ pub fn finalize_variant_candidates(
         if cand.unique_starts < cfg.min_unique_starts {
             filters.push("PCR_STACK");
         }
-        if cand.is_indel && cand.homopolymer_len >= 4 && cand.vaf < 0.25 {
+        let indel_len = cand.ref_seq.len().abs_diff(cand.alt_seq.len());
+        let fails_homopolymer = cand.is_indel
+            && ((cand.homopolymer_len >= 4 && cand.vaf < 0.25)
+                || (indel_len == 1
+                    && cand.homopolymer_len >= 6
+                    && cand.vaf < 0.40
+                    && !is_hotspot
+                    && !is_common_gnomad));
+        if fails_homopolymer {
             filters.push("HOMOPOLYMER_INDEL");
         }
         if cand.is_redi {
@@ -733,8 +741,14 @@ pub fn finalize_variant_candidates(
             filters.push("CLUSTERED_SNV");
         }
         if is_unstranded
+            && !is_hotspot
+            && !is_common_gnomad
             && unstranded_strand_bias_p(cand.alt_fwd, cand.alt_rev) < 1e-4
-            && cand.alt_fwd.min(cand.alt_rev) == 0
+            && {
+                let n = cand.alt_fwd + cand.alt_rev;
+                let k = cand.alt_fwd.min(cand.alt_rev);
+                k == 0 || (n >= 20 && (k as f64) / (n as f64) < 0.05)
+            }
         {
             filters.push("STRAND_BIAS");
         }
@@ -829,7 +843,10 @@ pub fn finalize_variant_candidates(
     let mut mark_clustered_indel: Vec<usize> = Vec::new();
     for (ii, &ci) in indel_indices.iter().enumerate() {
         let c = &calls[ci];
-        if c.hotspot_label.is_some() {
+        let is_common_gnomad = c
+            .gnomad_af
+            .is_some_and(|af| af >= cfg.germline_gnomad_af);
+        if c.hotspot_label.is_some() || is_common_gnomad {
             continue;
         }
         let mut max_nb_alt = 0u32;
@@ -854,7 +871,16 @@ pub fn finalize_variant_candidates(
             max_nb_alt = max_nb_alt.max(nb.alt_count);
             k += 1;
         }
-        if has_nb && c.alt_count < max_nb_alt.saturating_mul(3) {
+        let high_conf_dominant = c.vaf >= 0.35
+            && c.qual >= 80.0
+            && c.unique_starts >= 4
+            && c.alt_count >= max_nb_alt;
+        let clonal_hom = c.vaf >= 0.80 && c.qual >= 80.0 && c.unique_starts >= 4;
+        if has_nb
+            && !high_conf_dominant
+            && !clonal_hom
+            && c.alt_count < max_nb_alt.saturating_mul(3)
+        {
             mark_clustered_indel.push(ci);
         }
     }
@@ -989,13 +1015,14 @@ pub fn write_variants_vcf_gz(
     )?;
 
     for c in calls {
+        let nmd_esc_vcf = c.orf.nmd_escape.as_str().replace(';', ",");
         let mut info = format!(
             "STATUS={};GENE={};CSQ={};PROT={};NMD_ESCAPE={}",
             c.status.as_str(),
             c.orf.gene_name,
             c.orf.consequence.as_str(),
             c.orf.protein_change,
-            c.orf.nmd_escape.as_str(),
+            nmd_esc_vcf,
         );
         if c.status == VariantStatus::LowVafNmdRescue {
             info.push_str(";NMD_RESCUE");

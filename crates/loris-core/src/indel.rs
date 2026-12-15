@@ -12,11 +12,12 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 
-/// Half-band width (`±40 bp`, band width `81`), cleanly capturing clinical indels up to ~36 bp
-/// (e.g., 15–24 bp *EGFR* ex19del `E746_A750del` / `S752_I759del` and 3–18 bp ex20ins).
-pub const INDEL_HALF_BAND: usize = 40;
-const INDEL_BW: usize = 2 * INDEL_HALF_BAND + 1; // 81
-const INDEL_E_LEN: usize = INDEL_BW - 1; // 80 (10 x 8-lane i16 NEON vectors)
+/// Half-band width (`±48 bp`, band width `97`), cleanly capturing clinical indels up to ~36 bp
+/// (e.g., 15–24 bp *EGFR* ex19del `E746_A750del` / `S752_I759del`, 19 bp *TP53* deletions, and
+/// 3–24 bp ex20ins) from both left-anchored and right-anchored reads.
+pub const INDEL_HALF_BAND: usize = 48;
+const INDEL_BW: usize = 2 * INDEL_HALF_BAND + 1; // 97
+const INDEL_E_LEN: usize = INDEL_BW - 1; // 96 (12 x 8-lane i16 NEON vectors)
 const INDEL_NEG_INF: i32 = -1_000_000_000;
 const INDEL_NEG_INF_I16: i16 = -24_000;
 /// Wide X-drop threshold (`100`) so a 24 bp deletion (affine cost `-29`) or 36 bp indel (`-41`)
@@ -1166,9 +1167,19 @@ pub fn realign_oriented_read_for_indels(
         return None;
     }
 
-    // Center the free-start window so query[0] aligns near `ref_slice[INDEL_HALF_BAND / 2]`
+    // Anchor-side-aware centering so BOTH left-anchored and right-anchored reads retain wide
+    // deletion and insertion corridors inside `INDEL_HALF_BAND = 48`:
+    // - Left-anchored (`anchor_read_pos` in 5' half): `lead = 12` -> `j0 = 12`, leaving `+36 bp`
+    //   deletion room and `>= 48 bp` insertion room on the right.
+    // - Right-anchored (`anchor_read_pos` in 3' half): `lead = 32` -> up to `32 bp` left deletion
+    //   (`j0 >= 0`) and `16 bp` left insertion (`j0 <= 48`).
     let expected_ref_start = anchor_in_ref.saturating_sub(anchor_read_pos as usize);
-    let win_start = expected_ref_start.saturating_sub(INDEL_HALF_BAND / 2);
+    let lead = if (anchor_read_pos as usize) * 2 <= qlen {
+        12
+    } else {
+        32
+    };
+    let win_start = expected_ref_start.saturating_sub(lead);
     let win_end = (expected_ref_start + qlen + INDEL_HALF_BAND).min(scratch.ref_seq.len());
     if win_end <= win_start + 12 {
         return None;
@@ -1419,20 +1430,39 @@ fn canonicalize_transcript_indel(
 /// Check if a mapped `ReadAlignment` warrants local wider Gotoh indel realignment.
 #[inline]
 pub fn alignment_needs_indel_realign(aln: &ReadAlignment) -> bool {
-    aln.soft_left >= MIN_SOFTCLIP_FOR_INDEL_RESCUE
+    if aln.soft_left >= MIN_SOFTCLIP_FOR_INDEL_RESCUE
         || aln.soft_right >= MIN_SOFTCLIP_FOR_INDEL_RESCUE
-        || aln.segs.iter().any(|s| s.indels > 0)
+    {
+        return true;
+    }
+    let mut mm = 0u32;
+    for s in &aln.segs {
+        if s.indels > 0 {
+            return true;
+        }
+        mm = mm.saturating_add(s.mismatches);
+    }
+    mm >= 5
 }
 
 /// Extract a reliable anchor `(node_id, node_offset, oriented_read_pos)` from a mapped alignment.
 #[inline]
 pub fn anchor_from_alignment(aln: &ReadAlignment) -> Option<(u16, u32, u32)> {
-    // Pick the longest ungapped segment as the safest anchor!
+    // Pick the longest segment as the safest anchor, returning its midpoint when ungapped so
+    // `anchor_read_pos` accurately reflects whether the read is left-anchored or right-anchored!
     let mut rpos = aln.soft_left;
     let mut best: Option<(u32, u16, u32, u32)> = None;
     for seg in &aln.segs {
         if seg.read_len > 0 && best.is_none_or(|b| seg.matches > b.0) {
-            best = Some((seg.matches, seg.node_id, seg.node_offset, rpos));
+            let (noff, rp) = if seg.indels == 0 && seg.ref_len == seg.read_len {
+                let mid = seg.read_len / 2;
+                (seg.node_offset + mid, rpos + mid)
+            } else if aln.soft_left > aln.soft_right {
+                (seg.node_offset + seg.ref_len, rpos + seg.read_len)
+            } else {
+                (seg.node_offset, rpos)
+            };
+            best = Some((seg.matches, seg.node_id, noff, rp));
         }
         rpos += seg.read_len;
     }

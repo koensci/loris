@@ -321,6 +321,7 @@ fn cell_line_fingerprinting_loh_mixture_novel_and_kinship() {
             variant_pass_reads: 0,
             paralog_filtered_reads: 0,
             decoy_filtered_reads: 0,
+            xspecies_filtered_reads: 0,
             overlapping_gene_tie_reads: 0,
             resolved_strand_mode: StrandMode::Unstranded,
             mean_read_len: 150.0,

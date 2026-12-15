@@ -25,8 +25,9 @@ use crate::cis_splice::fisher_exact_2x2;
 use crate::cnv::{call_cnv_and_amplicons, grch38_centromere, CnvBaseline, CnvConfig, CnvResult};
 use crate::error::{LorisError, Result};
 use crate::fingerprint::{
-    compute_cohort_pairwise_kinship, fingerprint_sample, infer_genetic_sex, FingerprintConfig,
-    SampleFingerprintReport, SampleGenotypeVector, SexQcReport,
+    classify_compare_identity, compute_cohort_pairwise_kinship, fingerprint_sample,
+    infer_genetic_sex, FingerprintConfig, SampleFingerprintReport, SampleGenotypeVector,
+    SexQcReport,
 };
 use crate::indel::IndelKey;
 use crate::lann::format::{canonical_chrom, encode_base_2bit, LannBinding, MmapAnn};
@@ -354,40 +355,26 @@ pub fn compare_profiles<A: AlleleObsStore>(
     let mut union_keys: Vec<u64> = union_set.into_iter().collect();
     union_keys.sort_unstable();
 
-    let mask_case = case_prof.depths.to_covered_bitset(cfg.kinship_min_dp);
-    let mask_ctrl = ctrl_prof.depths.to_covered_bitset(cfg.kinship_min_dp);
-    gv_case.backfill_homref_from_mask(idx, &mask_case, &union_keys);
-    gv_ctrl.backfill_homref_from_mask(idx, &mask_ctrl, &union_keys);
+    gv_case.backfill_homref_at_sites(idx, case_prof, &union_keys, cfg.kinship_min_dp);
+    gv_ctrl.backfill_homref_at_sites(idx, ctrl_prof, &union_keys, cfg.kinship_min_dp);
 
     let kinship = compute_cohort_pairwise_kinship(&[gv_case, gv_ctrl]);
-    let (shared_snps, conc_snps, concordance, opp_hom, opp_hom_rate) = kinship
+    let (shared_snps, conc_snps, concordance, hom_both, opp_hom, opp_hom_rate) = kinship
         .first()
         .map(|k| {
             (
                 k.shared_sites,
                 k.concordant_sites,
                 k.concordance,
+                k.hom_both_count,
                 k.opp_hom_count,
                 k.opp_hom_rate,
             )
         })
-        .unwrap_or((0, 0, 0.0, 0, 0.0));
+        .unwrap_or((0, 0, 0.0, 0, 0, 0.0));
 
-    let identity_status = if shared_snps < 20 {
-        "Insufficient_Shared_Sites"
-    } else if opp_hom_rate >= 0.05 {
-        "SAMPLE_SWAP_MISMATCH"
-    } else if concordance >= 0.95 && opp_hom_rate <= 0.015 {
-        "Same_Donor_Confirmed"
-    } else if concordance >= 0.85 {
-        "Same_Donor_Subline"
-    } else if opp_hom_rate <= 0.025 && concordance >= 0.50 {
-        // Severe somatic LOH / FFPE dropout converts AB -> AA/BB (lowering genotype concordance
-        // toward ~0.55-0.80) without generating AA vs BB opposite homozygotes.
-        "Same_Donor_High_LOH"
-    } else {
-        "SAMPLE_SWAP_MISMATCH"
-    };
+    let identity_status =
+        classify_compare_identity(shared_snps, hom_both, concordance, opp_hom, opp_hom_rate);
 
     let fp_cfg = FingerprintConfig::default();
     let case_fp = ann.map(|a| fingerprint_sample(idx, a, case_prof, &fp_cfg));

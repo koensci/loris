@@ -629,6 +629,82 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
         self.classify_hits(&hits, 2, acc);
     }
+
+    /// Check whether a mapped read pair carrying mismatches or soft-clips originates from a
+    /// human-subtracted `MicrobialCategory::CrossSpecies` contaminant (e.g. *Mus musculus* PDX
+    /// stroma / mouse feeder / NovaSeq index-hopping, or *Drosophila*).
+    ///
+    /// Requires `>= 2` distinct human-subtracted `CrossSpecies` canonical k-mer hits; when `true`,
+    /// also tallies the fragment in `acc` so `.microbial.tsv` remains audit-complete.
+    #[inline]
+    pub fn filter_mapped_cross_species_pair(
+        &self,
+        s1: &[u8],
+        s2: &[u8],
+        acc: &mut MicrobialAccum,
+    ) -> bool {
+        if self.kmers.is_empty() {
+            return false;
+        }
+        let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+        if self.k == 25 {
+            let mut buf = [0u64; 128];
+            let mut n = 0usize;
+            self.collect_sampled_k25_into(s1, &mut buf, &mut n, &mut hits);
+            self.collect_sampled_k25_into(s2, &mut buf, &mut n, &mut hits);
+            if n > 0 {
+                self.probe_sampled_buf(&buf[..n], &mut hits);
+            }
+        } else {
+            self.collect_hits(s1, &mut hits);
+            self.collect_hits(s2, &mut hits);
+        }
+        let xsp_hits = hits
+            .iter()
+            .filter(|&&(_, tc)| {
+                taxon_code_category(tc, &self.taxa_categories)
+                    == Some(MicrobialCategory::CrossSpecies)
+            })
+            .count();
+        if xsp_hits >= 2 {
+            self.classify_hits(&hits, 2, acc);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Single-end counterpart of `filter_mapped_cross_species_pair`.
+    #[inline]
+    pub fn filter_mapped_cross_species_single(&self, s: &[u8], acc: &mut MicrobialAccum) -> bool {
+        if self.kmers.is_empty() {
+            return false;
+        }
+        let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+        if self.k == 25 {
+            let mut buf = [0u64; 128];
+            let mut n = 0usize;
+            self.collect_sampled_k25_into(s, &mut buf, &mut n, &mut hits);
+            if n > 0 {
+                self.probe_sampled_buf(&buf[..n], &mut hits);
+            }
+        } else {
+            self.collect_hits(s, &mut hits);
+        }
+        let xsp_hits = hits
+            .iter()
+            .filter(|&&(_, tc)| {
+                taxon_code_category(tc, &self.taxa_categories)
+                    == Some(MicrobialCategory::CrossSpecies)
+            })
+            .count();
+        if xsp_hits >= 2 {
+            self.classify_hits(&hits, 2, acc);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Thread-local / global deterministic accumulator of microbial, viral, and cross-species hits.

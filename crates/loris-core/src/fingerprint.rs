@@ -432,7 +432,7 @@ pub fn estimate_ref_free_contamination(
         }
         let k = c.alt_total();
         let vaf = (k as f64) / (n as f64);
-        if vaf <= 0.25 || vaf >= 0.75 {
+        if vaf <= 0.20 || vaf >= 0.80 {
             let minor = k.min(n - k);
             let mf = (minor as f64) / (n as f64);
             minor_frac_sum += mf;
@@ -442,7 +442,7 @@ pub fn estimate_ref_free_contamination(
             let q = (fp.maf as f64).clamp(0.05, 0.50);
             // Expected fraction of foreign alleles differing from a homozygous host at MAF q:
             // Under HWE, E[foreign allele != host] = q (if host HomRef) or 1-q (if host HomAlt).
-            let p_diff = if vaf <= 0.25 { q } else { 1.0 - q };
+            let p_diff = if vaf <= 0.20 { q } else { 1.0 - q };
             hom_sites.push((minor, n, p_diff));
         }
     }
@@ -747,9 +747,62 @@ pub struct PairwiseKinshipRow {
     pub shared_sites: usize,
     pub concordant_sites: usize,
     pub concordance: f64,
+    pub hom_both_count: usize,
     pub opp_hom_count: usize,
     pub opp_hom_rate: f64,
     pub relationship: &'static str,
+}
+
+/// Shared monotonic donor-identity classifier for `cohort-qc` / `cohort-merge` pairwise kinship.
+/// Requires `shared_sites >= 20` AND `hom_both_count > 0` so zero homozygous overlap is never
+/// misinterpreted as a `0.0` opposite-homozygote match.
+pub fn classify_cohort_relationship(
+    shared_sites: usize,
+    hom_both_count: usize,
+    concordance: f64,
+    opp_hom_count: usize,
+    opp_hom_rate: f64,
+) -> &'static str {
+    if shared_sites < 20 || hom_both_count == 0 {
+        return "Insufficient_Overlap";
+    }
+    let swap_supported = opp_hom_rate >= 0.05 && (hom_both_count >= 25 || opp_hom_count >= 2);
+    if swap_supported || concordance < 0.50 {
+        "Distinct"
+    } else if opp_hom_rate <= 0.02 && concordance >= 0.88 {
+        "Same_Donor_or_CellLine"
+    } else {
+        "Related_or_Contaminated"
+    }
+}
+
+/// Shared monotonic paired-sample donor-identity classifier for `loris compare`.
+/// Uses the same `hom_both_count > 0` and monotonic `opp_hom_rate` boundaries (`<= 0.02` same donor,
+/// `(0.02, 0.05)` `Related_or_Contaminated`, `>= 0.05` `SAMPLE_SWAP_MISMATCH`) as cohort kinship.
+pub fn classify_compare_identity(
+    shared_sites: usize,
+    hom_both_count: usize,
+    concordance: f64,
+    opp_hom_count: usize,
+    opp_hom_rate: f64,
+) -> &'static str {
+    if shared_sites < 20 || hom_both_count == 0 {
+        return "Insufficient_Shared_Sites";
+    }
+    let swap_supported = opp_hom_rate >= 0.05 && (hom_both_count >= 25 || opp_hom_count >= 2);
+    if swap_supported || concordance < 0.50 {
+        "SAMPLE_SWAP_MISMATCH"
+    } else if opp_hom_rate <= 0.015 && concordance >= 0.95 {
+        "Same_Donor_Confirmed"
+    } else if opp_hom_rate <= 0.025 && concordance >= 0.85 {
+        "Same_Donor_Subline"
+    } else if opp_hom_rate <= 0.025 && concordance >= 0.50 {
+        // Severe somatic LOH / FFPE dropout converts AB -> AA/BB (lowering genotype concordance
+        // toward ~0.55-0.80) without generating AA vs BB opposite homozygotes.
+        "Same_Donor_High_LOH"
+    } else {
+        "Related_or_Contaminated"
+    }
 }
 
 /// Compact per-sample expressed SNP genotype vector for panel-free OR panel-based cohort swap QC.
@@ -1043,15 +1096,13 @@ pub fn compute_cohort_pairwise_kinship(samples: &[SampleGenotypeVector]) -> Vec<
                 } else {
                     0.0
                 };
-                let relationship = if shared < 20 {
-                    "Insufficient_Overlap"
-                } else if opp_hom_rate < 0.02 && concordance >= 0.88 {
-                    "Same_Donor_or_CellLine"
-                } else if opp_hom_rate < 0.06 {
-                    "Related_or_Contaminated"
-                } else {
-                    "Distinct"
-                };
+                let relationship = classify_cohort_relationship(
+                    shared,
+                    hom_both,
+                    concordance,
+                    opp_hom,
+                    opp_hom_rate,
+                );
 
                 local.push(PairwiseKinshipRow {
                     sample_a: a.sample_name.clone(),
@@ -1059,6 +1110,7 @@ pub fn compute_cohort_pairwise_kinship(samples: &[SampleGenotypeVector]) -> Vec<
                     shared_sites: shared,
                     concordant_sites: concordant,
                     concordance,
+                    hom_both_count: hom_both,
                     opp_hom_count: opp_hom,
                     opp_hom_rate,
                     relationship,

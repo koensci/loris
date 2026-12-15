@@ -296,6 +296,15 @@ fn is_paralog_family_pair(name_a: &str, name_b: &str) -> bool {
     false
 }
 
+/// Canonical molecule-start hash shared across both clipped-mapped and unmapped-split paths:
+/// hashes the 5' start coordinate of the fragment in `gene_a` together with the split `cut`,
+/// independent of CSG node IDs or which detection path observed the read.
+#[inline]
+fn fusion_split_start_hash(a_csg_off: u32, cut: usize) -> u32 {
+    let frag_5p_a = a_csg_off.saturating_sub(cut as u32);
+    frag_5p_a.wrapping_mul(0x9E37_79B1) ^ (cut as u32).wrapping_mul(0x85EB_CA6B)
+}
+
 /// Inspect a single mapped read carrying a large (`>= 20 bp`) soft-clip for a split-junction
 /// fusion whose clipped tail aligns cleanly into a second non-overlapping gene.
 #[allow(clippy::too_many_arguments)]
@@ -305,6 +314,8 @@ fn detect_clipped_mapped_read_fusion(
     aln: &langur_core::align::ReadAlignment,
     raw_seq: &[u8],
     cfg: &AlignConfig,
+    paralog_margin: i32,
+    decoy_margin: i32,
     scratch: &mut AlignScratch,
     orient_buf: &mut Vec<u8>,
 ) -> Option<PendingSplitCandidate> {
@@ -354,8 +365,8 @@ fn detect_clipped_mapped_read_fusion(
         out,
         clip_slice,
         &se_cfg,
-        6,
-        6,
+        paralog_margin,
+        decoy_margin,
         scratch,
     ) else {
         return None;
@@ -384,25 +395,102 @@ fn detect_clipped_mapped_read_fusion(
         return None;
     }
 
-    // Order (5' partner = gene_a, 3' partner = gene_b) and refine exact cut coordinate!
-    let (ga, gb, a_csg_off_approx, b_csg_off_approx, cut_approx) = if clip_is_right {
+    // Order (5' partner = gene_a, 3' partner = gene_b) and slide cut across microhomology
+    // to snap cleanly onto exact CSG exon boundaries when bases match both partners.
+    let (ga, gb, a_csg_off_approx, b_csg_off_approx, cut_approx, a_start, b_start) = if clip_is_right {
         let n_a = idx.gene_nodes(primary_gid);
         let n_b = idx.gene_nodes(partner_gid);
         let a_end = n_a[aln.last_node() as usize].gene_seq_offset + aln.end_offset_in_last_node();
         let b_beg = n_b[partner.first_node() as usize].gene_seq_offset + partner.start_offset_in_first_node();
-        (primary_gid, partner_gid, a_end.saturating_sub(1), b_beg, read_end)
+        let a_off = a_end.saturating_sub(1);
+        let a_st = (a_off as i64) + 1 - (read_end as i64);
+        let b_st = (b_beg as i64) - ((read_end + partner.soft_left as usize) as i64);
+        (primary_gid, partner_gid, a_off, b_beg, read_end, a_st, b_st)
     } else {
         let n_a = idx.gene_nodes(partner_gid);
         let n_b = idx.gene_nodes(primary_gid);
         let a_end = n_a[partner.last_node() as usize].gene_seq_offset + partner.end_offset_in_last_node();
         let b_beg = n_b[aln.first_node() as usize].gene_seq_offset + aln.start_offset_in_first_node();
-        (partner_gid, primary_gid, a_end.saturating_sub(1), b_beg, left_clip)
+        let a_off = a_end.saturating_sub(1);
+        let cut_a = left_clip.saturating_sub(partner.soft_right as usize);
+        let a_st = (a_off as i64) + 1 - (cut_a as i64);
+        let b_st = (b_beg as i64) - (left_clip as i64);
+        (partner_gid, primary_gid, a_off, b_beg, left_clip, a_st, b_st)
     };
 
-    let (bp_a, _, _, dist_a_end) = csg_off_to_genomic(idx, ga, a_csg_off_approx)?;
-    let (bp_b, _, dist_b_start, _) = csg_off_to_genomic(idx, gb, b_csg_off_approx)?;
-    let is_bnd = dist_a_end <= 4 && dist_b_start <= 4;
-    let min_anchor = cut_approx.min(rlen - cut_approx) as u16;
+    let mut best_cut = cut_approx;
+    let mut best_a_csg = a_csg_off_approx;
+    let mut best_b_csg = b_csg_off_approx;
+    let (mut best_bp_a, _, _, mut best_da) = csg_off_to_genomic(idx, ga, a_csg_off_approx)?;
+    let (mut best_bp_b, _, mut best_db, _) = csg_off_to_genomic(idx, gb, b_csg_off_approx)?;
+    let mut best_is_bnd = best_da <= 2 && best_db <= 2;
+
+    if partner_jnc_gap == 0 && rlen >= 2 * MIN_SPLIT_ANCHOR {
+        let seq_a = idx.gene_seq(ga);
+        let seq_b = idx.gene_seq(gb);
+        let lo_cut = cut_approx.saturating_sub(8).max(MIN_SPLIT_ANCHOR);
+        let hi_cut = (cut_approx + 8).min(rlen - MIN_SPLIT_ANCHOR);
+        let win_lo = lo_cut.saturating_sub(6);
+        let win_hi = (hi_cut + 6).min(rlen);
+        let mut best_win_score = i32::MIN;
+        for cut in lo_cut..=hi_cut {
+            let a_end_i = a_start + (cut as i64) - 1;
+            let b_beg_i = b_start + (cut as i64);
+            if a_end_i < 0
+                || (a_end_i as usize) >= seq_a.len()
+                || b_beg_i < 0
+                || (b_beg_i as usize) >= seq_b.len()
+            {
+                continue;
+            }
+            let Some((bp_a, _, _, da)) = csg_off_to_genomic(idx, ga, a_end_i as u32) else {
+                continue;
+            };
+            let Some((bp_b, _, db, _)) = csg_off_to_genomic(idx, gb, b_beg_i as u32) else {
+                continue;
+            };
+            let mut sc = 0i32;
+            for (p, &ob) in orient_buf.iter().enumerate().take(cut).skip(win_lo) {
+                let ai = a_start + (p as i64);
+                if ai >= 0 && (ai as usize) < seq_a.len() && seq_a[ai as usize] == ob {
+                    sc += 1;
+                }
+            }
+            for (p, &ob) in orient_buf.iter().enumerate().take(win_hi).skip(cut) {
+                let bi = b_start + (p as i64);
+                if bi >= 0 && (bi as usize) < seq_b.len() && seq_b[bi as usize] == ob {
+                    sc += 1;
+                }
+            }
+            let is_bnd = da <= 2 && db <= 2;
+            let cand_rank = (
+                sc,
+                is_bnd,
+                std::cmp::Reverse(da.saturating_add(db)),
+                std::cmp::Reverse(cut.abs_diff(cut_approx)),
+            );
+            let cur_rank = (
+                best_win_score,
+                best_is_bnd,
+                std::cmp::Reverse(best_da.saturating_add(best_db)),
+                std::cmp::Reverse(best_cut.abs_diff(cut_approx)),
+            );
+            if cand_rank > cur_rank {
+                best_win_score = sc;
+                best_cut = cut;
+                best_a_csg = a_end_i as u32;
+                best_b_csg = b_beg_i as u32;
+                best_bp_a = bp_a;
+                best_bp_b = bp_b;
+                best_da = da;
+                best_db = db;
+                best_is_bnd = is_bnd;
+            }
+        }
+    }
+
+    let is_bnd = best_da <= 4 && best_db <= 4;
+    let min_anchor = best_cut.min(rlen - best_cut) as u16;
     if (min_anchor as usize) < MIN_SPLIT_ANCHOR {
         return None;
     }
@@ -411,15 +499,15 @@ fn detect_clipped_mapped_read_fusion(
         key: FusionSplitKey {
             gene_a: ga,
             gene_b: gb,
-            bp_a,
-            bp_b,
+            bp_a: best_bp_a,
+            bp_b: best_bp_b,
         },
-        start_hash: ((cut_approx as u32) << 16) ^ (bp_a & 0xFFFF),
+        start_hash: fusion_split_start_hash(best_a_csg, best_cut),
         min_anchor,
         is_exon_boundary: is_bnd,
-        a_csg_off: a_csg_off_approx,
-        b_csg_off: b_csg_off_approx,
-        cut: cut_approx,
+        a_csg_off: best_a_csg,
+        b_csg_off: best_b_csg,
+        cut: best_cut,
         is_sense: aln.read_is_sense,
         need_decoy_a: false,
         need_decoy_b: false,
@@ -434,12 +522,22 @@ pub fn screen_clipped_mapped_read_for_fusion(
     aln: &langur_core::align::ReadAlignment,
     raw_seq: &[u8],
     cfg: &AlignConfig,
+    paralog_margin: i32,
+    decoy_margin: i32,
     scratch: &mut AlignScratch,
     orient_buf: &mut Vec<u8>,
     acc: &mut FusionAccum,
 ) {
     if let Some(cand) = detect_clipped_mapped_read_fusion(
-        idx, decoy_mask, aln, raw_seq, cfg, scratch, orient_buf,
+        idx,
+        decoy_mask,
+        aln,
+        raw_seq,
+        cfg,
+        paralog_margin,
+        decoy_margin,
+        scratch,
+        orient_buf,
     ) {
         record_pending_split(&cand, acc);
     }
@@ -458,17 +556,39 @@ pub fn screen_clipped_mapped_pair_for_fusion(
     mate_3p: &langur_core::align::ReadAlignment,
     seq_3p: &[u8],
     cfg: &AlignConfig,
+    paralog_margin: i32,
+    decoy_margin: i32,
     scratch: &mut AlignScratch,
     orient_buf: &mut Vec<u8>,
     acc: &mut FusionAccum,
 ) {
     let c5 = if mate_5p.soft_left >= 20 || mate_5p.soft_right >= 20 {
-        detect_clipped_mapped_read_fusion(idx, decoy_mask, mate_5p, seq_5p, cfg, scratch, orient_buf)
+        detect_clipped_mapped_read_fusion(
+            idx,
+            decoy_mask,
+            mate_5p,
+            seq_5p,
+            cfg,
+            paralog_margin,
+            decoy_margin,
+            scratch,
+            orient_buf,
+        )
     } else {
         None
     };
     let c3 = if mate_3p.soft_left >= 20 || mate_3p.soft_right >= 20 {
-        detect_clipped_mapped_read_fusion(idx, decoy_mask, mate_3p, seq_3p, cfg, scratch, orient_buf)
+        detect_clipped_mapped_read_fusion(
+            idx,
+            decoy_mask,
+            mate_3p,
+            seq_3p,
+            cfg,
+            paralog_margin,
+            decoy_margin,
+            scratch,
+            orient_buf,
+        )
     } else {
         None
     };
@@ -794,7 +914,7 @@ fn detect_split_fusion_on_read(
         bp_a: best_bp_a,
         bp_b: best_bp_b,
     };
-    let start_hash = ((best_cut as u32) << 16) ^ ((left.node_id as u32) << 8) ^ (right.node_id as u32);
+    let start_hash = fusion_split_start_hash(best_csg_a, best_cut);
     let ga = &idx.genes()[left.gene_id as usize];
     let gb = &idx.genes()[right.gene_id as usize];
     let need_decoy_a = decoy_mask.node_has_decoy[(ga.node_offset as usize) + (left.node_id as usize)];
@@ -921,6 +1041,14 @@ pub fn screen_unmapped_pair_for_fusions(
     let Some((c1_hits, c2_hits, g1, g2, s1_sense, s2_sense)) = span_prefilter else {
         return;
     };
+    // Keep split and spanning fragment counts strictly disjoint per PE fragment (prevents a
+    // single fragment from counting as both 1 split read and 1 spanning pair for the same fusion).
+    let split_matched_pair = [ok_r1, ok_r2].into_iter().flatten().any(|c| {
+        (c.key.gene_a == g1 && c.key.gene_b == g2) || (c.key.gene_a == g2 && c.key.gene_b == g1)
+    });
+    if split_matched_pair {
+        return;
+    }
     if c1_hits < 3 || c2_hits < 3 {
         return;
     }
@@ -1076,11 +1204,15 @@ pub fn screen_unmapped_pair_for_fusions(
 }
 
 /// Screen a single-end unmapped read for a split-junction gene fusion.
+#[allow(clippy::too_many_arguments)]
 pub fn screen_unmapped_single_for_fusions(
     idx: &MmapIndex,
     decoy_mask: &DecoyNodeMask,
-    scratch: &AlignScratch,
+    scratch: &mut AlignScratch,
     s: &[u8],
+    cfg: &AlignConfig,
+    paralog_margin: i32,
+    decoy_margin: i32,
     orient_buf: &mut Vec<u8>,
     acc: &mut FusionAccum,
 ) {
@@ -1104,18 +1236,16 @@ pub fn screen_unmapped_single_for_fusions(
                 append_revcomp_normalized(s, orient_buf);
             }
             if orient_buf.len() == s.len() {
-                let se_cfg = AlignConfig::default();
-                let mut tmp_scratch = AlignScratch::new(&se_cfg);
                 let ok_a = !cand.need_decoy_a
                     || verify_split_half_clears_decoys(
                         idx,
                         decoy_mask,
                         &orient_buf[..cand.cut],
                         cand.key.gene_a,
-                        &se_cfg,
-                        6,
-                        6,
-                        &mut tmp_scratch,
+                        cfg,
+                        paralog_margin,
+                        decoy_margin,
+                        scratch,
                     );
                 let ok_b = ok_a
                     && (!cand.need_decoy_b
@@ -1124,10 +1254,10 @@ pub fn screen_unmapped_single_for_fusions(
                             decoy_mask,
                             &orient_buf[cand.cut..],
                             cand.key.gene_b,
-                            &se_cfg,
-                            6,
-                            6,
-                            &mut tmp_scratch,
+                            cfg,
+                            paralog_margin,
+                            decoy_margin,
+                            scratch,
                         ));
                 if ok_b {
                     record_pending_split(&cand, acc);
@@ -1196,21 +1326,47 @@ pub fn extract_fusion_candidates(
     let genes = idx.genes();
     let chroms = idx.chroms();
 
-    // Group split clusters by ordered `(gene_a, gene_b)` and pick dominant breakpoint per pair
-    let mut best_split_by_pair: FxHashMap<(u32, u32), (FusionSplitKey, &FusionSplitObs)> =
+    // Group split clusters by ordered `(gene_a, gene_b)`, break ties deterministically by
+    // `(bp_a, bp_b)` (thread-count invariant), and pool nearby breakpoints within ±5 bp (e.g.
+    // microhomology jitter between clipped-mapped and unmapped-split paths).
+    let mut splits_by_pair: FxHashMap<(u32, u32), Vec<(FusionSplitKey, &FusionSplitObs)>> =
         FxHashMap::default();
     for (&k, obs) in &accum.splits {
-        let pair = (k.gene_a, k.gene_b);
-        let replace = match best_split_by_pair.get(&pair) {
-            None => true,
-            Some((_, prev)) => {
-                (obs.split_reads, obs.is_exon_boundary, obs.max_min_anchor)
-                    > (prev.split_reads, prev.is_exon_boundary, prev.max_min_anchor)
+        splits_by_pair.entry((k.gene_a, k.gene_b)).or_default().push((k, obs));
+    }
+    let mut best_split_by_pair: FxHashMap<(u32, u32), (FusionSplitKey, FusionSplitObs)> =
+        FxHashMap::with_capacity_and_hasher(splits_by_pair.len(), Default::default());
+    for (pair, mut entries) in splits_by_pair {
+        entries.sort_unstable_by(|(ka, oa), (kb, ob)| {
+            (
+                std::cmp::Reverse(oa.split_reads),
+                std::cmp::Reverse(oa.is_exon_boundary),
+                std::cmp::Reverse(oa.max_min_anchor),
+                ka.bp_a,
+                ka.bp_b,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(ob.split_reads),
+                    std::cmp::Reverse(ob.is_exon_boundary),
+                    std::cmp::Reverse(ob.max_min_anchor),
+                    kb.bp_a,
+                    kb.bp_b,
+                ))
+        });
+        let (mut win_k, win_obs) = entries[0];
+        let mut merged = win_obs.clone();
+        for &(other_k, other_obs) in &entries[1..] {
+            if other_k.bp_a.abs_diff(win_k.bp_a) <= 5 && other_k.bp_b.abs_diff(win_k.bp_b) <= 5 {
+                let upgrade_bp = other_obs.is_exon_boundary && !merged.is_exon_boundary;
+                merged.merge_from(other_obs);
+                if upgrade_bp {
+                    win_k = other_k;
+                    merged.a_csg_off = other_obs.a_csg_off;
+                    merged.b_csg_off = other_obs.b_csg_off;
+                }
             }
-        };
-        if replace {
-            best_split_by_pair.insert(pair, (k, obs));
         }
+        best_split_by_pair.insert(pair, (win_k, merged));
     }
 
     let min_span_only_starts = cfg.min_span_only_pairs.clamp(2, 4);
@@ -1245,7 +1401,7 @@ pub fn extract_fusion_candidates(
     sorted_pairs.sort_unstable();
 
     for (ga, gb) in sorted_pairs {
-        let split_opt = best_split_by_pair.get(&(ga, gb)).copied();
+        let split_opt = best_split_by_pair.get(&(ga, gb));
         let span_opt = accum.spanning.get(&(ga, gb));
 
         let (split_reads, split_starts, max_min_anchor, exon_boundary, bp_a, bp_b, csg_a, csg_b) =
@@ -1430,15 +1586,17 @@ pub fn finalize_fusion_candidates(
         .entries
         .into_iter()
         .map(|(mut call, cid_a, cid_b)| {
-            if let Some(o) = orf {
-                call.reading_frame = o.annotate_fusion_frame(
-                    cid_a,
-                    &call.gene_5p,
-                    call.breakpoint_5p,
-                    cid_b,
-                    &call.gene_3p,
-                    call.breakpoint_3p,
-                );
+            if call.split_reads > 0 {
+                if let Some(o) = orf {
+                    call.reading_frame = o.annotate_fusion_frame(
+                        cid_a,
+                        &call.gene_5p,
+                        call.breakpoint_5p,
+                        cid_b,
+                        &call.gene_3p,
+                        call.breakpoint_3p,
+                    );
+                }
             }
             call
         })

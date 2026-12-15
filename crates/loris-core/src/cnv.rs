@@ -569,12 +569,16 @@ fn logsumexp_slice(xs: &[f64]) -> f64 {
     m + s.ln()
 }
 
-/// Exact symmetric 2-component Beta-Binomial BAF log-likelihood for one SNP `(k, n)` under state `st`.
+/// Exact symmetric 2-component Beta-Binomial BAF log-likelihood for one SNP `(k, n)` under state `st`,
+/// mixed with a small uniform biological-ASE outlier floor (`eps = 0.06`) so the 5–15% of genes on a
+/// diploid arm exhibiting real cis-ASE / random monoallelic expression cannot pull `Neutral` into
+/// `Gain_2_1` via tail likelihoods (same robust mixture principle as ASCAT/FACETS).
 #[inline]
 fn baf_snp_loglik(k: u32, n: u32, st: CnvState, p0: f64, rho: f64) -> f64 {
+    const ASE_OUTLIER_EPS: f64 = 0.06;
     let bias = p0 - 0.5;
     let mu = st.expected_baf_mu();
-    if (mu - 0.5).abs() < 1e-6 {
+    let bb_ll = if (mu - 0.5).abs() < 1e-6 {
         ln_betabinom_pmf(k, n, (0.5 + bias).clamp(0.02, 0.98), rho)
     } else {
         let p_hi = (mu + bias).clamp(0.02, 0.98);
@@ -582,7 +586,9 @@ fn baf_snp_loglik(k: u32, n: u32, st: CnvState, p0: f64, rho: f64) -> f64 {
         let ll_hi = ln_betabinom_pmf(k, n, p_hi, rho);
         let ll_lo = ln_betabinom_pmf(k, n, p_lo, rho);
         logsumexp2(ll_hi, ll_lo) - std::f64::consts::LN_2
-    }
+    };
+    let unif_ll = -((n as f64) + 1.0).ln();
+    logsumexp2((1.0 - ASE_OUTLIER_EPS).ln() + bb_ll, ASE_OUTLIER_EPS.ln() + unif_ll)
 }
 
 /// Heavy-tailed Student-t log-density (up to constant independent of state `mu`).
@@ -705,8 +711,16 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             .push((start, end, idx_out));
     }
 
-    for list in gene_by_chrom.values_mut() {
+    let mut gene_pmax_by_chrom: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    for (&cid, list) in &mut gene_by_chrom {
         list.sort_by_key(|&(s, e, _)| (s, e));
+        let mut pmax = Vec::with_capacity(list.len());
+        let mut cur = 0u32;
+        for &(_, e, _) in list.iter() {
+            cur = cur.max(e);
+            pmax.push(cur);
+        }
+        gene_pmax_by_chrom.insert(cid, pmax);
     }
 
     // 2. Attach unmasked autosomal het SNPs and high-confidence HomAlt SNPs to covering genes
@@ -767,13 +781,20 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             return;
         }
 
-        // Find covering gene on this chromosome
+        // Find covering gene on this chromosome via O(log N) prefix-max-end interval search
+        // (handles mega-genes containing >16 nested lncRNAs/pseudogenes without dropping SNPs).
         let mut target_gene: Option<usize> = None;
-        let p_idx = cgenes.partition_point(|&(s, _, _)| s <= pos);
-        for &(s, e, gi) in cgenes[..p_idx].iter().rev().take(16) {
-            if pos >= s && pos <= e {
-                target_gene = Some(gi);
-                break;
+        let hi_idx = cgenes.partition_point(|&(s, _, _)| s <= pos);
+        let lo_idx = gene_pmax_by_chrom
+            .get(&cid)
+            .map(|pm| pm.partition_point(|&me| me < pos))
+            .unwrap_or(0);
+        if lo_idx < hi_idx {
+            for &(s, e, gi) in cgenes[lo_idx..hi_idx].iter().rev() {
+                if pos >= s && pos <= e {
+                    target_gene = Some(gi);
+                    break;
+                }
             }
         }
         let Some(gi) = target_gene else {
@@ -802,7 +823,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
 
     // Extract calibrated `(p0, rho)` from ASE (or sane defaults)
     let baf_null_p0 = ase.map(|a| a.null_alt_frac).unwrap_or(0.495).clamp(0.45, 0.55);
-    let baf_rho = ase.map(|a| a.estimated_rho).unwrap_or(0.025).clamp(0.010, 0.15);
+    let mut baf_rho = ase.map(|a| a.estimated_rho).unwrap_or(0.025).clamp(0.010, 0.15);
     let sample_het_ratio = if total_het_snps + total_hom_alt_snps > 0 {
         (total_het_snps as f64) / ((total_het_snps + total_hom_alt_snps) as f64)
     } else {
@@ -825,9 +846,9 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         }
     }
 
-    // 4. BAF-anchored diploid re-centering:
-    // Find arms whose het-SNP BAF stays unimodal near p0 (median |BAF - p0| <= 0.08) and re-center
-    // `log2R` onto those diploid arms so global aneuploidy does not shift the baseline.
+    // 4. BAF-anchored diploid re-centering & empirical CNV BAF dispersion calibration:
+    // Group genes by chromosome arm first so we can identify balanced diploid arms without
+    // letting a single gene-dense outlier arm (e.g. chr19p) anchor the entire genome.
     let mut arm_groups: FxHashMap<(u32, String), Vec<usize>> = FxHashMap::default();
     for (gi, g) in gene_obs.iter().enumerate() {
         arm_groups
@@ -839,8 +860,13 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         list.sort_by_key(|&gi| (gene_obs[gi].mid, gene_obs[gi].start));
     }
 
-    let mut anchor_expr_vals: Vec<f64> = Vec::new();
-    for idxs in arm_groups.values() {
+    struct ArmBafSummary {
+        key: (u32, String),
+        med_dev: f64,
+        non_loh: bool,
+    }
+    let mut arm_baf_summaries: Vec<ArmBafSummary> = Vec::with_capacity(arm_groups.len());
+    for (key, idxs) in &arm_groups {
         let mut devs: Vec<f64> = Vec::new();
         let mut arm_hom_alt = 0usize;
         for &gi in idxs {
@@ -856,8 +882,65 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         };
         if devs.len() >= cfg.min_arm_anchor_snps {
             let med_dev = median_f64(&mut devs);
-            // Require balanced BAF AND non-depleted het ratio if HomAlt sites exist
-            if med_dev <= 0.08 && (arm_hom_alt < 10 || arm_het_ratio >= 0.30) {
+            let non_loh = arm_hom_alt < 10 || arm_het_ratio >= 0.30;
+            arm_baf_summaries.push(ArmBafSummary {
+                key: key.clone(),
+                med_dev,
+                non_loh,
+            });
+        }
+    }
+    arm_baf_summaries.sort_by(|a, b| a.med_dev.total_cmp(&b.med_dev));
+
+    // Identify all balanced diploid-like arms (`med_dev <= 0.125`, strictly below a true 2:1 gain
+    // arm at ~0.167) so gene-dense outlier arms like chr19p never dominate diploid centering or
+    // bias empirical BAF dispersion calibration.
+    let diploid_anchor_keys: Vec<(u32, String)> = arm_baf_summaries
+        .iter()
+        .filter(|a| a.non_loh && a.med_dev <= 0.125)
+        .map(|a| a.key.clone())
+        .collect();
+
+    // Empirical Method-of-Moments Beta-Binomial overdispersion (`cnv_rho_est`) on diploid-like
+    // arms. Prevents ASE's tighter WASP-filtered `estimated_rho` from letting the wider 2-component
+    // `Gain_2_1` mixture absorb normal unimodal diploid BAF variance across unstranded/LCL samples.
+    let min_diploid_arms_for_cal = if arm_groups.len() >= 6 { 3 } else { 1 };
+    if diploid_anchor_keys.len() >= 3 {
+        let p0_var = baf_null_p0 * (1.0 - baf_null_p0);
+        let mut mom_num = 0.0f64;
+        let mut mom_den = 0.0f64;
+        let mut n_cal_snps = 0usize;
+        for key in &diploid_anchor_keys {
+            if let Some(idxs) = arm_groups.get(key) {
+                for &gi in idxs {
+                    for &(k, n) in &gene_obs[gi].het_snps {
+                        if n < 10 {
+                            continue;
+                        }
+                        let vaf = (k as f64) / (n as f64);
+                        let dev = vaf - baf_null_p0;
+                        // Trim extreme monoallelic/ASE outliers so biological ASE does not blow up rho
+                        if dev.abs() > 0.35 {
+                            continue;
+                        }
+                        let nf = n as f64;
+                        mom_num += dev * dev - p0_var / nf;
+                        mom_den += p0_var * (1.0 - 1.0 / nf);
+                        n_cal_snps += 1;
+                    }
+                }
+            }
+        }
+        if n_cal_snps >= 50 && mom_den > 0.0 {
+            let cnv_rho_est = (mom_num / mom_den).clamp(0.0, 0.15);
+            baf_rho = baf_rho.max(cnv_rho_est).clamp(0.010, 0.15);
+        }
+    }
+
+    let mut anchor_expr_vals: Vec<f64> = Vec::new();
+    if diploid_anchor_keys.len() >= min_diploid_arms_for_cal {
+        for key in &diploid_anchor_keys {
+            if let Some(idxs) = arm_groups.get(key) {
                 for &gi in idxs {
                     if gene_obs[gi].has_expr {
                         anchor_expr_vals.push(gene_obs[gi].log2r);

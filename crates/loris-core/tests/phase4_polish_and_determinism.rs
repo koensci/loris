@@ -350,6 +350,7 @@ chr1\tsim\tCDS\t3001\t3300\t.\t+\t0\tgene_id \"G_COD\"; transcript_id \"T_COD\";
         variant_pass_reads: 1000,
         paralog_filtered_reads: 0,
         decoy_filtered_reads: 0,
+        xspecies_filtered_reads: 0,
         overlapping_gene_tie_reads: 0,
         resolved_strand_mode: StrandMode::ForwardFR,
         mean_read_len: 100.0,
@@ -619,6 +620,7 @@ fn phase4_sex_qc_falls_back_to_non_par_chrx_when_db_has_no_chrx_fp_snps() {
             variant_pass_reads: 1000,
             paralog_filtered_reads: 0,
             decoy_filtered_reads: 0,
+            xspecies_filtered_reads: 0,
             overlapping_gene_tie_reads: 0,
             resolved_strand_mode: StrandMode::ForwardFR,
             mean_read_len: 100.0,
@@ -1326,6 +1328,7 @@ fn phase4_splice_flank_co_mismatch_veto_and_true_intron_dp() {
         variant_pass_reads: 1000,
         paralog_filtered_reads: 0,
         decoy_filtered_reads: 0,
+        xspecies_filtered_reads: 0,
         overlapping_gene_tie_reads: 0,
         resolved_strand_mode: StrandMode::ForwardFR,
         mean_read_len: 100.0,
@@ -1800,4 +1803,643 @@ chr2\tsim\texon\t501\t1000\t.\t+\t.\tgene_id \"GB\"; transcript_id \"TB\"; gene_
         !calls_dd.iter().any(|c| c.is_pass()),
         "single-molecule PCR-duplicated overlapping PE chimera must NOT pass as 2 unique starts, got {calls_dd:#?}"
     );
+}
+
+#[test]
+fn phase4_v023_review_fixes_multi_isoform_frame_fusion_pooling_and_kinship_guards() {
+    use loris_core::fingerprint::{
+        classify_cohort_relationship, classify_compare_identity, SampleGenotypeVector,
+    };
+    use loris_core::fusion::{
+        call_fusions, FusionAccum, FusionConfig, FusionSpanObs, FusionSplitKey, FusionSplitObs,
+    };
+    use loris_core::lann::format::CellLineGenotype;
+    use loris_core::pileup::pack_genomic_key;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(0x0002_0023);
+
+    // 1. Multi-isoform alternative-exon fusion frame (+ strand EML4 exon 6b -> - strand ALK exon 20)
+    //    plus UTR edge-case checks (5UTR->5UTR and 5UTR->3UTR_first_base must be "UTR", not "5UTR_to_CDS").
+    let chr2 = rng.random_dna(5000);
+    let fa = format!(">chr2\n{}\n", std::str::from_utf8(&chr2).unwrap());
+    // EML4 (+ strand):
+    //   Canonical TX1 (MANE, longer CDS): exon1 501..800 (5UTR 501..530, CDS 531..800 = 270 bp = 0 mod 3) + exon2 1201..1500 (CDS 300 bp)
+    //   Alt isoform TX2 (exon 6b extension 33 bp -> 501..833, CDS 531..833 = 303 bp = 0 mod 3!)
+    // ALK (- strand):
+    //   Canonical TX3: exon1 3501..3800 (5UTR 3771..3800, CDS 3501..3770 = 270 bp) + exon2 2501..2800 (CDS 2531..2800 = 270 bp, 3UTR 2501..2530)
+    let gtf = "\
+chr2\tsim\texon\t501\t800\t.\t+\t.\tgene_id \"G_EML4\"; transcript_id \"T_EML4_MANE\"; gene_name \"EML4\"; tag \"MANE_Select\";\n\
+chr2\tsim\tCDS\t531\t800\t.\t+\t0\tgene_id \"G_EML4\"; transcript_id \"T_EML4_MANE\"; gene_name \"EML4\"; tag \"MANE_Select\";\n\
+chr2\tsim\texon\t1201\t1500\t.\t+\t.\tgene_id \"G_EML4\"; transcript_id \"T_EML4_MANE\"; gene_name \"EML4\"; tag \"MANE_Select\";\n\
+chr2\tsim\tCDS\t1201\t1500\t.\t+\t0\tgene_id \"G_EML4\"; transcript_id \"T_EML4_MANE\"; gene_name \"EML4\"; tag \"MANE_Select\";\n\
+chr2\tsim\texon\t501\t833\t.\t+\t.\tgene_id \"G_EML4\"; transcript_id \"T_EML4_6B\"; gene_name \"EML4\";\n\
+chr2\tsim\tCDS\t531\t833\t.\t+\t0\tgene_id \"G_EML4\"; transcript_id \"T_EML4_6B\"; gene_name \"EML4\";\n\
+chr2\tsim\texon\t1201\t1440\t.\t+\t.\tgene_id \"G_EML4\"; transcript_id \"T_EML4_6B\"; gene_name \"EML4\";\n\
+chr2\tsim\tCDS\t1201\t1440\t.\t+\t0\tgene_id \"G_EML4\"; transcript_id \"T_EML4_6B\"; gene_name \"EML4\";\n\
+chr2\tsim\texon\t3501\t3800\t.\t-\t.\tgene_id \"G_ALK\"; transcript_id \"T_ALK\"; gene_name \"ALK\"; tag \"MANE_Select\";\n\
+chr2\tsim\tCDS\t3501\t3770\t.\t-\t0\tgene_id \"G_ALK\"; transcript_id \"T_ALK\"; gene_name \"ALK\"; tag \"MANE_Select\";\n\
+chr2\tsim\texon\t2501\t2800\t.\t-\t.\tgene_id \"G_ALK\"; transcript_id \"T_ALK\"; gene_name \"ALK\"; tag \"MANE_Select\";\n\
+chr2\tsim\tCDS\t2531\t2800\t.\t-\t0\tgene_id \"G_ALK\"; transcript_id \"T_ALK\"; gene_name \"ALK\"; tag \"MANE_Select\";\n";
+    let (idx, gtf_p) = build_lidx(dir.path(), &fa, gtf);
+    let orf = OrfAnnotator::from_gtf(&gtf_p, &idx).unwrap();
+    // Alternative exon 6b breakpoint (pos 833, absent from MANE exon 1 ending at 800) fused to - strand ALK exon 2 5' start (pos 2800) -> In_Frame!
+    assert_eq!(orf.annotate_fusion_frame(0, "EML4", 833, 0, "ALK", 2800), "In_Frame");
+    // Out-of-frame check (pos 832 -> 302 bp = 2 mod 3 vs phase 0)
+    assert_eq!(orf.annotate_fusion_frame(0, "EML4", 832, 0, "ALK", 2800), "Out_of_Frame");
+    // ±2 bp snap tolerance on exon boundaries (pos 835 snaps to 833 on + strand alt exon 6b, pos 2802 snaps to 2800 on - strand ALK!)
+    assert_eq!(orf.annotate_fusion_frame(0, "EML4", 835, 0, "ALK", 2802), "In_Frame");
+    // UTR edge cases: 5'UTR(EML4 510) -> 5'UTR(ALK 3785) must be "UTR", and 5'UTR(EML4 510) -> 3'UTR first base(ALK 2530) must be "UTR"!
+    assert_eq!(orf.annotate_fusion_frame(0, "EML4", 510, 0, "ALK", 3785), "UTR");
+    assert_eq!(orf.annotate_fusion_frame(0, "EML4", 510, 0, "ALK", 2530), "UTR");
+    assert_eq!(orf.annotate_fusion_frame(0, "EML4", 510, 0, "ALK", 2800), "5UTR_to_CDS");
+
+    // 2. Fusion ±5 bp microhomology pooling + deterministic tie-breaking + spanning-only "Unknown" frame
+    let eml4_gid = idx.genes().iter().position(|g| idx.get_str(g.gene_name) == "EML4").unwrap() as u32;
+    let alk_gid = idx.genes().iter().position(|g| idx.get_str(g.gene_name) == "ALK").unwrap() as u32;
+    let mut acc = FusionAccum::default();
+    // Two nearby keys 2 bp apart (e.g. clipped vs unmapped microhomology): each alone has 2 reads, pooled = 4!
+    let mut obs1 = FusionSplitObs {
+        split_reads: 2,
+        max_min_anchor: 40,
+        is_exon_boundary: false,
+        a_csg_off: 300,
+        b_csg_off: 300,
+        ..FusionSplitObs::default()
+    };
+    obs1.unique_starts.record(11);
+    obs1.unique_starts.record(12);
+    let mut obs2 = FusionSplitObs {
+        split_reads: 2,
+        max_min_anchor: 42,
+        is_exon_boundary: true,
+        a_csg_off: 300,
+        b_csg_off: 300,
+        ..FusionSplitObs::default()
+    };
+    obs2.unique_starts.record(21);
+    obs2.unique_starts.record(22);
+    acc.splits.insert(
+        FusionSplitKey { gene_a: eml4_gid, gene_b: alk_gid, bp_a: 831, bp_b: 2798 },
+        obs1,
+    );
+    acc.splits.insert(
+        FusionSplitKey { gene_a: eml4_gid, gene_b: alk_gid, bp_a: 833, bp_b: 2800 },
+        obs2,
+    );
+    let calls = call_fusions(&idx, &acc, Some(&orf), &FusionConfig::default());
+    let ef = calls.iter().find(|c| c.gene_5p == "EML4" && c.gene_3p == "ALK").unwrap();
+    assert_eq!(ef.split_reads, 4, "nearby breakpoints within +-5 bp must pool split reads");
+    assert_eq!(ef.split_unique_starts, 4);
+    assert_eq!(ef.breakpoint_5p, 833);
+    assert_eq!(ef.reading_frame, "In_Frame");
+
+    // Spanning-only fusion must report Reading_Frame = "Unknown" (not bogus mate-end frame)
+    let mut acc_span = FusionAccum::default();
+    let mut sp = FusionSpanObs {
+        spanning_pairs: 10,
+        a_max_csg_off: 300,
+        b_min_csg_off: 300,
+        ..FusionSpanObs::default()
+    };
+    for h in 1..=6u32 {
+        sp.unique_starts.record(h);
+    }
+    acc_span.spanning.insert((eml4_gid, alk_gid), sp);
+    let calls_sp = call_fusions(&idx, &acc_span, Some(&orf), &FusionConfig::default());
+    assert_eq!(calls_sp[0].reading_frame, "Unknown");
+
+    // 3. Unified monotonic identity classifiers (`hom_both == 0`, 2.5-5% band, low-n 1-error guard)
+    assert_eq!(classify_compare_identity(50, 0, 0.90, 0, 0.0), "Insufficient_Shared_Sites");
+    assert_eq!(classify_cohort_relationship(50, 0, 0.90, 0, 0.0), "Insufficient_Overlap");
+    assert_eq!(classify_compare_identity(100, 100, 0.90, 3, 0.03), "Related_or_Contaminated");
+    assert_eq!(classify_compare_identity(100, 100, 0.70, 3, 0.03), "Related_or_Contaminated");
+    assert_eq!(classify_compare_identity(30, 15, 0.80, 1, 1.0 / 15.0), "Related_or_Contaminated");
+    assert_eq!(classify_compare_identity(30, 15, 0.80, 2, 2.0 / 15.0), "SAMPLE_SWAP_MISMATCH");
+
+    // 4. Alt-safe `to_homref_eligible_mask` must NOT backfill a high-VAF uncalled site as HomRef!
+    let mut tx_alt = chr2[500..800].to_vec();
+    tx_alt[150] = match tx_alt[150] {
+        b'A' => b'G',
+        _ => b'A',
+    };
+    let mut r1_m = Vec::new();
+    let q100 = vec![b'I'; 100];
+    // 25 identical reads (unique_starts = 1 -> skipped by `from_profile_panel_free`, VAF = 1.00!)
+    for _ in 0..25 {
+        r1_m.push((tx_alt[100..200].to_vec(), q100.clone()));
+    }
+    let pm = dir.path().join("mask_alt.fq");
+    write_fastq(&pm, &r1_m, "m").unwrap();
+    let mut pcm = ProfileConfig { r1: pm, r2: None, ..ProfileConfig::default() };
+    pcm.align.strand_mode = StrandMode::ForwardFR;
+    let prof_m = run_single_pass_profile(&idx, &DecoyNodeMask::build(&idx), &TrackedSiteIndex::empty(), &pcm).unwrap();
+    let mut gv = SampleGenotypeVector::from_profile_panel_free("M", &idx, &prof_m, 15);
+    let alt_key = pack_genomic_key(0, 651);
+    assert!(!gv.calls.contains_key(&alt_key), "unique_starts=1 site should be uncalled initially");
+    let mask = prof_m.to_homref_eligible_mask(&idx, 15);
+    gv.backfill_homref_from_mask(&idx, &mask, &[alt_key, pack_genomic_key(0, 630)]);
+    assert!(
+        !gv.calls.contains_key(&alt_key),
+        "alt-safe mask must NOT backfill 100%-ALT site as HomRef!"
+    );
+    assert_eq!(
+        gv.calls.get(&pack_genomic_key(0, 630)).map(|x| x.0),
+        Some(CellLineGenotype::HomRef),
+        "true 0%-ALT covered site must still backfill as HomRef"
+    );
+}
+
+#[test]
+fn phase4_v030_p0_cnv_homopolymer_gotoh_and_xeno_filter() {
+    use flate2::read::GzDecoder;
+    use loris_core::cnv::CnvState;
+    use loris_core::variants::write_variants_vcf_gz;
+    use loris_core::xeno::{build_xeno_file, XenoFilterIndex};
+    use std::io::Read;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(0x0003_0000);
+
+    // -------------------------------------------------------------------------
+    // 1. Diploid CNV calibration with 10% biological cis-ASE outliers:
+    //    All 6 chromosomes have Neutral log2R=0.0 and 90% BAF=0.50 + 10% extreme
+    //    cis-ASE (0.08/0.92). Every arm MUST stay Neutral (never Gain_2_1 or LOH).
+    // -------------------------------------------------------------------------
+    {
+        let cnv_dir = dir.path().join("cnv_diploid");
+        std::fs::create_dir_all(&cnv_dir).unwrap();
+        let chroms = ["chr1", "chr2", "chr3", "chr4", "chr5", "chr6"];
+        let mut fa = String::new();
+        let mut gtf = String::new();
+        for ch in chroms {
+            let s = rng.random_dna(120_000);
+            fa.push_str(&format!(">{ch}\n{}\n", std::str::from_utf8(&s).unwrap()));
+            for gi in 0..20usize {
+                let start = 2000 + (gi as u32) * 5000;
+                let end = start + 500;
+                gtf.push_str(&format!(
+                    "{ch}\tsim\texon\t{start}\t{end}\t.\t+\t.\tgene_id \"G_{ch}_{gi:02}\"; transcript_id \"T_{ch}_{gi:02}\"; gene_name \"SYM_{ch}_{gi:02}\";\n"
+                ));
+            }
+        }
+        let (idx_c, _) = build_lidx(&cnv_dir, &fa, &gtf);
+        let depth_store = GeneDepthStore::new(&idx_c);
+        let mut allele_obs: FxHashMap<u64, AlleleObs> = FxHashMap::default();
+        let n_genes = idx_c.genes().len();
+        for (gid_idx, g) in idx_c.genes().iter().enumerate() {
+            let nodes = idx_c.gene_nodes(gid_idx as u32);
+            let seq = idx_c.gene_seq(gid_idx as u32);
+            let nd = &nodes[0];
+            // 10% of genes (gi % 10 == 0) have strong biological cis-ASE (BAF 0.90/0.10)
+            let is_ase_outlier = (gid_idx % 10) == 0;
+            for (si, off) in [150u32, 320u32].iter().enumerate() {
+                let pos = nd.genomic_coord + *off;
+                let ref_b = seq[*off as usize];
+                let alt_b = if ref_b == b'A' { b'G' } else { b'A' };
+                let alt_code = encode_base_2bit(alt_b).unwrap() as usize;
+                let dp = 60u32;
+                let p_eff = if is_ase_outlier {
+                    if si % 2 == 0 { 0.90 } else { 0.10 }
+                } else {
+                    0.50
+                };
+                let alt_cnt = ((dp as f64) * p_eff).round() as u32;
+                for _ in 0..dp {
+                    depth_store.add_csg_interval(gid_idx as u32, *off as usize, (*off as usize) + 1);
+                }
+                let mut obs = AlleleObs {
+                    ref_base: ref_b,
+                    ..Default::default()
+                };
+                obs.alt_cnt[alt_code] = alt_cnt;
+                obs.alt_fwd[alt_code] = alt_cnt / 2;
+                obs.alt_rev[alt_code] = alt_cnt - alt_cnt / 2;
+                obs.alt_bq_sum[alt_code] = alt_cnt * 35;
+                obs.alt_end_dist_sum[alt_code] = alt_cnt * 30;
+                let mut st = UniqueStartTracker::default();
+                for h in 1..=alt_cnt.min(10) {
+                    st.record(h);
+                }
+                obs.alt_starts[alt_code] = st;
+                allele_obs.insert(pack_genomic_key(g.chrom_id, pos), obs);
+            }
+        }
+        let prof_c = ProfileResult {
+            total_reads: 100_000,
+            mapped_reads: 100_000,
+            variant_pass_reads: 100_000,
+            paralog_filtered_reads: 0,
+            decoy_filtered_reads: 0,
+            xspecies_filtered_reads: 0,
+            overlapping_gene_tie_reads: 0,
+            resolved_strand_mode: StrandMode::ForwardFR,
+            mean_read_len: 100.0,
+            mean_frag_len: Some(200.0),
+            elapsed_secs: 0.01,
+            allele_obs,
+            indel_obs: Default::default(),
+            jnc_reach: Default::default(),
+            cis_alt_jnc: Default::default(),
+            clip_clusters: Default::default(),
+            fp_counts: Vec::new(),
+            microbial: Default::default(),
+            fusions: Default::default(),
+            depths: depth_store.finalize_depths(),
+            vbem: langur_core::quant::VbemResult {
+                tx_counts: vec![200.0; idx_c.transcripts().len()],
+                tx_tpm: vec![25.0; idx_c.transcripts().len()],
+                gene_counts: vec![200.0; n_genes],
+                gene_tpm: vec![25.0; n_genes],
+                tx_eff_len: vec![400.0; idx_c.transcripts().len()],
+                num_components: 0,
+                total_iters: 0,
+            },
+        };
+        let cnv_res = call_cnv_and_amplicons(
+            &idx_c,
+            &prof_c,
+            None,
+            None,
+            None,
+            None,
+            &CnvConfig::default(),
+        );
+        assert_eq!(cnv_res.arms.len(), 6);
+        for arm in &cnv_res.arms {
+            assert_eq!(
+                arm.dominant_state,
+                CnvState::Neutral,
+                "diploid arm {} with 10% cis-ASE outliers must stay Neutral, got {:?}",
+                arm.arm,
+                arm.dominant_state
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Homopolymer 1-bp VAF>=0.40 filter, CLUSTERED_INDEL dominant rescue,
+    //    and VCF 4.2 NMD_ESCAPE semicolon escaping.
+    // -------------------------------------------------------------------------
+    {
+        let v_dir = dir.path().join("var_rules");
+        std::fs::create_dir_all(&v_dir).unwrap();
+        let chr1 = rng.random_dna(4000);
+        let fa = format!(">chr1\n{}\n", std::str::from_utf8(&chr1).unwrap());
+        let gtf = "\
+chr1\tsim\texon\t501\t2000\t.\t+\t.\tgene_id \"GV\"; transcript_id \"TV\"; gene_name \"VAR1\";\n";
+        let (idx_v, _) = build_lidx(&v_dir, &fa, gtf);
+        let depth_store = GeneDepthStore::new(&idx_v);
+        for off in 0..1500usize {
+            for _ in 0..50 {
+                depth_store.add_csg_interval(0, off, off + 1);
+            }
+        }
+        let make_iobs = |cnt: u32, hp: u8| {
+            let mut st = UniqueStartTracker::default();
+            for h in 1..=cnt.min(12) {
+                st.record(h);
+            }
+            IndelObs {
+                alt_cnt: cnt,
+                alt_fwd: cnt / 2,
+                alt_rev: cnt - cnt / 2,
+                alt_bq_sum: cnt * 35,
+                alt_end_dist_sum: cnt * 28,
+                alt_starts: st,
+                homopolymer_len: hp,
+                overlapping_gene_obs: 0,
+            }
+        };
+        let mut indel_obs: FxHashMap<IndelKey, IndelObs> = FxHashMap::default();
+        // A) 1-bp HP=7 indel at VAF=0.30 (15/50) -> MUST be HOMOPOLYMER_INDEL
+        indel_obs.insert(
+            IndelKey { chrom_id: 0, pos: 700, ref_seq: "AA".into(), alt_seq: "A".into() },
+            make_iobs(15, 7),
+        );
+        // B) 1-bp HP=7 indel at VAF=0.46 (23/50) -> MUST PASS
+        indel_obs.insert(
+            IndelKey { chrom_id: 0, pos: 800, ref_seq: "TT".into(), alt_seq: "T".into() },
+            make_iobs(23, 7),
+        );
+        // C) 2-bp HP=7 indel at VAF=0.30 (15/50) -> MUST PASS (only 1-bp tightened to 0.40)
+        indel_obs.insert(
+            IndelKey { chrom_id: 0, pos: 900, ref_seq: "CAA".into(), alt_seq: "C".into() },
+            make_iobs(15, 7),
+        );
+        // D) Clustered pair 5 bp apart: dominant high-conf call (22/50 = 44%, >= 4 starts) vs
+        //    low-VAF companion (10/50 = 20%): dominant MUST PASS, companion MUST get CLUSTERED_INDEL!
+        indel_obs.insert(
+            IndelKey { chrom_id: 0, pos: 1100, ref_seq: "CGTA".into(), alt_seq: "C".into() },
+            make_iobs(22, 1),
+        );
+        indel_obs.insert(
+            IndelKey { chrom_id: 0, pos: 1105, ref_seq: "G".into(), alt_seq: "GT".into() },
+            make_iobs(10, 1),
+        );
+
+        let prof_v = ProfileResult {
+            total_reads: 1000,
+            mapped_reads: 1000,
+            variant_pass_reads: 1000,
+            paralog_filtered_reads: 0,
+            decoy_filtered_reads: 0,
+            xspecies_filtered_reads: 0,
+            overlapping_gene_tie_reads: 0,
+            resolved_strand_mode: StrandMode::ForwardFR,
+            mean_read_len: 100.0,
+            mean_frag_len: Some(200.0),
+            elapsed_secs: 0.01,
+            allele_obs: FxHashMap::default(),
+            indel_obs,
+            jnc_reach: Default::default(),
+            cis_alt_jnc: Default::default(),
+            clip_clusters: Default::default(),
+            fp_counts: Vec::new(),
+            microbial: Default::default(),
+            fusions: Default::default(),
+            depths: depth_store.finalize_depths(),
+            vbem: langur_core::quant::VbemResult {
+                tx_counts: vec![100.0; idx_v.transcripts().len()],
+                tx_tpm: vec![50.0; idx_v.transcripts().len()],
+                gene_counts: vec![100.0; idx_v.genes().len()],
+                gene_tpm: vec![50.0; idx_v.genes().len()],
+                tx_eff_len: vec![1500.0; idx_v.transcripts().len()],
+                num_components: 0,
+                total_iters: 0,
+            },
+        };
+        let mut calls = call_variants(
+            &idx_v,
+            &prof_v,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &VariantCallConfig::default(),
+        );
+        let c700 = calls.iter().find(|c| c.pos == 700).expect("missing 700");
+        assert!(
+            c700.filters.contains(&"HOMOPOLYMER_INDEL"),
+            "1-bp HP>=6 indel at VAF=0.30 must be filtered, got {:?}",
+            c700.filters
+        );
+        let c800 = calls.iter().find(|c| c.pos == 800).expect("missing 800");
+        assert!(c800.is_pass(), "1-bp HP>=6 indel at VAF=0.46 must PASS, got {:?}", c800.filters);
+        let c900 = calls.iter().find(|c| c.pos == 900).expect("missing 900");
+        assert!(c900.is_pass(), "2-bp HP>=6 indel at VAF=0.30 must PASS, got {:?}", c900.filters);
+        let c1100 = calls.iter().find(|c| c.pos == 1100).expect("missing 1100");
+        let c1105 = calls.iter().find(|c| c.pos == 1105).expect("missing 1105");
+        assert!(
+            c1100.is_pass(),
+            "high-conf dominant indel at 1100 must be rescued from CLUSTERED_INDEL, got {:?}",
+            c1100.filters
+        );
+        assert!(
+            c1105.filters.contains(&"CLUSTERED_INDEL"),
+            "low-VAF companion indel at 1105 must be flagged CLUSTERED_INDEL, got {:?}",
+            c1105.filters
+        );
+
+        // VCF 4.2 NMD_ESCAPE semicolon escaping check
+        calls[0].orf.nmd_escape = loris_core::orf::NmdEscape::StartProximalAndLongExon;
+        let vcf_p = v_dir.join("out.vcf.gz");
+        write_variants_vcf_gz(&vcf_p, "S1", &idx_v, &calls).unwrap();
+        let mut raw_vcf = String::new();
+        GzDecoder::new(std::fs::File::open(&vcf_p).unwrap())
+            .read_to_string(&mut raw_vcf)
+            .unwrap();
+        assert!(
+            raw_vcf.contains("NMD_ESCAPE=Start_Proximal,Long_Exon"),
+            "VCF INFO must escape semicolons in NMD_ESCAPE to commas"
+        );
+        assert!(
+            !raw_vcf.contains("NMD_ESCAPE=Start_Proximal;Long_Exon"),
+            "VCF INFO must never contain raw unescaped semicolons in NMD_ESCAPE"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Widened ±48 bp Gotoh realignment with right-anchored 28 bp deletion:
+    //    Left side of read has only 20 bp before the 28 bp deletion; right side
+    //    anchors with 80 bp -> anchor-side-aware win_start recovers it cleanly!
+    // -------------------------------------------------------------------------
+    {
+        let g_dir = dir.path().join("gotoh_right_anchor");
+        std::fs::create_dir_all(&g_dir).unwrap();
+        let chr1 = rng.random_dna(4000);
+        let fa = format!(">chr1\n{}\n", std::str::from_utf8(&chr1).unwrap());
+        let gtf = "\
+chr1\tsim\texon\t501\t2000\t.\t+\t.\tgene_id \"GG\"; transcript_id \"TG\"; gene_name \"GOTOH1\";\n";
+        let (idx_g, _) = build_lidx(&g_dir, &fa, gtf);
+        let dm_g = DecoyNodeMask::build(&idx_g);
+
+        let wt = &chr1[500..2000];
+        let del28 = apply_deletion(wt, 600, 28);
+        let mut r1 = Vec::new();
+        let mut r2 = Vec::new();
+        let q100 = vec![b'I'; 100];
+        // Background WT reads
+        let (w1, w2) = simulate_pe_reads(&mut rng, wt, 250, 100, 180, 220, false, 0.0, b'I');
+        r1.extend(w1);
+        r2.extend(w2);
+        // Right-anchored reads crossing the 28 bp deletion (only 18..28 bp left of del, 72..82 bp right!)
+        for i in 0..35usize {
+            let s1_start = 572 + (i % 11);
+            let s1 = del28[s1_start..s1_start + 100].to_vec();
+            let s2_start = s1_start + 100;
+            let s2 = revcomp(&del28[s2_start..s2_start + 100]);
+            r1.push((s1, q100.clone()));
+            r2.push((s2, q100.clone()));
+        }
+        let r1_p = g_dir.join("r1.fq");
+        let r2_p = g_dir.join("r2.fq");
+        write_fastq(&r1_p, &r1, "g").unwrap();
+        write_fastq(&r2_p, &r2, "g").unwrap();
+        let mut pc_g = ProfileConfig {
+            r1: r1_p,
+            r2: Some(r2_p),
+            ..ProfileConfig::default()
+        };
+        pc_g.align.strand_mode = StrandMode::ForwardFR;
+        let prof_g = run_single_pass_profile(&idx_g, &dm_g, &TrackedSiteIndex::empty(), &pc_g).unwrap();
+        let calls_g = call_variants(&idx_g, &prof_g, None, None, None, None, None, &VariantCallConfig::default());
+        assert!(
+            calls_g.iter().any(|c| c.is_indel && c.is_pass() && c.ref_seq.len() == 29 && c.alt_seq.len() == 1),
+            "widened +-48 bp right-anchored Gotoh must call 28 bp deletion as PASS, got {:?}",
+            calls_g.iter().filter(|c| c.is_indel).collect::<Vec<_>>()
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Full-transcriptome `.xeno v1` build, human+spliced-junction subtraction,
+    //    CRC32 corruption guard, 2-hit non-overlap single-SNP guard, and PE+SE
+    //    end-to-end mapped read exclusion.
+    // -------------------------------------------------------------------------
+    {
+        let x_dir = dir.path().join("xeno_e2e");
+        std::fs::create_dir_all(&x_dir).unwrap();
+        let chr1 = rng.random_dna(5000);
+        let fa_h = format!(">chr1\n{}\n", std::str::from_utf8(&chr1).unwrap());
+        let gtf_h = "\
+chr1\tsim\texon\t501\t1200\t.\t+\t.\tgene_id \"GH\"; transcript_id \"TH\"; gene_name \"HUM1\";\n\
+chr1\tsim\texon\t2201\t2900\t.\t+\t.\tgene_id \"GH\"; transcript_id \"TH\"; gene_name \"HUM1\";\n";
+        let (idx_h, _) = build_lidx(&x_dir, &fa_h, gtf_h);
+        let dm_h = DecoyNodeMask::build(&idx_h);
+
+        // Spliced human transcript (exon1 + exon2)
+        let mut hum_tx = Vec::new();
+        hum_tx.extend_from_slice(&chr1[500..1200]);
+        hum_tx.extend_from_slice(&chr1[2200..2900]);
+
+        // Mouse ortholog transcript: ~90% identical to human (1 SNP every 12 bp so it STILL maps
+        // to human with ~8-12 mismatches, while generating dense mouse-specific 25-mers!).
+        // Also include an exact copy of the human exon1-exon2 spliced junction window to verify
+        // `.lidx` spliced-junction subtraction!
+        let mut mouse_tx = hum_tx.clone();
+        for pos in (15..660).step_by(12) {
+            mouse_tx[pos] = match mouse_tx[pos] {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            };
+        }
+        // Keep [670..730] identical to the human spliced exon1->exon2 junction!
+        for pos in (740..1380).step_by(12) {
+            mouse_tx[pos] = match mouse_tx[pos] {
+                b'A' => b'G',
+                b'G' => b'A',
+                b'C' => b'T',
+                _ => b'C',
+            };
+        }
+        let mouse_fa = x_dir.join("mouse.fa");
+        std::fs::write(
+            &mouse_fa,
+            format!(">ENSMUST_ORTHO\n{}\n", std::str::from_utf8(&mouse_tx).unwrap()),
+        )
+        .unwrap();
+        let xeno_p = x_dir.join("mouse.xeno");
+        let lidx_p = x_dir.join("ref.lidx");
+        let ref_fa_p = x_dir.join("ref.fa");
+        // stride_shift = 0 (100% density) for deterministic small-sequence unit test
+        let summary = build_xeno_file(
+            &[mouse_fa],
+            Some(&ref_fa_p),
+            Some(&lidx_p),
+            "Mus_test",
+            0,
+            &xeno_p,
+        )
+        .unwrap();
+        assert!(summary.human_subtracted > 0, "must subtract conserved human/junction k-mers");
+        assert!(summary.retained_kmers > 0, "must retain divergent mouse k-mers");
+
+        let xeno = Arc::new(XenoFilterIndex::open(&xeno_p).unwrap());
+        assert_eq!(xeno.header().label, "Mus_test");
+        // Exact human spliced junction read MUST NOT match xeno (subtracted via `.lidx`)
+        assert!(
+            !xeno.matches_single(&hum_tx[670..730]),
+            "exact human spliced exon-exon junction must be subtracted via .lidx"
+        );
+        // Human read with ONE single isolated mouse-like SNP MUST NOT match xeno (2-hit >= 25 bp guard!)
+        let mut single_snp_hum = hum_tx[100..250].to_vec();
+        single_snp_hum[75] = mouse_tx[175];
+        assert!(
+            !xeno.matches_single(&single_snp_hum),
+            "single human SNP overlapping mouse k-mer must NOT trigger >=2 non-overlapping hit drop"
+        );
+        // True mouse ortholog read MUST match xeno cleanly
+        assert!(
+            xeno.matches_single(&mouse_tx[100..250]),
+            "divergent mouse ortholog read must match xeno index"
+        );
+
+        // CRC32 corruption guard
+        let mut bad_bytes = std::fs::read(&xeno_p).unwrap();
+        let last = bad_bytes.len() - 1;
+        bad_bytes[last] ^= 0xFF;
+        let bad_p = x_dir.join("bad.xeno");
+        std::fs::write(&bad_p, &bad_bytes).unwrap();
+        assert!(
+            XenoFilterIndex::open(&bad_p).is_err(),
+            "corrupted .xeno payload must fail CRC32 check"
+        );
+
+        // End-to-end PE + SE mapped read exclusion via ProfileConfig::xeno_filter
+        let (mut r1_x, mut r2_x) =
+            simulate_pe_reads(&mut rng, &hum_tx, 80, 120, 180, 220, false, 0.0, b'I');
+        // Mix in 40 mouse ortholog pairs that have only 3 mismatches/mate so they map to human
+        // with high confidence, PLUS dense mouse 25-mers caught by xeno!
+        let mut mouse_close = hum_tx.clone();
+        for pos in [130usize, 175, 220, 320, 365, 410] {
+            mouse_close[pos] = match mouse_close[pos] {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            };
+        }
+        let mouse_close_fa = x_dir.join("mouse_close.fa");
+        std::fs::write(
+            &mouse_close_fa,
+            format!(">ENSMUST_CLOSE\n{}\n", std::str::from_utf8(&mouse_close).unwrap()),
+        )
+        .unwrap();
+        let xeno_close_p = x_dir.join("mouse_close.xeno");
+        build_xeno_file(
+            &[mouse_close_fa],
+            Some(&ref_fa_p),
+            Some(&lidx_p),
+            "Mus_close",
+            0,
+            &xeno_close_p,
+        )
+        .unwrap();
+        let xeno_close = Arc::new(XenoFilterIndex::open(&xeno_close_p).unwrap());
+
+        let q120 = vec![b'I'; 120];
+        for i in 0..40usize {
+            let s1_st = 115 + (i % 10);
+            r1_x.push((mouse_close[s1_st..s1_st + 120].to_vec(), q120.clone()));
+            let s2_st = 305 + (i % 10);
+            r2_x.push((revcomp(&mouse_close[s2_st..s2_st + 120]), q120.clone()));
+        }
+        let p1_x = x_dir.join("x1.fq");
+        let p2_x = x_dir.join("x2.fq");
+        write_fastq(&p1_x, &r1_x, "x").unwrap();
+        write_fastq(&p2_x, &r2_x, "x").unwrap();
+
+        // PE mode
+        let mut pc_pe = ProfileConfig {
+            r1: p1_x.clone(),
+            r2: Some(p2_x),
+            xeno_filter: Some(Arc::clone(&xeno_close)),
+            ..ProfileConfig::default()
+        };
+        pc_pe.align.strand_mode = StrandMode::ForwardFR;
+        let prof_pe = run_single_pass_profile(&idx_h, &dm_h, &TrackedSiteIndex::empty(), &pc_pe).unwrap();
+        assert_eq!(
+            prof_pe.xspecies_filtered_reads, 40,
+            "PE xeno_filter must drop all 40 mapped mouse pairs and 0 human pairs"
+        );
+
+        // SE mode
+        let mut pc_se = ProfileConfig {
+            r1: p1_x,
+            r2: None,
+            xeno_filter: Some(xeno_close),
+            ..ProfileConfig::default()
+        };
+        pc_se.align.strand_mode = StrandMode::ForwardFR;
+        let prof_se = run_single_pass_profile(&idx_h, &dm_h, &TrackedSiteIndex::empty(), &pc_se).unwrap();
+        assert_eq!(
+            prof_se.xspecies_filtered_reads, 40,
+            "SE xeno_filter must drop all 40 mapped mouse reads and 0 human reads"
+        );
+    }
 }

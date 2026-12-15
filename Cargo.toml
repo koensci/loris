@@ -29,7 +29,6 @@ statrs = "0.18"
 thiserror = "2.0"
 
 # Dev dependencies
-proptest = "1.6"
 tempfile = "3.14"
 
 [profile.release]

@@ -101,6 +101,15 @@ pub struct ProfileConfig {
     pub chunk_size: usize,
     /// Parallel chunks per deterministic merge wave (default `recommended_pool_capacity(n_threads)`).
     pub chunks_per_wave: usize,
+    /// Exclude mapped reads carrying mismatches (`>= 2`) or soft-clips (`>= 8 bp`) that match
+    /// `>= 2` human-subtracted `CrossSpecies` canonical k-mers in `.lann` (e.g., *Mus musculus*
+    /// PDX stroma, mouse feeder cells, or NovaSeq index-hopping) before pileup, variants, ASE,
+    /// and TPM/Langur quantification (default `false`).
+    pub filter_xspecies: bool,
+    /// Optional compact full-transcriptome `.xeno v1` cross-species read filter (built via
+    /// `loris build-xeno`). Checked strictly on mapped reads carrying `>= 2` mismatches or
+    /// `>= 8 bp` soft-clips; requires `>= 2` non-overlapping exact human-subtracted 25-mer hits.
+    pub xeno_filter: Option<std::sync::Arc<crate::xeno::XenoFilterIndex>>,
     /// VBEM quantification configuration.
     pub vbem: VbemConfig,
 }
@@ -125,6 +134,8 @@ impl Default for ProfileConfig {
             min_overlap_diff_q: 10,
             chunk_size: DEFAULT_CHUNK_SIZE,
             chunks_per_wave: recommended_pool_capacity(n_threads),
+            filter_xspecies: false,
+            xeno_filter: None,
             vbem: VbemConfig::default(),
         }
     }
@@ -1620,6 +1631,76 @@ impl CompactCoverageMask {
         }
         false
     }
+
+    /// Clear mask bits at any genomic site carrying non-trivial alt support (`best_alt / dp > max_alt_vaf`),
+    /// preventing `backfill_homref_from_mask` from misclassifying uncalled HomAlt or ASE-skewed Het
+    /// sites as `HomRef`.
+    pub fn clear_alt_sites<A: AlleleObsStore>(
+        &mut self,
+        idx: &MmapIndex,
+        allele_obs: &A,
+        depths: &ReconstructedDepths,
+        min_dp: u32,
+        max_alt_vaf: f32,
+    ) {
+        let chroms = idx.chroms();
+        let genes = idx.genes();
+        let pmax = idx.gene_prefix_max_end();
+        allele_obs.for_each_summary(1, |key, obs| {
+            let (cid, pos) = unpack_genomic_key(key);
+            let dp = depths.genomic_depth(idx, cid, pos);
+            if dp < min_dp || dp == 0 {
+                return;
+            }
+            if (obs.best_cnt as f32) / (dp as f32) <= max_alt_vaf {
+                return;
+            }
+            let chrom = &chroms[cid as usize];
+            let g_start = chrom.first_gene as usize;
+            let g_end = g_start + chrom.num_genes as usize;
+            let mut lo = g_start;
+            let mut hi = g_end;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if pmax[mid] < pos {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for (gid, g) in genes.iter().enumerate().take(g_end).skip(lo) {
+                if g.genomic_start > pos {
+                    break;
+                }
+                if g.genomic_end < pos {
+                    continue;
+                }
+                let Some(ref mut words) = self.per_gene[gid] else {
+                    continue;
+                };
+                let is_pos = g.is_pos_strand();
+                for nd in idx.gene_nodes(gid as u32) {
+                    if nd.len == 0 {
+                        continue;
+                    }
+                    let nd_end = nd.genomic_coord + nd.len - 1;
+                    if pos >= nd.genomic_coord && pos <= nd_end {
+                        let off = if is_pos {
+                            pos - nd.genomic_coord
+                        } else {
+                            nd_end - pos
+                        };
+                        let csg_off = (nd.gene_seq_offset + off) as usize;
+                        let w = csg_off >> 6;
+                        if w < words.len() {
+                            words[w] &= !(1u64 << (csg_off & 63));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// Summary counters and outputs produced by a single-pass Loris run.
@@ -1629,6 +1710,7 @@ pub struct ProfileResult<A = FxHashMap<u64, AlleleObs>> {
     pub variant_pass_reads: u64,
     pub paralog_filtered_reads: u64,
     pub decoy_filtered_reads: u64,
+    pub xspecies_filtered_reads: u64,
     pub overlapping_gene_tie_reads: u64,
     pub resolved_strand_mode: StrandMode,
     pub mean_read_len: f64,
@@ -1654,6 +1736,16 @@ pub struct ProfileResult<A = FxHashMap<u64, AlleleObs>> {
     pub depths: ReconstructedDepths,
     /// Converged single-pass transcript & gene VBEM counts and TPMs.
     pub vbem: VbemResult,
+}
+
+impl<A: AlleleObsStore> ProfileResult<A> {
+    /// Build a compact 1-bit-per-base HomRef-eligible coverage mask (`depth >= min_dp` AND
+    /// alt VAF `<= 0.10`), safe for bounded-memory cohort HomRef backfilling.
+    pub fn to_homref_eligible_mask(&self, idx: &MmapIndex, min_dp: u32) -> CompactCoverageMask {
+        let mut mask = self.depths.to_covered_bitset(min_dp);
+        mask.clear_alt_sites(idx, &self.allele_obs, &self.depths, min_dp, 0.10);
+        mask
+    }
 }
 
 #[inline]
@@ -1735,6 +1827,7 @@ pub(crate) struct ChunkAccum {
     variant_pass_reads: u64,
     paralog_filtered_reads: u64,
     decoy_filtered_reads: u64,
+    xspecies_filtered_reads: u64,
     overlapping_gene_tie_reads: u64,
     read_len_sum: u64,
     fld: FragLenAccum,
@@ -1757,6 +1850,7 @@ impl ChunkAccum {
             variant_pass_reads: 0,
             paralog_filtered_reads: 0,
             decoy_filtered_reads: 0,
+            xspecies_filtered_reads: 0,
             overlapping_gene_tie_reads: 0,
             read_len_sum: 0,
             fld: FragLenAccum::default(),
@@ -1793,6 +1887,7 @@ struct GlobalScalars {
     variant_pass_reads: u64,
     paralog_filtered_reads: u64,
     decoy_filtered_reads: u64,
+    xspecies_filtered_reads: u64,
     overlapping_gene_tie_reads: u64,
     read_len_sum: u64,
     fld: FragLenAccum,
@@ -1808,6 +1903,7 @@ impl GlobalScalars {
             variant_pass_reads: 0,
             paralog_filtered_reads: 0,
             decoy_filtered_reads: 0,
+            xspecies_filtered_reads: 0,
             overlapping_gene_tie_reads: 0,
             read_len_sum: 0,
             fld: FragLenAccum::default(),
@@ -2216,6 +2312,7 @@ impl ShardedGlobalAccum {
         sg.variant_pass_reads += acc.variant_pass_reads;
         sg.paralog_filtered_reads += acc.paralog_filtered_reads;
         sg.decoy_filtered_reads += acc.decoy_filtered_reads;
+        sg.xspecies_filtered_reads += acc.xspecies_filtered_reads;
         sg.overlapping_gene_tie_reads += acc.overlapping_gene_tie_reads;
         sg.read_len_sum += acc.read_len_sum;
         sg.fld.merge_from(&acc.fld);
@@ -3813,6 +3910,39 @@ fn rescue_unmapped_pair_indels(
         }
     }
 
+    // Fallback: if no concordant 2-mate seed pair matched, allow a strong unique single-mate
+    // candidate (>= 4 minimizer hits and >= 2x runner-up hits) to rescue mid-read indels.
+    if chosen.is_none() {
+        let pick_unique = |cands: &[langur_core::align::seed::GeneCandidate],
+                           seed_s: &langur_core::align::seed::SeedScratch|
+         -> Option<(u32, bool, Anchor3)> {
+            let top = cands.first()?;
+            if top.hit_count() < 4 {
+                return None;
+            }
+            if let Some(second) = cands.get(1) {
+                if second.hit_count().saturating_mul(2) > top.hit_count() {
+                    return None;
+                }
+            }
+            let anc = seed_s.candidate_anchors(top).find_map(|a| match a {
+                GeneAnchor::CsgNode {
+                    node_id,
+                    node_offset,
+                    oriented_read_pos,
+                } => Some((node_id, node_offset, oriented_read_pos)),
+                GeneAnchor::AnnoJunction { .. } => None,
+            })?;
+            Some((top.gene_id(), top.read_is_sense(), anc))
+        };
+        if let Some((gid, s1, a1)) = pick_unique(cands1, &scratch.seed) {
+            chosen = Some((gid, s1, Some(a1), None));
+        } else if let Some((gid, s2, a2)) = pick_unique(cands2, &scratch.seed_r2) {
+            let r1_sense = if cfg.pair_is_rc { !s2 } else { s2 };
+            chosen = Some((gid, r1_sense, None, Some(a2)));
+        }
+    }
+
     let Some((gene_id, r1_sense, anc1, anc2)) = chosen else {
         return;
     };
@@ -4226,6 +4356,34 @@ pub(crate) fn process_paired_chunk_with_joint(
         ws.acc.read_len_sum += (s1.len() + s2.len()) as u64;
 
         let outcome = align_paired_reads(idx, s1, s2, align_cfg, &mut ws.scratch);
+        if cfg.filter_xspecies || cfg.xeno_filter.is_some() {
+            if let PairedAlignOutcome::Mapped(ref pairs) = outcome {
+                if let Some(p0) = pairs.first() {
+                    let mm5: u32 = p0.mate_5p.segs.iter().map(|s| s.mismatches).sum();
+                    let mm3: u32 = p0.mate_3p.segs.iter().map(|s| s.mismatches).sum();
+                    if mm5.saturating_add(mm3) >= 2
+                        || p0.mate_5p.soft_left >= 8
+                        || p0.mate_5p.soft_right >= 8
+                        || p0.mate_3p.soft_left >= 8
+                        || p0.mate_3p.soft_right >= 8
+                    {
+                        let hit_lann = cfg.filter_xspecies
+                            && microbial.is_some_and(|ms| {
+                                ms.filter_mapped_cross_species_pair(s1, s2, &mut ws.acc.microbial)
+                            });
+                        let hit_xeno = !hit_lann
+                            && cfg
+                                .xeno_filter
+                                .as_deref()
+                                .is_some_and(|xf| xf.matches_pair(s1, s2));
+                        if hit_lann || hit_xeno {
+                            ws.acc.xspecies_filtered_reads += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(qctx) = quant_ctx.as_deref_mut() {
             record_paired_outcome_into_shard(
                 idx,
@@ -4338,6 +4496,8 @@ pub(crate) fn process_paired_chunk_with_joint(
                         &primary.mate_3p,
                         seq_3p,
                         align_cfg,
+                        cfg.paralog_margin,
+                        cfg.decoy_margin,
                         &mut ws.scratch,
                         &mut ws.buf_a,
                         &mut ws.acc.fusions,
@@ -4526,6 +4686,28 @@ pub(crate) fn process_single_chunk_with_joint(
         ws.acc.read_len_sum += s.len() as u64;
 
         let outcome = align_single_read(idx, s, align_cfg, &mut ws.scratch);
+        if cfg.filter_xspecies || cfg.xeno_filter.is_some() {
+            if let SingleAlignOutcome::Mapped(ref alns) = outcome {
+                if let Some(a0) = alns.first() {
+                    let mm: u32 = a0.segs.iter().map(|seg| seg.mismatches).sum();
+                    if mm >= 2 || a0.soft_left >= 8 || a0.soft_right >= 8 {
+                        let hit_lann = cfg.filter_xspecies
+                            && microbial.is_some_and(|ms| {
+                                ms.filter_mapped_cross_species_single(s, &mut ws.acc.microbial)
+                            });
+                        let hit_xeno = !hit_lann
+                            && cfg
+                                .xeno_filter
+                                .as_deref()
+                                .is_some_and(|xf| xf.matches_single(s));
+                        if hit_lann || hit_xeno {
+                            ws.acc.xspecies_filtered_reads += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(qctx) = quant_ctx.as_deref_mut() {
             record_single_outcome_into_shard(
                 idx,
@@ -4615,6 +4797,8 @@ pub(crate) fn process_single_chunk_with_joint(
                         &primary,
                         s,
                         align_cfg,
+                        cfg.paralog_margin,
+                        cfg.decoy_margin,
                         &mut ws.scratch,
                         &mut ws.buf_a,
                         &mut ws.acc.fusions,
@@ -4645,8 +4829,11 @@ pub(crate) fn process_single_chunk_with_joint(
                 screen_unmapped_single_for_fusions(
                     idx,
                     decoy_mask,
-                    &ws.scratch,
+                    &mut ws.scratch,
                     s,
+                    align_cfg,
+                    cfg.paralog_margin,
+                    cfg.decoy_margin,
                     &mut ws.buf_a,
                     &mut ws.acc.fusions,
                 );
@@ -4690,6 +4877,7 @@ pub fn run_single_pass_profile_with_screen(
         variant_pass_reads: compact.variant_pass_reads,
         paralog_filtered_reads: compact.paralog_filtered_reads,
         decoy_filtered_reads: compact.decoy_filtered_reads,
+        xspecies_filtered_reads: compact.xspecies_filtered_reads,
         overlapping_gene_tie_reads: compact.overlapping_gene_tie_reads,
         resolved_strand_mode: compact.resolved_strand_mode,
         mean_read_len: compact.mean_read_len,
@@ -5424,6 +5612,7 @@ pub(crate) fn finalize_deferred_profile(
                 variant_pass_reads: scalars.variant_pass_reads,
                 paralog_filtered_reads: scalars.paralog_filtered_reads,
                 decoy_filtered_reads: scalars.decoy_filtered_reads,
+                xspecies_filtered_reads: scalars.xspecies_filtered_reads,
                 overlapping_gene_tie_reads: scalars.overlapping_gene_tie_reads,
                 resolved_strand_mode,
                 mean_read_len,
@@ -5489,6 +5678,7 @@ pub(crate) fn finalize_deferred_profile(
             variant_pass_reads: global_acc.variant_pass_reads,
             paralog_filtered_reads: global_acc.paralog_filtered_reads,
             decoy_filtered_reads: global_acc.decoy_filtered_reads,
+            xspecies_filtered_reads: global_acc.xspecies_filtered_reads,
             overlapping_gene_tie_reads: global_acc.overlapping_gene_tie_reads,
             resolved_strand_mode,
             mean_read_len,
