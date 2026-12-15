@@ -1316,6 +1316,18 @@ pub struct StagedFusionCandidates {
     entries: Vec<(FusionCall, u32, u32)>,
 }
 
+impl StagedFusionCandidates {
+    /// Invoke `f(chrom_id, gene_name, breakpoint)` for both partners of every split-read fusion.
+    pub(crate) fn for_each_orf_partner(&self, mut f: impl FnMut(u32, &str, u32)) {
+        for (call, cid_a, cid_b) in &self.entries {
+            if call.split_reads > 0 {
+                f(*cid_a, &call.gene_5p, call.breakpoint_5p);
+                f(*cid_b, &call.gene_3p, call.breakpoint_3p);
+            }
+        }
+    }
+}
+
 /// Extract and filter gene fusion candidates from `FusionAccum` without requiring `OrfAnnotator`.
 /// Pair with [`finalize_fusion_candidates`].
 pub fn extract_fusion_candidates(

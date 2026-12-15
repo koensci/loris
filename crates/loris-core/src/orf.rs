@@ -6,7 +6,9 @@
 //! and Lindeboom `NMD_Escape` (`Start_Proximal`, `Long_Exon`, `Last_Exon`).
 
 use crate::error::{LorisError, Result};
+use crate::fusion::StagedFusionCandidates;
 use crate::lann::format::{canonical_chrom, complement_base};
+use crate::variants::StagedVariantCandidates;
 use flate2::read::MultiGzDecoder;
 use langur_core::index::MmapIndex;
 use memchr::memmem;
@@ -17,8 +19,16 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
 
 const GTF_READ_BUF_LEN: usize = 256 * 1024;
+const GTF_GZ_READ_BUF_LEN: usize = 1024 * 1024;
+const GTF_GZ_PIPELINE_MIN_BYTES: u64 = 32 * 1024;
+const GTF_GZ_SLAB_MIN_BYTES: usize = 256 * 1024;
+const GTF_GZ_SLAB_MAX_BYTES: usize = 4 * 1024 * 1024;
+const GTF_GZ_MAX_WORKERS: usize = 4;
+const VARIANT_LOCUS_PAD: u32 = 20;
 
 /// Canonical coding consequence classification for a single SNV or indel.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1105,6 +1115,124 @@ fn select_best_tx_for_gene(
     Some((winner, exon_len, alt_coding))
 }
 
+/// Pre-sorted per-chromosome candidate query loci for filtered [`OrfAnnotator`] construction.
+struct OrfLocusFilter {
+    /// Per `.lidx` `chrom_id`: merged, disjoint, sorted 1-based inclusive genomic intervals.
+    intervals_by_chrom: Vec<Vec<(u32, u32)>>,
+    /// Per `.lidx` `chrom_id`: fusion partner `gene_name`s retained regardless of coordinates.
+    fusion_genes_by_chrom: Vec<FxHashSet<String>>,
+    /// Per `.lidx` `chrom_id`: `true` iff this chromosome has any variant interval or fusion partner.
+    chrom_active: Vec<bool>,
+    /// `true` iff no chromosome is active (0 variant loci and 0 split-read fusion partners).
+    is_empty: bool,
+}
+
+impl OrfLocusFilter {
+    fn from_staged(
+        n_chroms: usize,
+        staged_variants: &StagedVariantCandidates,
+        staged_fusions: &StagedFusionCandidates,
+    ) -> Self {
+        let mut intervals_by_chrom: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_chroms];
+        let mut fusion_genes_by_chrom: Vec<FxHashSet<String>> = vec![FxHashSet::default(); n_chroms];
+
+        staged_variants.for_each_orf_locus(|cid, pos, ref_len| {
+            if let Some(ivs) = intervals_by_chrom.get_mut(cid as usize) {
+                let s = pos.saturating_sub(VARIANT_LOCUS_PAD).max(1);
+                let e = pos
+                    .saturating_add(ref_len)
+                    .saturating_add(VARIANT_LOCUS_PAD);
+                ivs.push((s, e));
+            }
+        });
+
+        staged_fusions.for_each_orf_partner(|cid, gene_name, _bp| {
+            if let Some(set) = fusion_genes_by_chrom.get_mut(cid as usize) {
+                set.insert(gene_name.to_owned());
+            }
+        });
+
+        let mut chrom_active = vec![false; n_chroms];
+        let mut any_active = false;
+        for cid in 0..n_chroms {
+            let ivs = &mut intervals_by_chrom[cid];
+            if !ivs.is_empty() {
+                ivs.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ivs.len());
+                for (s, e) in ivs.drain(..) {
+                    if let Some(last) = merged.last_mut() {
+                        if s <= last.1.saturating_add(1) {
+                            last.1 = last.1.max(e);
+                            continue;
+                        }
+                    }
+                    merged.push((s, e));
+                }
+                *ivs = merged;
+            }
+            let active = !ivs.is_empty() || !fusion_genes_by_chrom[cid].is_empty();
+            chrom_active[cid] = active;
+            any_active |= active;
+        }
+
+        Self {
+            intervals_by_chrom,
+            fusion_genes_by_chrom,
+            chrom_active,
+            is_empty: !any_active,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.is_empty
+    }
+
+    #[inline]
+    fn is_chrom_active(&self, cid: usize) -> bool {
+        self.chrom_active.get(cid).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn matches_fusion_gene(&self, lidx_cid: u32, gene_name: &str) -> bool {
+        let Some(fset) = self.fusion_genes_by_chrom.get(lidx_cid as usize) else {
+            return false;
+        };
+        !fset.is_empty() && fset.contains(gene_name)
+    }
+
+    #[inline]
+    fn overlaps_variant(&self, lidx_cid: u32, gene_start: u32, gene_end: u32) -> bool {
+        let Some(ivs) = self.intervals_by_chrom.get(lidx_cid as usize) else {
+            return false;
+        };
+        if ivs.is_empty() {
+            return false;
+        }
+        let i = ivs.partition_point(|&(_, e)| e < gene_start);
+        i < ivs.len() && ivs[i].0 <= gene_end
+    }
+
+    fn gene_matches(&self, lidx_cid: u32, gtxs: &[RawTxAccum]) -> bool {
+        if !self.is_chrom_active(lidx_cid as usize) {
+            return false;
+        }
+        let fset = &self.fusion_genes_by_chrom[lidx_cid as usize];
+        if !fset.is_empty() && gtxs.iter().any(|tx| fset.contains(&tx.gene_name)) {
+            return true;
+        }
+        let mut min_s = u32::MAX;
+        let mut max_e = 0u32;
+        for tx in gtxs {
+            for &(s, e) in &tx.exons {
+                min_s = min_s.min(s);
+                max_e = max_e.max(e);
+            }
+        }
+        min_s <= max_e && self.overlaps_variant(lidx_cid, min_s, max_e)
+    }
+}
+
 struct StreamingChunkOut {
     built: Vec<(u32, CanonicalTx, bool)>,
     boundary_txs: Vec<RawTxAccum>,
@@ -1116,90 +1244,166 @@ enum ChunkParseOutcome {
     NonContiguous,
 }
 
-fn parse_gtf_stream_streaming<R: Read>(
-    mut rdr: R,
-    strip_bom: bool,
+struct StreamingGeneParser<'a> {
+    canon_to_lidx: &'a FxHashMap<String, u32>,
+    finders: &'a GtfFinders,
+    idx: &'a MmapIndex,
+    filter: Option<&'a OrfLocusFilter>,
+
+    built: Vec<(u32, CanonicalTx, bool)>,
+    boundary_txs: Vec<RawTxAccum>,
+    seen_interior_genes: FxHashSet<u64>,
+
+    first_line: bool,
     has_leading_boundary: bool,
     has_trailing_boundary: bool,
-    canon_to_lidx: &FxHashMap<String, u32>,
-    finders: &GtfFinders,
-    idx: &MmapIndex,
-) -> Result<ChunkParseOutcome> {
-    let mut built: Vec<(u32, CanonicalTx, bool)> = Vec::new();
-    let mut boundary_txs: Vec<RawTxAccum> = Vec::new();
-    let mut seen_interior_genes: FxHashSet<u64> = FxHashSet::default();
-    let mut first_gene_hash: Option<u64> = None;
+    is_first_gene: bool,
+    first_gene_hash: Option<u64>,
 
-    let mut cur_gene_cid: Option<u32> = None;
-    let mut cur_gene_id: Vec<u8> = Vec::new();
-    let mut cur_gene_txs: Vec<RawTxAccum> = Vec::new();
-    let mut cur_gene_tx_index: Option<TxIndex> = None;
-    let mut is_first_gene = true;
+    cur_gene_cid: Option<u32>,
+    cur_gene_id: Vec<u8>,
+    cur_gene_txs: Vec<RawTxAccum>,
+    cur_gene_tx_index: Option<TxIndex>,
+    cur_gene_min_start: u32,
+    cur_gene_max_end: u32,
+    cur_gene_fusion_hit: bool,
 
-    let mut last_chrom_raw: Vec<u8> = Vec::new();
-    let mut last_chrom_cid: Option<u32> = None;
-    let mut has_last_chrom = false;
+    last_chrom_raw: Vec<u8>,
+    last_chrom_cid: Option<u32>,
+    has_last_chrom: bool,
+    last_tx_cid: Option<u32>,
+    last_tx_id: Vec<u8>,
+    last_tx_idx: usize,
+    genomic_buf: Vec<u8>,
+}
 
-    let mut last_tx_cid: Option<u32> = None;
-    let mut last_tx_id: Vec<u8> = Vec::new();
-    let mut last_tx_idx: usize = 0;
+impl<'a> StreamingGeneParser<'a> {
+    fn new(
+        canon_to_lidx: &'a FxHashMap<String, u32>,
+        finders: &'a GtfFinders,
+        idx: &'a MmapIndex,
+        filter: Option<&'a OrfLocusFilter>,
+    ) -> Self {
+        Self {
+            canon_to_lidx,
+            finders,
+            idx,
+            filter,
+            built: Vec::new(),
+            boundary_txs: Vec::new(),
+            seen_interior_genes: FxHashSet::default(),
+            first_line: false,
+            has_leading_boundary: false,
+            has_trailing_boundary: false,
+            is_first_gene: true,
+            first_gene_hash: None,
+            cur_gene_cid: None,
+            cur_gene_id: Vec::new(),
+            cur_gene_txs: Vec::new(),
+            cur_gene_tx_index: None,
+            cur_gene_min_start: u32::MAX,
+            cur_gene_max_end: 0,
+            cur_gene_fusion_hit: false,
+            last_chrom_raw: Vec::new(),
+            last_chrom_cid: None,
+            has_last_chrom: false,
+            last_tx_cid: None,
+            last_tx_id: Vec::new(),
+            last_tx_idx: 0,
+            genomic_buf: Vec::new(),
+        }
+    }
 
-    let mut genomic_buf: Vec<u8> = Vec::new();
-    let mut buf = vec![0u8; GTF_READ_BUF_LEN];
-    let mut valid = 0usize;
-    let mut first = strip_bom;
+    fn begin_slab(
+        &mut self,
+        strip_bom: bool,
+        has_leading_boundary: bool,
+        has_trailing_boundary: bool,
+    ) {
+        self.first_line = strip_bom;
+        self.has_leading_boundary = has_leading_boundary;
+        self.has_trailing_boundary = has_trailing_boundary;
+        self.is_first_gene = true;
+        self.first_gene_hash = None;
+        self.cur_gene_cid = None;
+        self.cur_gene_id.clear();
+        self.cur_gene_txs.clear();
+        self.cur_gene_tx_index = None;
+        self.cur_gene_min_start = u32::MAX;
+        self.cur_gene_max_end = 0;
+        self.cur_gene_fusion_hit = false;
+        self.last_tx_cid = None;
+    }
 
-    let flush_cur_gene = |is_eof: bool,
-                          cur_gene_cid: &mut Option<u32>,
-                          cur_gene_id: &mut Vec<u8>,
-                          cur_gene_txs: &mut Vec<RawTxAccum>,
-                          cur_gene_tx_index: &mut Option<TxIndex>,
-                          is_first_gene: &mut bool,
-                          first_gene_hash: &mut Option<u64>,
-                          seen_interior_genes: &mut FxHashSet<u64>,
-                          boundary_txs: &mut Vec<RawTxAccum>,
-                          built: &mut Vec<(u32, CanonicalTx, bool)>,
-                          genomic_buf: &mut Vec<u8>|
-     -> Result<bool> {
-        let Some(cid) = *cur_gene_cid else {
+    fn flush_cur_gene(&mut self, is_eof: bool) -> Result<bool> {
+        let Some(cid) = self.cur_gene_cid else {
             return Ok(true);
         };
-        let gh = hash_cid_bytes(cid, cur_gene_id.as_slice());
-        let is_boundary = (*is_first_gene && has_leading_boundary) || (is_eof && has_trailing_boundary);
+        let gh = hash_cid_bytes(cid, self.cur_gene_id.as_slice());
+        let is_boundary = (self.is_first_gene && self.has_leading_boundary)
+            || (is_eof && self.has_trailing_boundary);
         if is_boundary {
-            if is_eof && seen_interior_genes.contains(&gh) {
+            if self.seen_interior_genes.contains(&gh) {
                 return Ok(false);
             }
-            if *is_first_gene && has_leading_boundary {
-                *first_gene_hash = Some(gh);
+            if self.is_first_gene && self.has_leading_boundary {
+                self.first_gene_hash = Some(gh);
             }
-            let gid_str = std::str::from_utf8(cur_gene_id.as_slice())
+            let gid_str = std::str::from_utf8(self.cur_gene_id.as_slice())
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            for mut tx in cur_gene_txs.drain(..) {
+            for mut tx in self.cur_gene_txs.drain(..) {
                 tx.gene_id = gid_str.to_owned();
-                boundary_txs.push(tx);
+                self.boundary_txs.push(tx);
             }
         } else {
-            if *first_gene_hash == Some(gh) || !seen_interior_genes.insert(gh) {
+            if self.first_gene_hash == Some(gh) || !self.seen_interior_genes.insert(gh) {
                 return Ok(false);
             }
-            if let Some((winner, exon_len, alt_coding)) = select_best_tx_for_gene(cur_gene_txs) {
-                if let Some(canon) = build_canonical_tx(idx, winner, exon_len, alt_coding, genomic_buf) {
-                    built.push(canon);
+            let keep = match self.filter {
+                None => true,
+                Some(flt) => {
+                    self.cur_gene_fusion_hit
+                        || (self.cur_gene_min_start <= self.cur_gene_max_end
+                            && flt.overlaps_variant(
+                                cid,
+                                self.cur_gene_min_start,
+                                self.cur_gene_max_end,
+                            ))
                 }
+            };
+            if keep {
+                if let Some((winner, exon_len, alt_coding)) =
+                    select_best_tx_for_gene(&mut self.cur_gene_txs)
+                {
+                    if let Some(canon) = build_canonical_tx(
+                        self.idx,
+                        winner,
+                        exon_len,
+                        alt_coding,
+                        &mut self.genomic_buf,
+                    ) {
+                        self.built.push(canon);
+                    }
+                }
+            } else {
+                self.cur_gene_txs.clear();
             }
         }
-        *is_first_gene = false;
-        *cur_gene_cid = None;
-        cur_gene_id.clear();
-        cur_gene_txs.clear();
-        *cur_gene_tx_index = None;
+        self.is_first_gene = false;
+        self.cur_gene_cid = None;
+        self.cur_gene_id.clear();
+        self.cur_gene_txs.clear();
+        self.cur_gene_tx_index = None;
+        self.cur_gene_min_start = u32::MAX;
+        self.cur_gene_max_end = 0;
+        self.cur_gene_fusion_hit = false;
+        self.last_tx_cid = None;
         Ok(true)
-    };
+    }
 
-    let mut process_line = |mut line: &[u8]| -> Result<bool> {
-        if first {
-            first = false;
+    fn process_line(&mut self, mut line: &[u8]) -> Result<bool> {
+        if self.first_line {
+            self.first_line = false;
             line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
         }
         while let Some(&b'\r') = line.last() {
@@ -1243,19 +1447,19 @@ fn parse_gtf_stream_streaming<R: Read>(
             None => rest,
         };
 
-        let lidx_cid = if has_last_chrom && col0 == last_chrom_raw.as_slice() {
-            match last_chrom_cid {
+        let lidx_cid = if self.has_last_chrom && col0 == self.last_chrom_raw.as_slice() {
+            match self.last_chrom_cid {
                 Some(cid) => cid,
                 None => return Ok(true),
             }
         } else {
-            last_chrom_raw.clear();
-            last_chrom_raw.extend_from_slice(col0);
-            has_last_chrom = true;
+            self.last_chrom_raw.clear();
+            self.last_chrom_raw.extend_from_slice(col0);
+            self.has_last_chrom = true;
             let col0_str = std::str::from_utf8(col0)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let cid = canon_to_lidx.get(&canonical_chrom(col0_str)).copied();
-            last_chrom_cid = cid;
+            let cid = self.canon_to_lidx.get(&canonical_chrom(col0_str)).copied();
+            self.last_chrom_cid = cid;
             match cid {
                 Some(cid) => cid,
                 None => return Ok(true),
@@ -1269,75 +1473,67 @@ fn parse_gtf_stream_streaming<R: Read>(
             return Ok(true);
         }
         let is_pos = col6 != b"-";
-        let Some(tx_id_bytes) = extract_gtf_attr_bytes(attrs, &finders.tx_id) else {
+        let Some(tx_id_bytes) = extract_gtf_attr_bytes(attrs, &self.finders.tx_id) else {
             return Ok(true);
         };
 
         let (tx_idx, is_new) =
-            if last_tx_cid == Some(lidx_cid) && tx_id_bytes == last_tx_id.as_slice() {
-                (last_tx_idx, false)
+            if self.last_tx_cid == Some(lidx_cid) && tx_id_bytes == self.last_tx_id.as_slice() {
+                (self.last_tx_idx, false)
             } else {
                 let gene_id_bytes =
-                    extract_gtf_attr_bytes(attrs, &finders.gene_id).unwrap_or(tx_id_bytes);
+                    extract_gtf_attr_bytes(attrs, &self.finders.gene_id).unwrap_or(tx_id_bytes);
                 let same_gene =
-                    cur_gene_cid == Some(lidx_cid) && gene_id_bytes == cur_gene_id.as_slice();
+                    self.cur_gene_cid == Some(lidx_cid) && gene_id_bytes == self.cur_gene_id.as_slice();
                 if !same_gene {
-                    if cur_gene_cid.is_some()
-                        && !flush_cur_gene(
-                            false,
-                            &mut cur_gene_cid,
-                            &mut cur_gene_id,
-                            &mut cur_gene_txs,
-                            &mut cur_gene_tx_index,
-                            &mut is_first_gene,
-                            &mut first_gene_hash,
-                            &mut seen_interior_genes,
-                            &mut boundary_txs,
-                            &mut built,
-                            &mut genomic_buf,
-                        )?
-                    {
+                    if self.cur_gene_cid.is_some() && !self.flush_cur_gene(false)? {
                         return Ok(false);
                     }
-                    cur_gene_cid = Some(lidx_cid);
-                    cur_gene_id.clear();
-                    cur_gene_id.extend_from_slice(gene_id_bytes);
-                    last_tx_cid = None;
+                    self.cur_gene_cid = Some(lidx_cid);
+                    self.cur_gene_id.clear();
+                    self.cur_gene_id.extend_from_slice(gene_id_bytes);
                 }
 
-                let existing_idx = if let Some(ref idx_map) = cur_gene_tx_index {
+                let existing_idx = if let Some(ref idx_map) = self.cur_gene_tx_index {
                     let h = hash_cid_bytes(lidx_cid, tx_id_bytes);
-                    idx_map.get(&cur_gene_txs, h, lidx_cid, tx_id_bytes)
+                    idx_map.get(&self.cur_gene_txs, h, lidx_cid, tx_id_bytes)
                 } else {
-                    cur_gene_txs
+                    self.cur_gene_txs
                         .iter()
                         .position(|t| t.lidx_cid == lidx_cid && t.tx_id.as_bytes() == tx_id_bytes)
                 };
 
                 if let Some(ei) = existing_idx {
-                    last_tx_cid = Some(lidx_cid);
-                    last_tx_id.clear();
-                    last_tx_id.extend_from_slice(tx_id_bytes);
-                    last_tx_idx = ei;
+                    self.last_tx_cid = Some(lidx_cid);
+                    self.last_tx_id.clear();
+                    self.last_tx_id.extend_from_slice(tx_id_bytes);
+                    self.last_tx_idx = ei;
                     (ei, false)
                 } else {
                     let tx_id_str = std::str::from_utf8(tx_id_bytes)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                    let gene_name_bytes =
-                        extract_gtf_attr_bytes(attrs, &finders.gene_name).unwrap_or(gene_id_bytes);
+                    let gene_name_bytes = extract_gtf_attr_bytes(attrs, &self.finders.gene_name)
+                        .unwrap_or(gene_id_bytes);
                     let gene_name_str = std::str::from_utf8(gene_name_bytes)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                    let bt_bytes = extract_gtf_attr_bytes(attrs, &finders.tx_type)
-                        .or_else(|| extract_gtf_attr_bytes(attrs, &finders.tx_biotype))
+                    if let Some(flt) = self.filter {
+                        if !self.cur_gene_fusion_hit
+                            && flt.matches_fusion_gene(lidx_cid, gene_name_str)
+                        {
+                            self.cur_gene_fusion_hit = true;
+                        }
+                    }
+                    let bt_bytes = extract_gtf_attr_bytes(attrs, &self.finders.tx_type)
+                        .or_else(|| extract_gtf_attr_bytes(attrs, &self.finders.tx_biotype))
                         .unwrap_or(b"");
                     let biotype_rank = match bt_bytes {
                         b"protein_coding" => 0,
                         b"nonsense_mediated_decay" | b"non_stop_decay" => 2,
                         _ => 1,
                     };
-                    let tag_rank = tag_priority_bytes(attrs, &finders.tag);
-                    let new_idx = cur_gene_txs.len();
-                    cur_gene_txs.push(RawTxAccum {
+                    let tag_rank = tag_priority_bytes(attrs, &self.finders.tag);
+                    let new_idx = self.cur_gene_txs.len();
+                    self.cur_gene_txs.push(RawTxAccum {
                         lidx_cid,
                         gene_id: String::new(),
                         gene_name: gene_name_str.to_owned(),
@@ -1349,31 +1545,39 @@ fn parse_gtf_stream_streaming<R: Read>(
                         cds: Vec::new(),
                         stops: Vec::new(),
                     });
-                    if let Some(ref mut idx_map) = cur_gene_tx_index {
+                    if let Some(ref mut idx_map) = self.cur_gene_tx_index {
                         idx_map.insert(hash_cid_bytes(lidx_cid, tx_id_bytes), new_idx);
-                    } else if cur_gene_txs.len() > 16 {
-                        let mut idx_map = TxIndex::with_capacity(cur_gene_txs.len() * 2);
-                        for (i, t) in cur_gene_txs.iter().enumerate() {
+                    } else if self.cur_gene_txs.len() > 16 {
+                        let mut idx_map = TxIndex::with_capacity(self.cur_gene_txs.len() * 2);
+                        for (i, t) in self.cur_gene_txs.iter().enumerate() {
                             idx_map.insert(hash_cid_bytes(t.lidx_cid, t.tx_id.as_bytes()), i);
                         }
-                        cur_gene_tx_index = Some(idx_map);
+                        self.cur_gene_tx_index = Some(idx_map);
                     }
-                    last_tx_cid = Some(lidx_cid);
-                    last_tx_id.clear();
-                    last_tx_id.extend_from_slice(tx_id_bytes);
-                    last_tx_idx = new_idx;
+                    self.last_tx_cid = Some(lidx_cid);
+                    self.last_tx_id.clear();
+                    self.last_tx_id.extend_from_slice(tx_id_bytes);
+                    self.last_tx_idx = new_idx;
                     (new_idx, true)
                 }
             };
 
-        let entry = &mut cur_gene_txs[tx_idx];
+        let entry = &mut self.cur_gene_txs[tx_idx];
         if !is_new && entry.tag_rank > 0 {
-            entry.tag_rank =
-                update_tag_rank(attrs, entry.tag_rank, &finders.tag, &finders.mane);
+            entry.tag_rank = update_tag_rank(
+                attrs,
+                entry.tag_rank,
+                &self.finders.tag,
+                &self.finders.mane,
+            );
         }
 
         match feat {
-            GtfFeat::Exon => entry.exons.push((start, end)),
+            GtfFeat::Exon => {
+                self.cur_gene_min_start = self.cur_gene_min_start.min(start);
+                self.cur_gene_max_end = self.cur_gene_max_end.max(end);
+                entry.exons.push((start, end));
+            }
             GtfFeat::Cds => {
                 let phase = parse_phase_bytes(col7);
                 entry.cds.push((start, end, phase));
@@ -1381,7 +1585,51 @@ fn parse_gtf_stream_streaming<R: Read>(
             GtfFeat::StopCodon => entry.stops.push((start, end)),
         }
         Ok(true)
-    };
+    }
+
+    fn process_slab(&mut self, data: &[u8]) -> Result<bool> {
+        let mut start = 0usize;
+        for nl in memchr::memchr_iter(b'\n', data) {
+            if !self.process_line(&data[start..nl])? {
+                return Ok(false);
+            }
+            start = nl + 1;
+        }
+        if start < data.len() && !self.process_line(&data[start..])? {
+            return Ok(false);
+        }
+        if self.cur_gene_cid.is_some() && !self.flush_cur_gene(true)? {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn into_output(self) -> StreamingChunkOut {
+        let interior_gene_hashes: Vec<u64> = self.seen_interior_genes.into_iter().collect();
+        StreamingChunkOut {
+            built: self.built,
+            boundary_txs: self.boundary_txs,
+            interior_gene_hashes,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_gtf_stream_streaming<R: Read>(
+    mut rdr: R,
+    strip_bom: bool,
+    has_leading_boundary: bool,
+    has_trailing_boundary: bool,
+    canon_to_lidx: &FxHashMap<String, u32>,
+    finders: &GtfFinders,
+    idx: &MmapIndex,
+    filter: Option<&OrfLocusFilter>,
+) -> Result<ChunkParseOutcome> {
+    let mut parser = StreamingGeneParser::new(canon_to_lidx, finders, idx, filter);
+    parser.begin_slab(strip_bom, has_leading_boundary, has_trailing_boundary);
+
+    let mut buf = vec![0u8; GTF_READ_BUF_LEN];
+    let mut valid = 0usize;
 
     loop {
         if valid == buf.len() {
@@ -1393,7 +1641,7 @@ fn parse_gtf_stream_streaming<R: Read>(
             Err(e) => return Err(e.into()),
         };
         if n == 0 {
-            if valid > 0 && !process_line(&buf[..valid])? {
+            if valid > 0 && !parser.process_line(&buf[..valid])? {
                 return Ok(ChunkParseOutcome::NonContiguous);
             }
             break;
@@ -1402,7 +1650,7 @@ fn parse_gtf_stream_streaming<R: Read>(
         if let Some(last_nl) = memchr::memrchr(b'\n', &buf[..valid]) {
             let mut start = 0usize;
             for nl in memchr::memchr_iter(b'\n', &buf[..=last_nl]) {
-                if !process_line(&buf[start..nl])? {
+                if !parser.process_line(&buf[start..nl])? {
                     return Ok(ChunkParseOutcome::NonContiguous);
                 }
                 start = nl + 1;
@@ -1415,36 +1663,285 @@ fn parse_gtf_stream_streaming<R: Read>(
         }
     }
 
-    if cur_gene_cid.is_some()
-        && !flush_cur_gene(
-            true,
-            &mut cur_gene_cid,
-            &mut cur_gene_id,
-            &mut cur_gene_txs,
-            &mut cur_gene_tx_index,
-            &mut is_first_gene,
-            &mut first_gene_hash,
-            &mut seen_interior_genes,
-            &mut boundary_txs,
-            &mut built,
-            &mut genomic_buf,
-        )?
-    {
+    if parser.cur_gene_cid.is_some() && !parser.flush_cur_gene(true)? {
         return Ok(ChunkParseOutcome::NonContiguous);
     }
 
-    let interior_gene_hashes: Vec<u64> = seen_interior_genes.into_iter().collect();
-    Ok(ChunkParseOutcome::Streaming(StreamingChunkOut {
-        built,
-        boundary_txs,
-        interior_gene_hashes,
-    }))
+    Ok(ChunkParseOutcome::Streaming(parser.into_output()))
+}
+
+fn parse_gtf_gz_pipelined_streaming<R: Read + Send>(
+    mut gz: R,
+    file_len: u64,
+    canon_to_lidx: &FxHashMap<String, u32>,
+    finders: &GtfFinders,
+    idx: &MmapIndex,
+    n_threads: usize,
+    filter: Option<&OrfLocusFilter>,
+) -> Result<Vec<ChunkParseOutcome>> {
+    let n_workers = (n_threads - 1).clamp(1, GTF_GZ_MAX_WORKERS);
+    let est_uncompressed = file_len.saturating_mul(32);
+    let target_slabs = (n_workers as u64).saturating_mul(8).max(1);
+    let slab_bytes = ((est_uncompressed / target_slabs) as usize)
+        .clamp(GTF_GZ_SLAB_MIN_BYTES, GTF_GZ_SLAB_MAX_BYTES);
+    let pool_slabs = n_workers + 2;
+
+    let (work_tx, work_rx) = mpsc::sync_channel::<(usize, usize, bool, Vec<u8>)>(pool_slabs);
+    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(pool_slabs);
+    for _ in 0..pool_slabs {
+        let _ = free_tx.send(vec![0u8; slab_bytes]);
+    }
+
+    let work_rx = Mutex::new(work_rx);
+    let cancel = AtomicBool::new(false);
+    let worker_results: Vec<Mutex<Option<Result<ChunkParseOutcome>>>> =
+        (0..n_workers).map(|_| Mutex::new(None)).collect();
+    let mut producer_err: Option<LorisError> = None;
+
+    let work_rx_ref = &work_rx;
+    let cancel_ref = &cancel;
+    let worker_results_ref = &worker_results;
+    let producer_err_slot = Mutex::new(None::<LorisError>);
+    let producer_err_ref = &producer_err_slot;
+
+    rayon::scope(move |s| {
+        for res_slot in worker_results_ref {
+            let free_tx = free_tx.clone();
+            s.spawn(move |_| {
+                let mut parser = StreamingGeneParser::new(canon_to_lidx, finders, idx, filter);
+                let mut worker_err: Option<LorisError> = None;
+                let mut non_contig = false;
+
+                loop {
+                    let item = {
+                        let rx = work_rx_ref.lock().unwrap();
+                        rx.recv()
+                    };
+                    let Ok((slab_idx, valid_len, is_last, slab)) = item else {
+                        break;
+                    };
+                    if cancel_ref.load(Ordering::Relaxed) || worker_err.is_some() || non_contig {
+                        let _ = free_tx.send(slab);
+                        continue;
+                    }
+                    parser.begin_slab(slab_idx == 0, slab_idx > 0, !is_last);
+                    match parser.process_slab(&slab[..valid_len]) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            non_contig = true;
+                            cancel_ref.store(true, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            worker_err = Some(e);
+                            cancel_ref.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    let _ = free_tx.send(slab);
+                }
+
+                let outcome = if let Some(e) = worker_err {
+                    Err(e)
+                } else if non_contig {
+                    Ok(ChunkParseOutcome::NonContiguous)
+                } else {
+                    Ok(ChunkParseOutcome::Streaming(parser.into_output()))
+                };
+                *res_slot.lock().unwrap() = Some(outcome);
+            });
+        }
+        drop(free_tx);
+
+        let mut carry: Vec<u8> = Vec::with_capacity(8192);
+        let mut slab_idx = 0usize;
+        let mut read_err: Option<LorisError> = None;
+
+        'produce: loop {
+            if cancel_ref.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(mut slab) = free_rx.recv() else {
+                break;
+            };
+            let min_len = carry.len().max(slab_bytes);
+            if slab.len() < min_len {
+                slab.resize(min_len, 0);
+            }
+            let mut valid = carry.len();
+            if valid > 0 {
+                slab[..valid].copy_from_slice(&carry);
+                carry.clear();
+            }
+            let target = slab_bytes.max(valid);
+            let mut eof = false;
+            while valid < target {
+                match gz.read(&mut slab[valid..target]) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => valid += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        read_err = Some(e.into());
+                        cancel_ref.store(true, Ordering::Relaxed);
+                        break 'produce;
+                    }
+                }
+            }
+            if valid == 0 {
+                break;
+            }
+            if eof {
+                let _ = work_tx.send((slab_idx, valid, true, slab));
+                break;
+            }
+            if let Some(last_nl) = memchr::memrchr(b'\n', &slab[..valid]) {
+                let rem_start = last_nl + 1;
+                if rem_start < valid {
+                    carry.extend_from_slice(&slab[rem_start..valid]);
+                }
+                if work_tx.send((slab_idx, rem_start, false, slab)).is_err() {
+                    break;
+                }
+                slab_idx += 1;
+            } else {
+                // Single line longer than `slab_bytes`: grow until newline or EOF.
+                loop {
+                    let old_len = slab.len();
+                    slab.resize(old_len * 2, 0);
+                    let n = match gz.read(&mut slab[valid..]) {
+                        Ok(0) => {
+                            let _ = work_tx.send((slab_idx, valid, true, slab));
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            read_err = Some(e.into());
+                            cancel_ref.store(true, Ordering::Relaxed);
+                            break 'produce;
+                        }
+                    };
+                    valid += n;
+                    if let Some(last_nl) = memchr::memrchr(b'\n', &slab[..valid]) {
+                        let rem_start = last_nl + 1;
+                        if rem_start < valid {
+                            carry.extend_from_slice(&slab[rem_start..valid]);
+                        }
+                        if work_tx.send((slab_idx, rem_start, false, slab)).is_err() {
+                            eof = true;
+                        }
+                        slab_idx += 1;
+                        break;
+                    }
+                }
+                if eof {
+                    break;
+                }
+            }
+        }
+        drop(work_tx);
+        *producer_err_ref.lock().unwrap() = read_err;
+    });
+
+    if let Some(e) = producer_err_slot.into_inner().unwrap() {
+        producer_err = Some(e);
+    }
+    if let Some(e) = producer_err {
+        return Err(e);
+    }
+
+    let mut outcomes = Vec::with_capacity(n_workers);
+    for slot in worker_results {
+        if let Some(res) = slot.into_inner().unwrap() {
+            outcomes.push(res?);
+        }
+    }
+    Ok(outcomes)
+}
+
+fn reduce_streaming_outcomes(
+    outcomes: Vec<ChunkParseOutcome>,
+    by_lidx_chrom: &mut [Vec<CanonicalTx>],
+    num_coding: &mut usize,
+    num_total: &mut usize,
+    idx: &MmapIndex,
+    n_threads: usize,
+    filter: Option<&OrfLocusFilter>,
+) -> Option<Vec<(u32, CanonicalTx, bool)>> {
+    if outcomes
+        .iter()
+        .any(|o| matches!(o, ChunkParseOutcome::NonContiguous))
+    {
+        return None;
+    }
+
+    let mut chunks: Vec<StreamingChunkOut> = outcomes
+        .into_iter()
+        .map(|o| match o {
+            ChunkParseOutcome::Streaming(c) => c,
+            ChunkParseOutcome::NonContiguous => unreachable!(),
+        })
+        .collect();
+
+    let total_interior: usize = chunks.iter().map(|c| c.interior_gene_hashes.len()).sum();
+    let mut all_interior: FxHashSet<u64> =
+        FxHashSet::with_capacity_and_hasher(total_interior, Default::default());
+    let mut contig_ok = true;
+    'check_cross: for c in &mut chunks {
+        for gh in c.interior_gene_hashes.drain(..) {
+            if !all_interior.insert(gh) {
+                contig_ok = false;
+                break 'check_cross;
+            }
+        }
+    }
+    if contig_ok {
+        'check_bounds: for c in &chunks {
+            for tx in &c.boundary_txs {
+                let gh = hash_cid_bytes(tx.lidx_cid, tx.gene_id.as_bytes());
+                if all_interior.contains(&gh) {
+                    contig_ok = false;
+                    break 'check_bounds;
+                }
+            }
+        }
+    }
+    drop(all_interior);
+
+    if !contig_ok {
+        return None;
+    }
+
+    let mut boundary_chunks: Vec<Vec<RawTxAccum>> = Vec::with_capacity(chunks.len());
+    for c in &mut chunks {
+        for (lidx_cid, tx, is_coding) in c.built.drain(..) {
+            if is_coding {
+                *num_coding += 1;
+            }
+            by_lidx_chrom[lidx_cid as usize].push(tx);
+            *num_total += 1;
+        }
+        if !c.boundary_txs.is_empty() {
+            boundary_chunks.push(std::mem::take(&mut c.boundary_txs));
+        }
+    }
+    drop(chunks);
+    let merged_boundary = merge_gtf_chunks(boundary_chunks);
+    Some(select_canonical_from_unreduced(
+        merged_boundary,
+        idx,
+        n_threads,
+        filter,
+    ))
 }
 
 fn select_canonical_from_unreduced(
     mut txs: Vec<RawTxAccum>,
     idx: &MmapIndex,
     n_threads: usize,
+    filter: Option<&OrfLocusFilter>,
 ) -> Vec<(u32, CanonicalTx, bool)> {
     if n_threads > 1 && txs.len() >= n_threads * 4 {
         txs.par_iter_mut().for_each(|tx| {
@@ -1473,7 +1970,12 @@ fn select_canonical_from_unreduced(
     }
 
     let mut raw_canon: Vec<(RawTxAccum, u64, Vec<AltCodingTx>)> = Vec::with_capacity(by_gene.len());
-    for (_, mut gtxs) in by_gene {
+    for ((lidx_cid, _), mut gtxs) in by_gene {
+        if let Some(flt) = filter {
+            if !flt.gene_matches(lidx_cid, &gtxs) {
+                continue;
+            }
+        }
         if let Some(selected) = select_best_tx_for_gene(&mut gtxs) {
             raw_canon.push(selected);
         }
@@ -1505,6 +2007,7 @@ fn parse_gtf_unreduced_from_path(
     canon_to_lidx: &FxHashMap<String, u32>,
     finders: &GtfFinders,
     n_threads: usize,
+    filter: Option<&OrfLocusFilter>,
 ) -> Result<Vec<(u32, CanonicalTx, bool)>> {
     let mut f = File::open(gtf_path).map_err(|source| LorisError::IoPath {
         path: gtf_path.to_path_buf(),
@@ -1556,23 +2059,61 @@ fn parse_gtf_unreduced_from_path(
     } else {
         let chained = Cursor::new(magic).take(magic_n as u64).chain(f);
         if is_gz {
-            let gz = MultiGzDecoder::new(BufReader::with_capacity(GTF_READ_BUF_LEN, chained));
+            let gz = MultiGzDecoder::new(BufReader::with_capacity(GTF_GZ_READ_BUF_LEN, chained));
             parse_gtf_stream(gz, true, canon_to_lidx, finders)?
         } else {
             parse_gtf_stream(chained, true, canon_to_lidx, finders)?
         }
     };
 
-    Ok(select_canonical_from_unreduced(txs, idx, n_threads))
+    Ok(select_canonical_from_unreduced(txs, idx, n_threads, filter))
 }
 
 impl OrfAnnotator {
     /// Build an `OrfAnnotator` from a GTF2.2 file and an already-opened `.lidx v2` index
     /// (zero genome FASTA required!).
     pub fn from_gtf(gtf_path: &Path, idx: &MmapIndex) -> Result<Self> {
+        Self::from_gtf_impl(gtf_path, idx, None)
+    }
+
+    /// Build a candidate-filtered `OrfAnnotator` retaining only genes overlapping staged
+    /// variant loci (±20 bp) or matching split-read fusion partner genes.
+    #[doc(hidden)]
+    pub fn from_gtf_for_loci(
+        gtf_path: &Path,
+        idx: &MmapIndex,
+        staged_variants: &StagedVariantCandidates,
+        staged_fusions: &StagedFusionCandidates,
+    ) -> Result<Self> {
+        let filter = OrfLocusFilter::from_staged(idx.chroms().len(), staged_variants, staged_fusions);
+        Self::from_gtf_impl(gtf_path, idx, Some(&filter))
+    }
+
+    fn from_gtf_impl(
+        gtf_path: &Path,
+        idx: &MmapIndex,
+        filter: Option<&OrfLocusFilter>,
+    ) -> Result<Self> {
         let n_chroms = idx.chroms().len();
+        let mut f = File::open(gtf_path).map_err(|source| LorisError::IoPath {
+            path: gtf_path.to_path_buf(),
+            source,
+        })?;
+
+        if filter.is_some_and(OrfLocusFilter::is_empty) {
+            return Ok(Self {
+                by_lidx_chrom: vec![Vec::new(); n_chroms],
+                prefix_max_end: vec![Vec::new(); n_chroms],
+                num_coding_txs: 0,
+                num_total_txs: 0,
+            });
+        }
+
         let mut canon_to_lidx: FxHashMap<String, u32> = FxHashMap::default();
         for (cid, c) in idx.chroms().iter().enumerate() {
+            if filter.is_some_and(|flt| !flt.is_chrom_active(cid)) {
+                continue;
+            }
             let canon = canonical_chrom(idx.get_str(c.name));
             canon_to_lidx.insert(canon, cid as u32);
         }
@@ -1580,10 +2121,6 @@ impl OrfAnnotator {
         let finders = GtfFinders::new();
         let n_threads = rayon::current_num_threads();
 
-        let mut f = File::open(gtf_path).map_err(|source| LorisError::IoPath {
-            path: gtf_path.to_path_buf(),
-            source,
-        })?;
         let (magic, magic_n) = read_magic_bytes(&mut f)?;
         let is_gz = magic_n == 2 && magic == [0x1F, 0x8B];
         let file_len_opt = f.metadata().ok().filter(|m| m.is_file()).map(|m| m.len());
@@ -1595,156 +2132,135 @@ impl OrfAnnotator {
         let streaming_built: Option<Vec<(u32, CanonicalTx, bool)>> = if let Some(file_len) =
             file_len_opt
         {
-            let parallel_ranges = if !is_gz && n_threads > 1 {
-                if file_len >= (GTF_READ_BUF_LEN as u64) * 2 && f.seek(SeekFrom::Start(0)).is_ok() {
-                    let n_chunks =
-                        (n_threads * 2).min((file_len / GTF_READ_BUF_LEN as u64) as usize);
-                    let ranges = compute_gtf_byte_ranges(&mut f, file_len, n_chunks)?;
-                    if ranges.len() > 1 {
-                        Some(ranges)
+            if is_gz
+                && n_threads > 1
+                && file_len >= GTF_GZ_PIPELINE_MIN_BYTES
+                && rayon::current_thread_index().is_none()
+            {
+                let chained = Cursor::new(magic).take(magic_n as u64).chain(f);
+                let gz =
+                    MultiGzDecoder::new(BufReader::with_capacity(GTF_GZ_READ_BUF_LEN, chained));
+                let outcomes = parse_gtf_gz_pipelined_streaming(
+                    gz,
+                    file_len,
+                    &canon_to_lidx,
+                    &finders,
+                    idx,
+                    n_threads,
+                    filter,
+                )?;
+                reduce_streaming_outcomes(
+                    outcomes,
+                    &mut by_lidx_chrom,
+                    &mut num_coding,
+                    &mut num_total,
+                    idx,
+                    n_threads,
+                    filter,
+                )
+            } else {
+                let parallel_ranges = if !is_gz && n_threads > 1 {
+                    if file_len >= (GTF_READ_BUF_LEN as u64) * 2
+                        && f.seek(SeekFrom::Start(0)).is_ok()
+                    {
+                        let n_chunks =
+                            (n_threads * 2).min((file_len / GTF_READ_BUF_LEN as u64) as usize);
+                        let ranges = compute_gtf_byte_ranges(&mut f, file_len, n_chunks)?;
+                        if ranges.len() > 1 {
+                            Some(ranges)
+                        } else {
+                            f.seek(SeekFrom::Start(magic_n as u64))?;
+                            None
+                        }
                     } else {
-                        f.seek(SeekFrom::Start(magic_n as u64))?;
                         None
                     }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
-            if let Some(ranges) = parallel_ranges {
-                drop(f);
-                let outcomes: Vec<ChunkParseOutcome> = ranges
-                    .into_par_iter()
-                    .map(|(range_start, range_end)| -> Result<ChunkParseOutcome> {
-                        let mut worker_file =
-                            File::open(gtf_path).map_err(|source| LorisError::IoPath {
-                                path: gtf_path.to_path_buf(),
-                                source,
-                            })?;
-                        if range_start > 0 {
-                            worker_file.seek(SeekFrom::Start(range_start))?;
-                        }
-                        let rdr = worker_file.take(range_end - range_start);
+                if let Some(ranges) = parallel_ranges {
+                    drop(f);
+                    let outcomes: Vec<ChunkParseOutcome> = ranges
+                        .into_par_iter()
+                        .map(|(range_start, range_end)| -> Result<ChunkParseOutcome> {
+                            let mut worker_file =
+                                File::open(gtf_path).map_err(|source| LorisError::IoPath {
+                                    path: gtf_path.to_path_buf(),
+                                    source,
+                                })?;
+                            if range_start > 0 {
+                                worker_file.seek(SeekFrom::Start(range_start))?;
+                            }
+                            let rdr = worker_file.take(range_end - range_start);
+                            parse_gtf_stream_streaming(
+                                rdr,
+                                range_start == 0,
+                                range_start > 0,
+                                range_end < file_len,
+                                &canon_to_lidx,
+                                &finders,
+                                idx,
+                                filter,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
+                    reduce_streaming_outcomes(
+                        outcomes,
+                        &mut by_lidx_chrom,
+                        &mut num_coding,
+                        &mut num_total,
+                        idx,
+                        n_threads,
+                        filter,
+                    )
+                } else {
+                    let chained = Cursor::new(magic).take(magic_n as u64).chain(f);
+                    let outcome = if is_gz {
+                        let gz = MultiGzDecoder::new(BufReader::with_capacity(
+                            GTF_GZ_READ_BUF_LEN,
+                            chained,
+                        ));
                         parse_gtf_stream_streaming(
-                            rdr,
-                            range_start == 0,
-                            range_start > 0,
-                            range_end < file_len,
+                            gz,
+                            true,
+                            false,
+                            false,
                             &canon_to_lidx,
                             &finders,
                             idx,
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                if outcomes
-                    .iter()
-                    .any(|o| matches!(o, ChunkParseOutcome::NonContiguous))
-                {
-                    None
-                } else {
-                    let mut chunks: Vec<StreamingChunkOut> = outcomes
-                        .into_iter()
-                        .map(|o| match o {
-                            ChunkParseOutcome::Streaming(c) => c,
-                            ChunkParseOutcome::NonContiguous => unreachable!(),
-                        })
-                        .collect();
-
-                    let total_interior: usize =
-                        chunks.iter().map(|c| c.interior_gene_hashes.len()).sum();
-                    let mut all_interior: FxHashSet<u64> =
-                        FxHashSet::with_capacity_and_hasher(total_interior, Default::default());
-                    let mut contig_ok = true;
-                    'check_cross: for c in &mut chunks {
-                        for gh in c.interior_gene_hashes.drain(..) {
-                            if !all_interior.insert(gh) {
-                                contig_ok = false;
-                                break 'check_cross;
-                            }
-                        }
-                    }
-                    if contig_ok {
-                        'check_bounds: for c in &chunks {
-                            for tx in &c.boundary_txs {
-                                let gh = hash_cid_bytes(tx.lidx_cid, tx.gene_id.as_bytes());
-                                if all_interior.contains(&gh) {
-                                    contig_ok = false;
-                                    break 'check_bounds;
-                                }
-                            }
-                        }
-                    }
-                    drop(all_interior);
-
-                    if !contig_ok {
-                        None
+                            filter,
+                        )?
                     } else {
-                        let mut boundary_chunks: Vec<Vec<RawTxAccum>> =
-                            Vec::with_capacity(chunks.len());
-                        for c in &mut chunks {
-                            for (lidx_cid, tx, is_coding) in c.built.drain(..) {
-                                if is_coding {
-                                    num_coding += 1;
-                                }
-                                by_lidx_chrom[lidx_cid as usize].push(tx);
-                                num_total += 1;
-                            }
-                            if !c.boundary_txs.is_empty() {
-                                boundary_chunks.push(std::mem::take(&mut c.boundary_txs));
-                            }
-                        }
-                        drop(chunks);
-                        let merged_boundary = merge_gtf_chunks(boundary_chunks);
-                        Some(select_canonical_from_unreduced(
-                            merged_boundary,
+                        parse_gtf_stream_streaming(
+                            chained,
+                            true,
+                            false,
+                            false,
+                            &canon_to_lidx,
+                            &finders,
                             idx,
-                            n_threads,
-                        ))
+                            filter,
+                        )?
+                    };
+                    match outcome {
+                        ChunkParseOutcome::Streaming(c) => Some(c.built),
+                        ChunkParseOutcome::NonContiguous => None,
                     }
-                }
-            } else {
-                let chained = Cursor::new(magic).take(magic_n as u64).chain(f);
-                let outcome = if is_gz {
-                    let gz =
-                        MultiGzDecoder::new(BufReader::with_capacity(GTF_READ_BUF_LEN, chained));
-                    parse_gtf_stream_streaming(
-                        gz,
-                        true,
-                        false,
-                        false,
-                        &canon_to_lidx,
-                        &finders,
-                        idx,
-                    )?
-                } else {
-                    parse_gtf_stream_streaming(
-                        chained,
-                        true,
-                        false,
-                        false,
-                        &canon_to_lidx,
-                        &finders,
-                        idx,
-                    )?
-                };
-                match outcome {
-                    ChunkParseOutcome::Streaming(c) => Some(c.built),
-                    ChunkParseOutcome::NonContiguous => None,
                 }
             }
         } else {
             // Non-regular file (e.g., FIFO/pipe): parse directly in a single pass without reopening.
             let chained = Cursor::new(magic).take(magic_n as u64).chain(f);
             let txs = if is_gz {
-                let gz = MultiGzDecoder::new(BufReader::with_capacity(GTF_READ_BUF_LEN, chained));
+                let gz =
+                    MultiGzDecoder::new(BufReader::with_capacity(GTF_GZ_READ_BUF_LEN, chained));
                 parse_gtf_stream(gz, true, &canon_to_lidx, &finders)?
             } else {
                 parse_gtf_stream(chained, true, &canon_to_lidx, &finders)?
             };
-            Some(select_canonical_from_unreduced(txs, idx, n_threads))
+            Some(select_canonical_from_unreduced(txs, idx, n_threads, filter))
         };
 
         let extra_built = match streaming_built {
@@ -1756,7 +2272,14 @@ impl OrfAnnotator {
                 }
                 num_coding = 0;
                 num_total = 0;
-                parse_gtf_unreduced_from_path(gtf_path, idx, &canon_to_lidx, &finders, n_threads)?
+                parse_gtf_unreduced_from_path(
+                    gtf_path,
+                    idx,
+                    &canon_to_lidx,
+                    &finders,
+                    n_threads,
+                    filter,
+                )?
             }
         };
 

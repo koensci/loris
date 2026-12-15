@@ -322,6 +322,17 @@ pub struct StagedVariantCandidates {
     candidates: Vec<RawVariantCandidate>,
 }
 
+impl StagedVariantCandidates {
+    /// Invoke `f(chrom_id, pos_1based, ref_len)` for every staged candidate with non-empty REF/ALT.
+    pub(crate) fn for_each_orf_locus(&self, mut f: impl FnMut(u32, u32, u32)) {
+        for cand in &self.candidates {
+            if !cand.ref_seq.is_empty() && !cand.alt_seq.is_empty() {
+                f(cand.chrom_id, cand.pos, cand.ref_seq.len() as u32);
+            }
+        }
+    }
+}
+
 /// Extract raw SNV, indel, long-ITD, and splice-flank candidates from `ProfileResult` without
 /// requiring `OrfAnnotator` to be loaded yet. Pair with [`finalize_variant_candidates`].
 #[allow(clippy::too_many_arguments)]

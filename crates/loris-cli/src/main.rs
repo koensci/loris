@@ -1891,7 +1891,12 @@ fn run(cli: Cli) -> Result<()> {
             drop(ann_opt);
 
             let orf_opt = if let Some(ref gp) = gtf {
-                Some(OrfAnnotator::from_gtf(gp, &idx)?)
+                Some(OrfAnnotator::from_gtf_for_loci(
+                    gp,
+                    &idx,
+                    &staged.staged_variants,
+                    &staged.staged_fusions,
+                )?)
             } else {
                 None
             };
