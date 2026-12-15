@@ -375,12 +375,18 @@ pub fn compare_profiles<A: AlleleObsStore>(
 
     let identity_status = if shared_snps < 20 {
         "Insufficient_Shared_Sites"
-    } else if opp_hom_rate >= 0.05 || concordance < 0.85 {
+    } else if opp_hom_rate >= 0.05 {
         "SAMPLE_SWAP_MISMATCH"
     } else if concordance >= 0.95 && opp_hom_rate <= 0.015 {
         "Same_Donor_Confirmed"
-    } else {
+    } else if concordance >= 0.85 {
         "Same_Donor_Subline"
+    } else if opp_hom_rate <= 0.025 && concordance >= 0.50 {
+        // Severe somatic LOH / FFPE dropout converts AB -> AA/BB (lowering genotype concordance
+        // toward ~0.55-0.80) without generating AA vs BB opposite homozygotes.
+        "Same_Donor_High_LOH"
+    } else {
+        "SAMPLE_SWAP_MISMATCH"
     };
 
     let fp_cfg = FingerprintConfig::default();

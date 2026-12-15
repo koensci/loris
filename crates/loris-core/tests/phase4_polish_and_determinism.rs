@@ -1522,3 +1522,282 @@ fn phase4_short_read_75bp_se_split_fusion_and_microbial_rrna_breadth_guard() {
     assert_eq!(rep_real.mycoplasma_status, "Contaminated");
     assert_eq!(rep_real.top_mycoplasma_species, "Acholeplasma_laidlawii");
 }
+
+#[test]
+fn phase4_loh_proof_compare_identity_and_fusion_decoy_exon_span_starts() {
+    use loris_core::compare::{compare_profiles, CompareConfig};
+    use loris_core::fusion::{call_fusions, FusionAccum, FusionConfig, FusionSpanObs};
+    use loris_core::index_preset::{build_variant_index, variant_grade_index_config};
+    use loris_core::orf::OrfAnnotator;
+    use loris_core::pileup::UniqueStartTracker;
+
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1215);
+
+    // 1. Fusion: (a) spanning-only candidate with 12 pairs across 4 unique starts MUST pass
+    //    (previously dropped by `>= min_span_only_pairs - 1 = 7`), AND (b) split-junction reads
+    //    whose 5' exon has a processed-pseudogene genomic decoy (`node_has_decoy == true`, as on
+    //    EWSR1 exon 7) MUST still recover exon-boundary split reads!
+    let mut chr_a = rng.random_dna(5000);
+    let chr_b = rng.random_dna(5000);
+    // Inject a near-identical processed pseudogene decoy of EWSR1 exon 1 (chr_a[500..800]) into
+    // intergenic chr_a[3000..3300] so `decoy_mask.node_has_decoy` is TRUE on EWSR1 exon 1!
+    chr_a.copy_within(500..800, 3000);
+    for off in (15..300).step_by(35) {
+        chr_a[3000 + off] = match chr_a[3000 + off] {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+    }
+    let fa_str = format!(
+        ">chr22\n{}\n>chr11\n{}\n",
+        std::str::from_utf8(&chr_a).unwrap(),
+        std::str::from_utf8(&chr_b).unwrap(),
+    );
+    let gtf_str = "\
+chr22\tsim\texon\t501\t800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"EWSR1\";\n\
+chr22\tsim\tCDS\t501\t800\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"EWSR1\";\n\
+chr22\tsim\texon\t1201\t1500\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"EWSR1\";\n\
+chr22\tsim\tCDS\t1201\t1500\t.\t+\t0\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"EWSR1\";\n\
+chr11\tsim\texon\t501\t800\t.\t+\t.\tgene_id \"G2\"; transcript_id \"T2\"; gene_name \"FLI1\";\n\
+chr11\tsim\tCDS\t501\t800\t.\t+\t0\tgene_id \"G2\"; transcript_id \"T2\"; gene_name \"FLI1\";\n\
+chr11\tsim\texon\t1201\t1500\t.\t+\t.\tgene_id \"G2\"; transcript_id \"T2\"; gene_name \"FLI1\";\n\
+chr11\tsim\tCDS\t1201\t1500\t.\t+\t0\tgene_id \"G2\"; transcript_id \"T2\"; gene_name \"FLI1\";\n";
+    let fa_p = dir.path().join("ewsr1_decoy.fa");
+    let gtf_p = dir.path().join("ewsr1_decoy.gtf");
+    let lidx_p = dir.path().join("ewsr1_decoy.lidx");
+    std::fs::write(&fa_p, &fa_str).unwrap();
+    std::fs::write(&gtf_p, gtf_str).unwrap();
+    build_variant_index(&fa_p, &gtf_p, &lidx_p, &variant_grade_index_config()).unwrap();
+
+    let idx = MmapIndex::open(&lidx_p).unwrap();
+    let decoy_mask = DecoyNodeMask::build(&idx);
+    let orf = OrfAnnotator::from_gtf(&gtf_p, &idx).unwrap();
+    let ews_gid = (0..idx.genes().len())
+        .find(|&g| idx.get_str(idx.genes()[g].gene_name) == "EWSR1")
+        .unwrap() as u32;
+    let fli_gid = (0..idx.genes().len())
+        .find(|&g| idx.get_str(idx.genes()[g].gene_name) == "FLI1")
+        .unwrap() as u32;
+    assert!(
+        decoy_mask.node_has_decoy[idx.genes()[ews_gid as usize].node_offset as usize],
+        "test setup must mark EWSR1 exon 1 with a processed-pseudogene genomic decoy"
+    );
+
+    // (a) Spanning-only candidate with 12 pairs across exactly 4 unique start coordinates
+    let mut acc_span = FusionAccum::default();
+    let mut ust = UniqueStartTracker::default();
+    for h in [11u32, 22, 33, 44] {
+        ust.record(h);
+    }
+    acc_span.spanning.insert(
+        (ews_gid, fli_gid),
+        FusionSpanObs {
+            spanning_pairs: 12,
+            unique_starts: ust,
+            a_max_csg_off: 299,
+            b_min_csg_off: 300,
+        },
+    );
+    let span_calls = call_fusions(&idx, &acc_span, Some(&orf), &FusionConfig::default());
+    assert!(
+        span_calls.iter().any(|c| c.gene_5p == "EWSR1" && c.gene_3p == "FLI1" && c.is_pass()),
+        "spanning-only fusion with 12 pairs across 4 unique starts must PASS, got {span_calls:#?}"
+    );
+
+    // (b) Split-junction PE reads across decoy-flagged EWSR1 exon 1 :: FLI1 exon 2
+    let mut fusion_tx = Vec::new();
+    fusion_tx.extend_from_slice(&chr_a[500..800]);
+    fusion_tx.extend_from_slice(&chr_b[1200..1500]);
+    let mut r1 = Vec::new();
+    let mut r2 = Vec::new();
+    let q100 = vec![b'I'; 100];
+    for left_anchor in [32usize, 40, 48, 56, 64] {
+        let start = 300 - left_anchor;
+        r1.push((fusion_tx[start..start + 100].to_vec(), q100.clone()));
+        r2.push((revcomp(&fusion_tx[start + 140..start + 240]), q100.clone()));
+    }
+    let r1_p = dir.path().join("decoy_split_r1.fq");
+    let r2_p = dir.path().join("decoy_split_r2.fq");
+    write_fastq(&r1_p, &r1, "ds").unwrap();
+    write_fastq(&r2_p, &r2, "ds").unwrap();
+    let mut pcfg = ProfileConfig {
+        r1: r1_p,
+        r2: Some(r2_p),
+        ..ProfileConfig::default()
+    };
+    pcfg.align.strand_mode = StrandMode::ForwardFR;
+    let prof = run_single_pass_profile(&idx, &decoy_mask, &TrackedSiteIndex::empty(), &pcfg).unwrap();
+    let fcalls = call_fusions(&idx, &prof.fusions, Some(&orf), &FusionConfig::default());
+    let ef = fcalls
+        .iter()
+        .find(|f| f.gene_5p == "EWSR1" && f.gene_3p == "FLI1")
+        .unwrap_or_else(|| panic!("expected decoy-exon EWSR1::FLI1 split fusion, got {fcalls:#?}"));
+    assert!(ef.is_pass(), "expected PASS, got {ef:#?}");
+    assert!(ef.split_reads >= 3, "expected >=3 split reads across decoy-flagged exon, got {ef:#?}");
+    assert!(ef.exon_boundary && ef.reading_frame == "In_Frame");
+
+    // 2. Compare LOH-proof identity: 30 germline hets in control where case suffers massive LOH
+    //    (12/30 hets flip AB -> AA or BB => concordance = 0.60, opp_hom_rate = 0.0000!) MUST
+    //    classify as `Same_Donor_High_LOH`, whereas an unrelated swap (opp_hom >= 0.05) MUST
+    //    remain `SAMPLE_SWAP_MISMATCH`.
+    let chr_loh = rng.random_dna(9000);
+    let fa_loh = format!(">chr1\n{}\n", std::str::from_utf8(&chr_loh).unwrap());
+    let gtf_loh = "chr1\tsim\texon\t501\t8500\t.\t+\t.\tgene_id \"GL\"; transcript_id \"TL\"; gene_name \"LOHG\";\n";
+    let (idx_loh, _) = build_lidx(dir.path(), &fa_loh, gtf_loh);
+    let dm_loh = DecoyNodeMask::build(&idx_loh);
+    let base_seq = chr_loh[500..8500].to_vec();
+    let alt_of = |b: u8| match b {
+        b'A' => b'G',
+        b'C' => b'T',
+        b'G' => b'A',
+        _ => b'C',
+    };
+    // 30 evenly spaced polymorphic sites (offsets 200, 440, ..., 7160)
+    let sites: Vec<usize> = (0..30).map(|i| 200 + i * 240).collect();
+    let mut ctrl_hap1 = base_seq.clone();
+    let mut ctrl_hap2 = base_seq.clone();
+    let mut loh_hap1 = base_seq.clone();
+    let mut loh_hap2 = base_seq.clone();
+    let mut swap_hap1 = base_seq.clone();
+    let mut swap_hap2 = base_seq.clone();
+    for (i, &off) in sites.iter().enumerate() {
+        let ab = alt_of(base_seq[off]);
+        // Control: het (AB) at all 30 sites (0..24) and hom-alt (BB) at 25..29
+        if i < 25 {
+            ctrl_hap1[off] = ab;
+            if i < 12 {
+                // Severe LOH: 12 hets become hom-ref (AA) or hom-alt (BB) -> 0 opp_hom!
+                if i % 2 == 0 {
+                    loh_hap1[off] = ab;
+                    loh_hap2[off] = ab;
+                }
+            } else {
+                loh_hap1[off] = ab;
+            }
+        } else {
+            ctrl_hap1[off] = ab;
+            ctrl_hap2[off] = ab;
+            loh_hap1[off] = ab;
+            loh_hap2[off] = ab;
+            // Unrelated donor swap: opposite homozygotes (AA where control is BB, and BB where swap flips)
+        }
+        // Unrelated donor has opposite homozygotes at sites 25..29 (AA vs BB) plus sites 0..4 (BB vs AB)
+        if i < 5 {
+            swap_hap1[off] = ab;
+            swap_hap2[off] = ab;
+        }
+    }
+    let sim_hap_pe = |h1: &[u8], h2: &[u8], name: &str, seed: u64| {
+        let mut r = Rng64::new(seed);
+        let mut o1 = Vec::new();
+        let mut o2 = Vec::new();
+        let q = vec![b'I'; 100];
+        let max_s = h1.len() - 250;
+        for h in [h1, h2] {
+            for _ in 0..1600 {
+                let s = (r.next_u64() as usize) % max_s;
+                o1.push((h[s..s + 100].to_vec(), q.clone()));
+                o2.push((revcomp(&h[s + 120..s + 220]), q.clone()));
+            }
+        }
+        let p1 = dir.path().join(format!("{name}_1.fq"));
+        let p2 = dir.path().join(format!("{name}_2.fq"));
+        write_fastq(&p1, &o1, name).unwrap();
+        write_fastq(&p2, &o2, name).unwrap();
+        let mut pc = ProfileConfig {
+            r1: p1,
+            r2: Some(p2),
+            ..ProfileConfig::default()
+        };
+        pc.align.strand_mode = StrandMode::ForwardFR;
+        run_single_pass_profile(&idx_loh, &dm_loh, &TrackedSiteIndex::empty(), &pc).unwrap()
+    };
+    let p_ctrl = sim_hap_pe(&ctrl_hap1, &ctrl_hap2, "ctrl", 11);
+    let p_loh = sim_hap_pe(&loh_hap1, &loh_hap2, "loh", 22);
+    let p_swap = sim_hap_pe(&swap_hap1, &swap_hap2, "swap", 33);
+
+    let cmp_loh = compare_profiles(
+        &idx_loh,
+        "Tumor_LOH",
+        "Normal",
+        &p_loh,
+        &p_ctrl,
+        None,
+        None,
+        None,
+        None,
+        &CompareConfig::default(),
+    );
+    assert_eq!(
+        cmp_loh.qc.identity_status, "Same_Donor_High_LOH",
+        "severe LOH with 0 opp_hom must classify Same_Donor_High_LOH, got {:?}",
+        cmp_loh.qc
+    );
+
+    let cmp_swap = compare_profiles(
+        &idx_loh,
+        "WrongDonor",
+        "Normal",
+        &p_swap,
+        &p_ctrl,
+        None,
+        None,
+        None,
+        None,
+        &CompareConfig::default(),
+    );
+    assert_eq!(
+        cmp_swap.qc.identity_status, "SAMPLE_SWAP_MISMATCH",
+        "unrelated swap with >=5% opp_hom must remain SAMPLE_SWAP_MISMATCH, got {:?}",
+        cmp_swap.qc
+    );
+
+    // 3. Single overlapping PE chimeric molecule MUST deduplicate R1+R2 into 1 split fragment
+    //    with 1 unique start (never double-counted as 2s(2) PASS).
+    let c_a = rng.random_dna(4000);
+    let c_b = rng.random_dna(4000);
+    let gtf_dd = "\
+chr1\tsim\texon\t501\t1000\t.\t+\t.\tgene_id \"GA\"; transcript_id \"TA\"; gene_name \"GENEA\";\n\
+chr2\tsim\texon\t501\t1000\t.\t+\t.\tgene_id \"GB\"; transcript_id \"TB\"; gene_name \"GENEB\";\n";
+    let fa_dd = format!(
+        ">chr1\n{}\n>chr2\n{}\n",
+        std::str::from_utf8(&c_a).unwrap(),
+        std::str::from_utf8(&c_b).unwrap()
+    );
+    let (idx_dd, _) = build_lidx(dir.path(), &fa_dd, gtf_dd);
+    let dm_dd = DecoyNodeMask::build(&idx_dd);
+    // One single chimeric molecule joining GENEA exon1 end + GENEB exon1 start (offset 500)
+    let mut chim = Vec::new();
+    chim.extend_from_slice(&c_a[500..1000]);
+    chim.extend_from_slice(&c_b[500..1000]);
+    // Both R1 and R2 overlap the breakpoint at offset 500 with different cuts (cut=55 vs cut=45)
+    // and repeat 3x as PCR duplicates of the SAME molecule!
+    let mut r1_dd = Vec::new();
+    let mut r2_dd = Vec::new();
+    let q100 = vec![b'I'; 100];
+    for _ in 0..3 {
+        // R1: [445..545] (cut=55), R2 revcomp: [455..555] (cut=45) -> 1 fragment!
+        r1_dd.push((chim[445..545].to_vec(), q100.clone()));
+        r2_dd.push((revcomp(&chim[455..555]), q100.clone()));
+    }
+    let p1_dd = dir.path().join("dd_1.fq");
+    let p2_dd = dir.path().join("dd_2.fq");
+    write_fastq(&p1_dd, &r1_dd, "dd").unwrap();
+    write_fastq(&p2_dd, &r2_dd, "dd").unwrap();
+    let mut pc_dd = ProfileConfig {
+        r1: p1_dd,
+        r2: Some(p2_dd),
+        ..ProfileConfig::default()
+    };
+    pc_dd.align.strand_mode = StrandMode::ForwardFR;
+    let prof_dd = run_single_pass_profile(&idx_dd, &dm_dd, &TrackedSiteIndex::empty(), &pc_dd).unwrap();
+    let calls_dd = call_fusions(&idx_dd, &prof_dd.fusions, None, &FusionConfig::default());
+    // 3 identical PCR duplicates of 1 overlapping PE fragment must have at most 1 unique start -> 0 PASS calls!
+    assert!(
+        !calls_dd.iter().any(|c| c.is_pass()),
+        "single-molecule PCR-duplicated overlapping PE chimera must NOT pass as 2 unique starts, got {calls_dd:#?}"
+    );
+}

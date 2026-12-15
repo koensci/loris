@@ -517,7 +517,10 @@ fn ingest_clinvar(
         };
         let info = cols[7];
         let clnsig = parse_info_str(info, "CLNSIG").unwrap_or("");
-        if !clnsig.contains("Pathogenic") && !clnsig.contains("Likely_pathogenic") {
+        let onc = parse_info_str(info, "ONC").unwrap_or("");
+        let is_path = clnsig.contains("Pathogenic") || clnsig.contains("Likely_pathogenic");
+        let is_onc = onc.contains("Oncogenic") || onc.contains("Likely_oncogenic");
+        if !is_path && !is_onc {
             line.clear();
             continue;
         }
@@ -531,10 +534,21 @@ fn ingest_clinvar(
             line.clear();
             continue;
         }
-        let mut flags = HOTSPOT_FLAG_CLINVAR_PATH;
+        let mut flags = 0u32;
+        if is_path {
+            flags |= HOTSPOT_FLAG_CLINVAR_PATH;
+        }
+        if is_onc {
+            flags |= HOTSPOT_FLAG_CANCER_HOTSPOT;
+        }
         if ref_seq.len() != alt_seq.len() {
             flags |= HOTSPOT_FLAG_INDEL;
         }
+        let label = if is_onc && !is_path {
+            onc.to_owned()
+        } else {
+            clnsig.to_owned()
+        };
         let cid = chroms.get_or_insert(cols[0]);
         out.push(RawHotspot {
             chrom_id: cid,
@@ -542,7 +556,7 @@ fn ingest_clinvar(
             ref_seq,
             alt_seq,
             gene_name: gene,
-            label: clnsig.to_owned(),
+            label,
             flags,
         });
         line.clear();

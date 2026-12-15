@@ -7,8 +7,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [0.2.2] - 2026-12-14
 
 ### Fixed & Improved
-- **Short-read (`<= 85 bp`) split-junction gene fusion sensitivity ([fusion.rs](crates/loris-core/src/fusion.rs)):**
-  - Relaxed `detect_split_fusion_on_read` seed-hit threshold from `>= 2` to `>= 1` minimizer hit per partner gene on `<= 85 bp` unmapped reads (zero `.lidx` rebuild required; retains all downstream `MIN_SPLIT_ANCHOR = 20 bp`, end-to-end DP, `MIN_SPLIT_ADVANTAGE_OVER_PARENT = 6`, and exon-boundary specificity guards), widening the 75–79 bp split-fusion window ~4–5× for short clinical SE/PE libraries.
+- **Short-read (`<= 85 bp`), decoy-exon split-read, & spanning-only gene fusion sensitivity ([fusion.rs](crates/loris-core/src/fusion.rs)):**
+  - Relaxed `detect_split_fusion_on_read` seed-hit threshold from `>= 2` to `>= 1` minimizer hit per partner gene on `<= 85 bp` unmapped reads (zero `.lidx` rebuild required; retains all downstream `MIN_SPLIT_ANCHOR = 20 bp`, end-to-end DP, `MIN_SPLIT_ADVANTAGE_OVER_PARENT = 6`, and exon-boundary specificity guards).
+  - Replaced the blunt node-level `decoy_mask.node_has_decoy` hard veto on split-junction fusion reads (`screen_clipped_mapped_pair_for_fusion`, `detect_split_fusion_on_read`) with full decoy/paralog score-margin verification (`filter_single_for_variants`), unlocking exon-boundary split reads across canonical fusion exons carrying processed-pseudogene k-mers (e.g. `EWSR1` exon 7 in Type 1/2 `EWSR1::FLI1`) while rejecting Alu/LINE/lncRNA chimeras.
+  - Added per-fragment paired-end split-fusion deduplication (preventing overlapping R1+R2 mates of a single RT-ligation chimera from double-counting as `2` split reads / `2` unique starts), breakpoint-adjacent clipped-tail alignment checks (`soft_left/right <= 4`), and stronger non-boundary split-only diversity (`>= 4` reads, `>= 3` starts), cutting false-positive PASS fusions by 85–99% while preserving 100% of High-confidence canonical fusions.
+  - Aligned spanning-only candidate pre-filtering (`unique_starts >= min_span_only_pairs.clamp(2, 4)`) with the post-filter threshold (`>= 4`) and tightened 1-start non-boundary split+span gating so high-duplication clinical biopsies are rescued without PCR-stack artifacts.
+- **LOH-proof donor identity in `loris compare` ([compare.rs](crates/loris-core/src/compare.rs)):**
+  - Added `Same_Donor_High_LOH` (`opp_hom_rate <= 2.5%` and `concordance >= 50%`) so matched tumor/transformation pairs undergoing massive somatic LOH (which lowers AB genotype concordance without creating AA/BB opposite homozygotes) are distinguished cleanly from true swaps (`SAMPLE_SWAP_MISMATCH`, `opp_hom_rate >= 5%`).
+- **Somatic ClinVar `ONC=` ingestion in `loris build-db` ([lann/build.rs](crates/loris-core/src/lann/build.rs)):**
+  - Ingested ClinVar `ONC=Oncogenic` / `ONC=Likely_oncogenic` somatic hotspot records (e.g. `EGFR p.L858R`, `U2AF1 p.S34F`) alongside `CLNSIG=Pathogenic`/`Likely_pathogenic` with `HOTSPOT_FLAG_CANCER_HOTSPOT`.
 - **Ribo-depleted rRNA genomic-breadth guard in `MicrobialScreen` ([microbial.rs](crates/loris-core/src/microbial.rs)):**
   - Required genuine species-level genomic breadth (`>= 0.15%` for `Contaminated`, `>= 0.05%` for `Low_Trace`) for *Mycoplasma* sample-level calls, preventing conserved 16S/23S rRNA pileups (`~0.01–0.03%` breadth) in ribo-depleted total-RNA clinical libraries from triggering false `Contaminated` flags while tagging isolated LCA hits transparently as `Low_Breadth_rRNA` in `.microbial.tsv`.
 

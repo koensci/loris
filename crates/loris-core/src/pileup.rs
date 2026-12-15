@@ -24,8 +24,9 @@ use crate::cis_splice::{
 };
 use crate::error::{LorisError, Result};
 use crate::fusion::{
-    screen_clipped_mapped_read_for_fusion, screen_unmapped_pair_for_fusions,
-    screen_unmapped_single_for_fusions, FusionAccum, FusionSpanObs, FusionSplitKey, FusionSplitObs,
+    screen_clipped_mapped_pair_for_fusion, screen_clipped_mapped_read_for_fusion,
+    screen_unmapped_pair_for_fusions, screen_unmapped_single_for_fusions, FusionAccum,
+    FusionSpanObs, FusionSplitKey, FusionSplitObs,
 };
 use crate::indel::{
     alignment_needs_indel_realign, anchor_from_alignment, realign_oriented_read_for_indels,
@@ -4324,27 +4325,21 @@ pub(crate) fn process_paired_chunk_with_joint(
                     &mut ws.buf_b,
                 );
                 let (seq_5p, seq_3p) = if primary.r1_is_5p { (s1, s2) } else { (s2, s1) };
-                if primary.mate_5p.soft_left >= 20 || primary.mate_5p.soft_right >= 20 {
-                    screen_clipped_mapped_read_for_fusion(
+                if primary.mate_5p.soft_left >= 20
+                    || primary.mate_5p.soft_right >= 20
+                    || primary.mate_3p.soft_left >= 20
+                    || primary.mate_3p.soft_right >= 20
+                {
+                    screen_clipped_mapped_pair_for_fusion(
                         idx,
                         decoy_mask,
                         &primary.mate_5p,
                         seq_5p,
-                        align_cfg,
-                        &mut ws.scratch,
-                        &mut ws.buf_a,
-                        &mut ws.acc.fusions,
-                    );
-                }
-                if primary.mate_3p.soft_left >= 20 || primary.mate_3p.soft_right >= 20 {
-                    screen_clipped_mapped_read_for_fusion(
-                        idx,
-                        decoy_mask,
                         &primary.mate_3p,
                         seq_3p,
                         align_cfg,
                         &mut ws.scratch,
-                        &mut ws.buf_b,
+                        &mut ws.buf_a,
                         &mut ws.acc.fusions,
                     );
                 }

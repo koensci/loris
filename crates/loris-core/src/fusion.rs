@@ -296,12 +296,10 @@ fn is_paralog_family_pair(name_a: &str, name_b: &str) -> bool {
     false
 }
 
-/// Screen a mapped read carrying a large (`>= 20 bp`) soft-clip for a split-junction fusion
-/// whose clipped tail aligns cleanly into a second non-overlapping gene!
-/// Recovers canonical exon-boundary split reads (e.g. `EML4-ALK`) that `align_paired_reads`
-/// soft-clipped into one partner gene rather than marking `Unmapped`.
+/// Inspect a single mapped read carrying a large (`>= 20 bp`) soft-clip for a split-junction
+/// fusion whose clipped tail aligns cleanly into a second non-overlapping gene.
 #[allow(clippy::too_many_arguments)]
-pub fn screen_clipped_mapped_read_for_fusion(
+fn detect_clipped_mapped_read_fusion(
     idx: &MmapIndex,
     decoy_mask: &DecoyNodeMask,
     aln: &langur_core::align::ReadAlignment,
@@ -309,22 +307,21 @@ pub fn screen_clipped_mapped_read_for_fusion(
     cfg: &AlignConfig,
     scratch: &mut AlignScratch,
     orient_buf: &mut Vec<u8>,
-    acc: &mut FusionAccum,
-) {
+) -> Option<PendingSplitCandidate> {
     let rlen = raw_seq.len();
     let left_clip = aln.soft_left as usize;
     let right_clip = aln.soft_right as usize;
     if left_clip < MIN_SPLIT_ANCHOR && right_clip < MIN_SPLIT_ANCHOR {
-        return;
+        return None;
     }
     let read_end = rlen.saturating_sub(right_clip);
     let aligned_len = read_end.saturating_sub(left_clip);
     if aligned_len < MIN_SPLIT_ANCHOR {
-        return;
+        return None;
     }
     let primary_gid = aln.gene_id;
     if is_excluded_chrom_or_gene(idx, primary_gid) {
-        return;
+        return None;
     }
     orient_buf.clear();
     if aln.read_is_sense {
@@ -333,7 +330,7 @@ pub fn screen_clipped_mapped_read_for_fusion(
         append_revcomp_normalized(raw_seq, orient_buf);
     }
     if orient_buf.len() != rlen {
-        return;
+        return None;
     }
 
     // Align ONLY the clipped tail (>= 20 bp) to find the partner gene (fast, only triggers on large clips!)
@@ -343,36 +340,48 @@ pub fn screen_clipped_mapped_read_for_fusion(
         (false, &orient_buf[..left_clip])
     };
     if clip_slice.len() < MIN_SPLIT_ANCHOR {
-        return;
+        return None;
     }
 
     let mut se_cfg = cfg.clone();
     se_cfg.strand_mode = StrandMode::ForwardFR;
+    se_cfg.adapter_rescue = false;
     let min_clip_sc = ((clip_slice.len() as f32) * (cfg.match_score as f32) * 0.85).floor() as i32;
     let out = align_single_read(idx, clip_slice, &se_cfg, scratch);
-    let langur_core::align::SingleAlignOutcome::Mapped(alns) = out else {
-        return;
-    };
-    let Some(partner) = alns.first() else {
-        return;
+    let VariantFilterOutcome::Pass { primary: partner, .. } = filter_single_for_variants(
+        idx,
+        decoy_mask,
+        out,
+        clip_slice,
+        &se_cfg,
+        6,
+        6,
+        scratch,
+    ) else {
+        return None;
     };
     if partner.score < min_clip_sc || !partner.read_is_sense {
-        return;
+        return None;
     }
-    if let Some(second) = alns.get(1) {
-        if second.gene_id != partner.gene_id && partner.score - second.score < 6 {
-            return;
-        }
+    // Require partner alignment to abut the breakpoint (no large unaligned gap/adapter at junction)
+    // and retain >= MIN_SPLIT_ANCHOR aligned bases inside the clipped tail.
+    let partner_jnc_gap = if clip_is_right {
+        partner.soft_left as usize
+    } else {
+        partner.soft_right as usize
+    };
+    let partner_aligned_len = clip_slice
+        .len()
+        .saturating_sub(partner.soft_left as usize)
+        .saturating_sub(partner.soft_right as usize);
+    if partner_jnc_gap > 4 || partner_aligned_len < MIN_SPLIT_ANCHOR {
+        return None;
     }
     let partner_gid = partner.gene_id;
     if genes_overlap_or_same(idx, primary_gid, partner_gid)
         || is_excluded_chrom_or_gene(idx, partner_gid)
     {
-        return;
-    }
-    let pg = &idx.genes()[partner_gid as usize];
-    if decoy_mask.node_has_decoy[(pg.node_offset as usize) + (partner.first_node() as usize)] {
-        return;
+        return None;
     }
 
     // Order (5' partner = gene_a, 3' partner = gene_b) and refine exact cut coordinate!
@@ -390,32 +399,80 @@ pub fn screen_clipped_mapped_read_for_fusion(
         (partner_gid, primary_gid, a_end.saturating_sub(1), b_beg, left_clip)
     };
 
-    let Some((bp_a, _, _, dist_a_end)) = csg_off_to_genomic(idx, ga, a_csg_off_approx) else {
-        return;
-    };
-    let Some((bp_b, _, dist_b_start, _)) = csg_off_to_genomic(idx, gb, b_csg_off_approx) else {
-        return;
-    };
+    let (bp_a, _, _, dist_a_end) = csg_off_to_genomic(idx, ga, a_csg_off_approx)?;
+    let (bp_b, _, dist_b_start, _) = csg_off_to_genomic(idx, gb, b_csg_off_approx)?;
     let is_bnd = dist_a_end <= 4 && dist_b_start <= 4;
     let min_anchor = cut_approx.min(rlen - cut_approx) as u16;
     if (min_anchor as usize) < MIN_SPLIT_ANCHOR {
-        return;
+        return None;
     }
 
-    let key = FusionSplitKey {
-        gene_a: ga,
-        gene_b: gb,
-        bp_a,
-        bp_b,
+    Some(PendingSplitCandidate {
+        key: FusionSplitKey {
+            gene_a: ga,
+            gene_b: gb,
+            bp_a,
+            bp_b,
+        },
+        start_hash: ((cut_approx as u32) << 16) ^ (bp_a & 0xFFFF),
+        min_anchor,
+        is_exon_boundary: is_bnd,
+        a_csg_off: a_csg_off_approx,
+        b_csg_off: b_csg_off_approx,
+        cut: cut_approx,
+        is_sense: aln.read_is_sense,
+        need_decoy_a: false,
+        need_decoy_b: false,
+    })
+}
+
+/// Screen a single-end mapped read carrying a large (`>= 20 bp`) soft-clip for a split-junction fusion.
+#[allow(clippy::too_many_arguments)]
+pub fn screen_clipped_mapped_read_for_fusion(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    aln: &langur_core::align::ReadAlignment,
+    raw_seq: &[u8],
+    cfg: &AlignConfig,
+    scratch: &mut AlignScratch,
+    orient_buf: &mut Vec<u8>,
+    acc: &mut FusionAccum,
+) {
+    if let Some(cand) = detect_clipped_mapped_read_fusion(
+        idx, decoy_mask, aln, raw_seq, cfg, scratch, orient_buf,
+    ) {
+        record_pending_split(&cand, acc);
+    }
+}
+
+/// Screen a mapped paired-end fragment whose mates carry large (`>= 20 bp`) soft-clips,
+/// deduplicating overlapping R1+R2 mates so one chimeric cDNA molecule contributes at most
+/// 1 split fragment and 1 unique start (preventing 1-molecule RT-ligation chimeras from
+/// double-counting as `2s(2)`).
+#[allow(clippy::too_many_arguments)]
+pub fn screen_clipped_mapped_pair_for_fusion(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    mate_5p: &langur_core::align::ReadAlignment,
+    seq_5p: &[u8],
+    mate_3p: &langur_core::align::ReadAlignment,
+    seq_3p: &[u8],
+    cfg: &AlignConfig,
+    scratch: &mut AlignScratch,
+    orient_buf: &mut Vec<u8>,
+    acc: &mut FusionAccum,
+) {
+    let c5 = if mate_5p.soft_left >= 20 || mate_5p.soft_right >= 20 {
+        detect_clipped_mapped_read_fusion(idx, decoy_mask, mate_5p, seq_5p, cfg, scratch, orient_buf)
+    } else {
+        None
     };
-    let start_hash = ((cut_approx as u32) << 16) ^ (bp_a & 0xFFFF);
-    let entry = acc.splits.entry(key).or_default();
-    entry.split_reads = entry.split_reads.saturating_add(1);
-    entry.unique_starts.record(start_hash);
-    entry.max_min_anchor = entry.max_min_anchor.max(min_anchor);
-    entry.is_exon_boundary |= is_bnd;
-    entry.a_csg_off = a_csg_off_approx;
-    entry.b_csg_off = b_csg_off_approx;
+    let c3 = if mate_3p.soft_left >= 20 || mate_3p.soft_right >= 20 {
+        detect_clipped_mapped_read_fusion(idx, decoy_mask, mate_3p, seq_3p, cfg, scratch, orient_buf)
+    } else {
+        None
+    };
+    record_pair_split_candidates(c5, c3, acc);
 }
 
 /// Convert a 0-based `csg_off` inside `gene_id` to `(genomic_pos, node_idx, dist_to_node_start, dist_to_node_end)`.
@@ -438,7 +495,98 @@ fn csg_off_to_genomic(idx: &MmapIndex, gene_id: u32, csg_off: u32) -> Option<(u3
     Some((gpos, ni as u16, dist_start, dist_end))
 }
 
+#[derive(Clone, Copy)]
+struct PendingSplitCandidate {
+    key: FusionSplitKey,
+    start_hash: u32,
+    min_anchor: u16,
+    is_exon_boundary: bool,
+    a_csg_off: u32,
+    b_csg_off: u32,
+    cut: usize,
+    is_sense: bool,
+    need_decoy_a: bool,
+    need_decoy_b: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_split_half_clears_decoys(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    half_sense_seq: &[u8],
+    expected_gid: u32,
+    cfg: &AlignConfig,
+    paralog_margin: i32,
+    decoy_margin: i32,
+    scratch: &mut AlignScratch,
+) -> bool {
+    let mut se_cfg = cfg.clone();
+    se_cfg.strand_mode = StrandMode::ForwardFR;
+    se_cfg.adapter_rescue = false;
+    let out = align_single_read(idx, half_sense_seq, &se_cfg, scratch);
+    matches!(
+        filter_single_for_variants(
+            idx,
+            decoy_mask,
+            out,
+            half_sense_seq,
+            &se_cfg,
+            paralog_margin,
+            decoy_margin,
+            scratch,
+        ),
+        VariantFilterOutcome::Pass { primary, .. }
+            if primary.gene_id == expected_gid && primary.read_is_sense
+    )
+}
+
+#[inline]
+fn record_pending_split(cand: &PendingSplitCandidate, acc: &mut FusionAccum) {
+    let entry = acc.splits.entry(cand.key).or_default();
+    entry.split_reads = entry.split_reads.saturating_add(1);
+    entry.unique_starts.record(cand.start_hash);
+    entry.max_min_anchor = entry.max_min_anchor.max(cand.min_anchor);
+    entry.is_exon_boundary |= cand.is_exon_boundary;
+    entry.a_csg_off = cand.a_csg_off;
+    entry.b_csg_off = cand.b_csg_off;
+}
+
+/// Deduplicate split candidates from the two mates of a single paired-end fragment.
+/// If both mates detect the same gene pair (overlapping mates spanning one chimeric molecule),
+/// record ONE fragment observation with a single deterministic start hash (`first.start_hash`)
+/// and the stronger anchor / exon-boundary evidence.
+#[inline]
+fn record_pair_split_candidates(
+    first: Option<PendingSplitCandidate>,
+    second: Option<PendingSplitCandidate>,
+    acc: &mut FusionAccum,
+) {
+    match (first, second) {
+        (Some(c1), Some(c2))
+            if (c1.key.gene_a == c2.key.gene_a && c1.key.gene_b == c2.key.gene_b)
+                || (c1.key.gene_a == c2.key.gene_b && c1.key.gene_b == c2.key.gene_a) =>
+        {
+            let mut merged = if (c2.is_exon_boundary, c2.min_anchor) > (c1.is_exon_boundary, c1.min_anchor) {
+                c2
+            } else {
+                c1
+            };
+            merged.min_anchor = merged.min_anchor.max(c1.min_anchor.max(c2.min_anchor));
+            merged.is_exon_boundary = c1.is_exon_boundary || c2.is_exon_boundary;
+            merged.start_hash = c1.start_hash;
+            record_pending_split(&merged, acc);
+        }
+        (Some(c1), Some(c2)) => {
+            record_pending_split(&c1, acc);
+            record_pending_split(&c2, acc);
+        }
+        (Some(c), None) | (None, Some(c)) => record_pending_split(&c, acc),
+        (None, None) => {}
+    }
+}
+
 /// Inspect one unmapped read's fresh `seed` candidates for a split inter-genic fusion junction.
+/// Pure function: returns `Some(PendingSplitCandidate)` when a split passes end-to-end DP.
 fn detect_split_fusion_on_read(
     idx: &MmapIndex,
     decoy_mask: &DecoyNodeMask,
@@ -446,11 +594,10 @@ fn detect_split_fusion_on_read(
     seed_workspace: &langur_core::align::seed::SeedScratch,
     raw_seq: &[u8],
     orient_buf: &mut Vec<u8>,
-    acc: &mut FusionAccum,
-) {
+) -> Option<PendingSplitCandidate> {
     let rlen = raw_seq.len();
     if rlen < 2 * MIN_SPLIT_ANCHOR || cands.len() < 2 {
-        return;
+        return None;
     }
 
     // Extract top <= 4 distinct-gene candidates with clean CsgNode anchors.
@@ -490,10 +637,6 @@ fn detect_split_fusion_on_read(
         let Some((nid, noff, rpos)) = anchor else {
             continue;
         };
-        let g = &idx.genes()[gid as usize];
-        if decoy_mask.node_has_decoy[(g.node_offset as usize) + (nid as usize)] {
-            continue;
-        }
         let nd = &idx.gene_nodes(gid)[nid as usize];
         top.push(AnchorCand {
             gene_id: gid,
@@ -507,7 +650,7 @@ fn detect_split_fusion_on_read(
         }
     }
     if top.len() < 2 {
-        return;
+        return None;
     }
 
     // Find best pair `(left, right)` on the SAME transcript strand with non-overlapping genes
@@ -533,9 +676,7 @@ fn detect_split_fusion_on_read(
             }
         }
     }
-    let Some((li, ri)) = best_pair else {
-        return;
-    };
+    let (li, ri) = best_pair?;
     let left = &top[li];
     let right = &top[ri];
 
@@ -546,7 +687,7 @@ fn detect_split_fusion_on_read(
         append_revcomp_normalized(raw_seq, orient_buf);
     }
     if orient_buf.len() != rlen {
-        return;
+        return None;
     }
 
     let seq_a = idx.gene_seq(left.gene_id);
@@ -639,12 +780,12 @@ fn detect_split_fusion_on_read(
     }
 
     if best_cut == 0 {
-        return;
+        return None;
     }
     // Critical paralog guard: split must beat BOTH parent genes end-to-end by >= MIN_SPLIT_ADVANTAGE_OVER_PARENT
     let best_single = full_a_matches.max(full_b_matches);
     if best_score < best_single + MIN_SPLIT_ADVANTAGE_OVER_PARENT {
-        return;
+        return None;
     }
     let min_anchor = best_cut.min(rlen - best_cut) as u16;
     let key = FusionSplitKey {
@@ -654,13 +795,22 @@ fn detect_split_fusion_on_read(
         bp_b: best_bp_b,
     };
     let start_hash = ((best_cut as u32) << 16) ^ ((left.node_id as u32) << 8) ^ (right.node_id as u32);
-    let entry = acc.splits.entry(key).or_default();
-    entry.split_reads = entry.split_reads.saturating_add(1);
-    entry.unique_starts.record(start_hash);
-    entry.max_min_anchor = entry.max_min_anchor.max(min_anchor);
-    entry.is_exon_boundary |= best_is_boundary;
-    entry.a_csg_off = best_csg_a;
-    entry.b_csg_off = best_csg_b;
+    let ga = &idx.genes()[left.gene_id as usize];
+    let gb = &idx.genes()[right.gene_id as usize];
+    let need_decoy_a = decoy_mask.node_has_decoy[(ga.node_offset as usize) + (left.node_id as usize)];
+    let need_decoy_b = decoy_mask.node_has_decoy[(gb.node_offset as usize) + (right.node_id as usize)];
+    Some(PendingSplitCandidate {
+        key,
+        start_hash,
+        min_anchor,
+        is_exon_boundary: best_is_boundary,
+        a_csg_off: best_csg_a,
+        b_csg_off: best_csg_b,
+        cut: best_cut,
+        is_sense: left.is_sense,
+        need_decoy_a,
+        need_decoy_b,
+    })
 }
 
 /// Screen an unmapped PE fragment `(s1, s2)` for BOTH split-junction reads and discordant
@@ -680,7 +830,7 @@ pub fn screen_unmapped_pair_for_fusions(
     acc: &mut FusionAccum,
 ) {
     // 1. Check split-junction fusion on R1 and R2 using already-computed seed workspaces (zero extra seeding!)
-    if scratch.seed.gene_candidates.len() >= 2 {
+    let pend_r1 = if scratch.seed.gene_candidates.len() >= 2 {
         detect_split_fusion_on_read(
             idx,
             decoy_mask,
@@ -688,10 +838,11 @@ pub fn screen_unmapped_pair_for_fusions(
             &scratch.seed,
             s1,
             orient_buf,
-            acc,
-        );
-    }
-    if scratch.seed_r2.gene_candidates.len() >= 2 {
+        )
+    } else {
+        None
+    };
+    let pend_r2 = if scratch.seed_r2.gene_candidates.len() >= 2 {
         detect_split_fusion_on_read(
             idx,
             decoy_mask,
@@ -699,22 +850,80 @@ pub fn screen_unmapped_pair_for_fusions(
             &scratch.seed_r2,
             s2,
             orient_buf,
-            acc,
-        );
-    }
+        )
+    } else {
+        None
+    };
 
-    // 2. Fast pre-filter for discordant inter-genic spanning mate pairs
-    let (Some(c1), Some(c2)) = (
+    // Snapshot spanning-pair pre-filter state BEFORE decoy verification mutates `scratch`!
+    let span_prefilter = match (
         scratch.seed.gene_candidates.first(),
         scratch.seed_r2.gene_candidates.first(),
-    ) else {
+    ) {
+        (Some(c1), Some(c2)) => Some((
+            c1.hit_count(),
+            c2.hit_count(),
+            c1.gene_id(),
+            c2.gene_id(),
+            c1.read_is_sense(),
+            c2.read_is_sense(),
+        )),
+        _ => None,
+    };
+
+    // Verify any rare decoy-flagged split candidate with full decoy-margin verification:
+    // rejects Alu/LINE/retrotransposon chimeras while keeping real pseudogene-adjacent fusion exons (e.g. EWSR1 ex7)!
+    let mut verify_opt = |pend_opt: Option<PendingSplitCandidate>, raw_seq: &[u8]| -> Option<PendingSplitCandidate> {
+        let cand = pend_opt?;
+        if !cand.need_decoy_a && !cand.need_decoy_b {
+            return Some(cand);
+        }
+        orient_buf.clear();
+        if cand.is_sense {
+            append_normalized(raw_seq, orient_buf);
+        } else {
+            append_revcomp_normalized(raw_seq, orient_buf);
+        }
+        if orient_buf.len() != raw_seq.len() {
+            return None;
+        }
+        let ok_a = !cand.need_decoy_a
+            || verify_split_half_clears_decoys(
+                idx,
+                decoy_mask,
+                &orient_buf[..cand.cut],
+                cand.key.gene_a,
+                cfg,
+                paralog_margin,
+                decoy_margin,
+                scratch,
+            );
+        let ok_b = ok_a
+            && (!cand.need_decoy_b
+                || verify_split_half_clears_decoys(
+                    idx,
+                    decoy_mask,
+                    &orient_buf[cand.cut..],
+                    cand.key.gene_b,
+                    cfg,
+                    paralog_margin,
+                    decoy_margin,
+                    scratch,
+                ));
+        if ok_b { Some(cand) } else { None }
+    };
+    let ok_r1 = verify_opt(pend_r1, s1);
+    let ok_r2 = verify_opt(pend_r2, s2);
+    // Deduplicate overlapping R1+R2 split hits on the same PE fragment!
+    record_pair_split_candidates(ok_r1, ok_r2, acc);
+
+    // 2. Fast pre-filter for discordant inter-genic spanning mate pairs
+    let Some((c1_hits, c2_hits, g1, g2, s1_sense, s2_sense)) = span_prefilter else {
         return;
     };
-    if c1.hit_count() < 3 || c2.hit_count() < 3 {
+    if c1_hits < 3 || c2_hits < 3 {
         return;
     }
-    let g1 = c1.gene_id();
-    let g2 = c2.gene_id();
     if genes_overlap_or_same(idx, g1, g2)
         || is_excluded_chrom_or_gene(idx, g1)
         || is_excluded_chrom_or_gene(idx, g2)
@@ -722,8 +931,6 @@ pub fn screen_unmapped_pair_for_fusions(
         return;
     }
     // Enforce expected strand opposition for inward-facing PE fusion transcripts before aligning!
-    let s1_sense = c1.read_is_sense();
-    let s2_sense = c2.read_is_sense();
     if s1_sense == s2_sense {
         return;
     }
@@ -747,8 +954,6 @@ pub fn screen_unmapped_pair_for_fusions(
     // Exact score-bound pruning: any alignment scoring below `min_sc - paralog_margin` can neither
     // pass `score >= min_sc` nor act as a blocking paralog for a valid primary, and `adapter_rescue`
     // only runs when normal alignment finds nothing >= `min_valid_score` (so it can never reach `min_sc`).
-    let c1_hits = c1.hit_count();
-    let c2_hits = c2.hit_count();
     let min_sc1 = ((s1.len() as f32) * (cfg.match_score as f32) * 0.80).floor() as i32;
     let min_sc2 = ((s2.len() as f32) * (cfg.match_score as f32) * 0.80).floor() as i32;
 
@@ -880,15 +1085,55 @@ pub fn screen_unmapped_single_for_fusions(
     acc: &mut FusionAccum,
 ) {
     if scratch.seed.gene_candidates.len() >= 2 {
-        detect_split_fusion_on_read(
+        if let Some(cand) = detect_split_fusion_on_read(
             idx,
             decoy_mask,
             &scratch.seed.gene_candidates,
             &scratch.seed,
             s,
             orient_buf,
-            acc,
-        );
+        ) {
+            if !cand.need_decoy_a && !cand.need_decoy_b {
+                record_pending_split(&cand, acc);
+                return;
+            }
+            orient_buf.clear();
+            if cand.is_sense {
+                append_normalized(s, orient_buf);
+            } else {
+                append_revcomp_normalized(s, orient_buf);
+            }
+            if orient_buf.len() == s.len() {
+                let se_cfg = AlignConfig::default();
+                let mut tmp_scratch = AlignScratch::new(&se_cfg);
+                let ok_a = !cand.need_decoy_a
+                    || verify_split_half_clears_decoys(
+                        idx,
+                        decoy_mask,
+                        &orient_buf[..cand.cut],
+                        cand.key.gene_a,
+                        &se_cfg,
+                        6,
+                        6,
+                        &mut tmp_scratch,
+                    );
+                let ok_b = ok_a
+                    && (!cand.need_decoy_b
+                        || verify_split_half_clears_decoys(
+                            idx,
+                            decoy_mask,
+                            &orient_buf[cand.cut..],
+                            cand.key.gene_b,
+                            &se_cfg,
+                            6,
+                            6,
+                            &mut tmp_scratch,
+                        ));
+                if ok_b {
+                    record_pending_split(&cand, acc);
+                }
+            }
+        }
     }
 }
 
@@ -968,11 +1213,12 @@ pub fn extract_fusion_candidates(
         }
     }
 
+    let min_span_only_starts = cfg.min_span_only_pairs.clamp(2, 4);
     let mut all_pairs: FxHashSet<(u32, u32)> = FxHashSet::default();
     all_pairs.extend(best_split_by_pair.keys().copied());
     for (&pair, sp) in &accum.spanning {
         if sp.spanning_pairs >= cfg.min_span_only_pairs
-            && sp.unique_starts.count() >= cfg.min_span_only_pairs.saturating_sub(1).max(2)
+            && sp.unique_starts.count() >= min_span_only_starts
         {
             all_pairs.insert(pair);
         }
@@ -1038,10 +1284,23 @@ pub fn extract_fusion_candidates(
         let span_pairs = span_opt.map(|s| s.spanning_pairs).unwrap_or(0);
         let span_starts = span_opt.map(|s| s.unique_starts.count()).unwrap_or(0);
 
-        // Require minimum support before considering a candidate at all
-        let meets_basic = (split_reads >= cfg.min_split_only_reads && split_starts >= cfg.min_split_only_starts)
-            || (split_reads >= 1 && span_pairs >= cfg.min_span_with_split && span_starts >= 2)
-            || (span_pairs >= cfg.min_span_only_pairs && span_starts >= 4);
+        // Require minimum support before considering a candidate at all.
+        // Exon-boundary split-only candidates keep `min_split_only_reads` (2) / `min_split_only_starts` (2)
+        // to preserve short-read SE sensitivity (e.g. 75 bp SE EWSR1::FLI1), while non-boundary
+        // split-only candidates without spanning pairs require stronger independent fragment diversity
+        // (`>= 4` reads, `>= 3` starts) to filter mid-exon RT template-switching/ligation chimeras.
+        let meets_split_only = if exon_boundary {
+            split_reads >= cfg.min_split_only_reads && split_starts >= cfg.min_split_only_starts
+        } else {
+            split_reads >= cfg.min_split_only_reads.max(4)
+                && split_starts >= cfg.min_split_only_starts.max(3)
+        };
+        let meets_basic = meets_split_only
+            || (split_reads >= 1
+                && span_pairs >= cfg.min_span_with_split
+                && span_starts >= 2
+                && (split_starts >= 2 || exon_boundary || span_starts >= min_span_only_starts))
+            || (span_pairs >= cfg.min_span_only_pairs && span_starts >= min_span_only_starts);
         if !meets_basic {
             continue;
         }
