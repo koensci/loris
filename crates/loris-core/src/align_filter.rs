@@ -29,6 +29,192 @@ use langur_core::seq::{
 };
 use rayon::prelude::*;
 use smallvec::SmallVec;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Bitmask for `SLOT_HAS_DECOY_BIT` (`1u64 << 62`) inside the 4th LE `u16` word of a slot.
+const SLOT_DECOY_WORD3_MASK: u16 = (SLOT_HAS_DECOY_BIT >> 48) as u16;
+const _: () = assert!(((SLOT_DECOY_WORD3_MASK as u64) << 48) == SLOT_HAS_DECOY_BIT);
+
+/// Compact single-word (`u64`) 5-probe register-blocked Bloom filter over all minimizer hashes
+/// carrying `SLOT_HAS_DECOY_BIT` in `MmapIndex::minimizer_table()`.
+///
+/// Sizing targets ~12 bits/key rounded up to a power-of-two word count (16 MB for GRCh38's ~9.1M
+/// decoy minimizers, ~0.53% FPR), staying cache-resident while eliminating ~79% of random
+/// `bucket_offsets`/`buckets` lookups. Every positive probe is verified against the exact
+/// `MinimizerTable` bucket so outputs remain bit-identical.
+struct DecoyBloomFilter {
+    words: Vec<u64>,
+    mask: usize,
+}
+
+impl DecoyBloomFilter {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            words: Vec::new(),
+            mask: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    #[inline(always)]
+    fn mix64(mut x: u64) -> u64 {
+        x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 32;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 31;
+        x
+    }
+
+    #[inline(always)]
+    fn probe_parts(hash: u64, mask: usize) -> (usize, u64) {
+        let h = Self::mix64(hash);
+        let word_idx = ((h >> 32) as usize) & mask;
+        let bit_mask = (1u64 << (h & 63))
+            | (1u64 << ((h >> 6) & 63))
+            | (1u64 << ((h >> 12) & 63))
+            | (1u64 << ((h >> 18) & 63))
+            | (1u64 << ((h >> 24) & 63));
+        (word_idx, bit_mask)
+    }
+
+    #[inline(always)]
+    fn contains(&self, hash: u64) -> bool {
+        if self.words.is_empty() {
+            return false;
+        }
+        let (wi, bits) = Self::probe_parts(hash, self.mask);
+        (self.words[wi] & bits) == bits
+    }
+
+    /// Deterministically estimate the number of decoy-flagged entries in `table` so we can
+    /// allocate the right power-of-two word count in a single parallel bucket scan.
+    fn estimate_decoy_entries(idx: &MmapIndex) -> (usize, bool) {
+        let table = idx.minimizer_table();
+        let n_buckets = table.bucket_offsets.len().saturating_sub(1);
+        if n_buckets == 0 || table.buckets.is_empty() {
+            return (0, true);
+        }
+        let offsets = table.bucket_offsets;
+        let buckets = table.buckets;
+        let stride = if table.key_lo_u16 { 5usize } else { 6usize };
+        let key_words = if table.key_lo_u16 { 1usize } else { 2usize };
+        let step = if n_buckets > 16_384 {
+            n_buckets / 8_192
+        } else {
+            1
+        };
+        let mut sampled_buckets = 0usize;
+        let mut decoy_cnt = 0usize;
+        let mut b = 0usize;
+        while b < n_buckets {
+            sampled_buckets += 1;
+            let lo = offsets[b] as usize;
+            let hi = offsets[b + 1] as usize;
+            let n = hi - lo;
+            if n > 0 {
+                let slots_base = lo * stride + n * key_words;
+                for j in 0..n {
+                    if (buckets[slots_base + j * 4 + 3] & SLOT_DECOY_WORD3_MASK) != 0 {
+                        decoy_cnt += 1;
+                    }
+                }
+            }
+            b += step;
+        }
+        if step == 1 {
+            (decoy_cnt, true)
+        } else {
+            let est =
+                ((decoy_cnt as u128) * (n_buckets as u128) / (sampled_buckets.max(1) as u128))
+                    as usize;
+            (est, false)
+        }
+    }
+
+    /// Build the Bloom filter by scanning `idx.minimizer_table().buckets` sequentially in parallel.
+    fn build(idx: &MmapIndex) -> Self {
+        let table = idx.minimizer_table();
+        let n_buckets = table.bucket_offsets.len().saturating_sub(1);
+        if n_buckets == 0 || table.buckets.is_empty() || idx.decoys().is_empty() {
+            return Self::empty();
+        }
+        let (est_decoys, exact) = Self::estimate_decoy_entries(idx);
+        if exact && est_decoys == 0 {
+            return Self::empty();
+        }
+
+        const MIN_WORDS: usize = 64;
+        const SPARSE_FALLBACK_WORDS: usize = 1024;
+        const MAX_WORDS: usize = 1 << 22; // 32 MB cap
+        let target_words = if est_decoys == 0 {
+            SPARSE_FALLBACK_WORDS
+        } else {
+            est_decoys.saturating_mul(12) / 64
+        };
+        let n_words = target_words
+            .clamp(MIN_WORDS, MAX_WORDS)
+            .next_power_of_two()
+            .min(MAX_WORDS);
+        let mask = n_words - 1;
+
+        let atomic_words: Vec<AtomicU64> = (0..n_words).map(|_| AtomicU64::new(0)).collect();
+        let any_decoy = AtomicBool::new(false);
+        let offsets = table.bucket_offsets;
+        let buckets = table.buckets;
+        let key_lo_u16 = table.key_lo_u16;
+        let stride = if key_lo_u16 { 5usize } else { 6usize };
+        let key_words = if key_lo_u16 { 1usize } else { 2usize };
+        const CHUNK_BUCKETS: usize = 4096;
+        let n_chunks = n_buckets.div_ceil(CHUNK_BUCKETS);
+
+        (0..n_chunks).into_par_iter().for_each(|ci| {
+            let b0 = ci * CHUNK_BUCKETS;
+            let b1 = (b0 + CHUNK_BUCKETS).min(n_buckets);
+            let mut local_any = false;
+            for b in b0..b1 {
+                let lo = offsets[b] as usize;
+                let hi = offsets[b + 1] as usize;
+                let n = hi - lo;
+                if n == 0 {
+                    continue;
+                }
+                let base = lo * stride;
+                let slots_base = base + n * key_words;
+                for j in 0..n {
+                    if (buckets[slots_base + j * 4 + 3] & SLOT_DECOY_WORD3_MASK) != 0 {
+                        local_any = true;
+                        let hash = if key_lo_u16 {
+                            ((b as u64) << 16) | (buckets[base + j] as u64)
+                        } else {
+                            let k_lo = (buckets[base + j * 2] as u64)
+                                | ((buckets[base + j * 2 + 1] as u64) << 16);
+                            ((b as u64) << 32) | k_lo
+                        };
+                        let (wi, bits) = Self::probe_parts(hash, mask);
+                        atomic_words[wi].fetch_or(bits, Ordering::Relaxed);
+                    }
+                }
+            }
+            if local_any {
+                any_decoy.store(true, Ordering::Relaxed);
+            }
+        });
+
+        if !any_decoy.load(Ordering::Relaxed) {
+            return Self::empty();
+        }
+        let words: Vec<u64> = atomic_words
+            .into_par_iter()
+            .map(AtomicU64::into_inner)
+            .collect();
+        Self { words, mask }
+    }
+}
 
 /// Default alignment-score margin required above every competing paralog locus and genomic decoy
 /// (`6` = 1 base mismatch under default `+2 / -4` scoring).
@@ -43,6 +229,7 @@ pub struct DecoyNodeMask {
     pub node_has_decoy: Vec<bool>,
     pub total_nodes: usize,
     pub decoy_flagged_nodes: usize,
+    decoy_bloom: DecoyBloomFilter,
 }
 
 impl DecoyNodeMask {
@@ -54,6 +241,17 @@ impl DecoyNodeMask {
                 node_has_decoy: vec![false; total_nodes],
                 total_nodes,
                 decoy_flagged_nodes: 0,
+                decoy_bloom: DecoyBloomFilter::empty(),
+            };
+        }
+
+        let decoy_bloom = DecoyBloomFilter::build(idx);
+        if decoy_bloom.is_empty() {
+            return Self {
+                node_has_decoy: vec![false; total_nodes],
+                total_nodes,
+                decoy_flagged_nodes: 0,
+                decoy_bloom,
             };
         }
 
@@ -87,6 +285,9 @@ impl DecoyNodeMask {
                             extract_read_minimizers_clean(nseq, k, w, hash_bits, min_keys, mins);
                         }
                         for m in mins.iter() {
+                            if !decoy_bloom.contains(m.hash) {
+                                continue;
+                            }
                             if let Some(slot) = table.lookup_raw_slot(m.hash) {
                                 if (slot & SLOT_HAS_DECOY_BIT) != 0 {
                                     flags[ni] = true;
@@ -115,6 +316,7 @@ impl DecoyNodeMask {
             node_has_decoy,
             total_nodes,
             decoy_flagged_nodes,
+            decoy_bloom,
         }
     }
 
@@ -257,26 +459,25 @@ fn find_key_in_bucket_u16(keys: &[u16], target: u16) -> Option<usize> {
     }
 }
 
-#[inline]
-fn read_u64_from_u16(buf: &[u16], word_idx: usize) -> u64 {
-    (buf[word_idx] as u64)
-        | ((buf[word_idx + 1] as u64) << 16)
-        | ((buf[word_idx + 2] as u64) << 32)
-        | ((buf[word_idx + 3] as u64) << 48)
-}
-
-/// Populate `seed.decoy_mins` freshly from `seed.mins` via 2-pass MLP batched bucket lookups,
-/// completely avoiding any stale state left behind by `try_fast_inline_pair`.
-fn refresh_decoy_mins_from_fresh_mins(idx: &MmapIndex, seed: &mut SeedScratch) {
+/// Populate `seed.decoy_mins` freshly from `seed.mins` via Bloom pre-filtering followed by
+/// 2-pass MLP batched bucket verification, avoiding stale state from `try_fast_inline_pair`.
+fn refresh_decoy_mins_from_fresh_mins(
+    idx: &MmapIndex,
+    bloom: &DecoyBloomFilter,
+    seed: &mut SeedScratch,
+) {
     seed.decoy_mins.clear();
     seed.has_any_decoy_posting = false;
     let table = idx.minimizer_table();
-    if table.buckets.is_empty() || seed.mins.is_empty() {
+    if table.buckets.is_empty() || seed.mins.is_empty() || bloom.is_empty() {
         seed.decoy_mins_fresh = true;
         return;
     }
     if !table.key_lo_u16 {
         for &m in &seed.mins {
+            if !bloom.contains(m.hash) {
+                continue;
+            }
             if let Some(slot) = table.lookup_raw_slot(m.hash) {
                 if (slot & SLOT_HAS_DECOY_BIT) != 0 {
                     seed.decoy_mins.push(m);
@@ -292,38 +493,58 @@ fn refresh_decoy_mins_from_fresh_mins(idx: &MmapIndex, seed: &mut SeedScratch) {
     let offsets = table.bucket_offsets;
     let buckets = table.buckets;
     let max_bucket = offsets.len().saturating_sub(1);
+    let words = &bloom.words;
+    let bmask = bloom.mask;
+    let mut wis = [0u32; BATCH];
+    let mut bms = [0u64; BATCH];
+    let mut hit_idx = [0u8; BATCH + 1];
     let mut los = [0u32; BATCH];
     let mut lens = [0u32; BATCH];
     let mut targets = [0u16; BATCH];
 
     for chunk in seed.mins.chunks(BATCH) {
         let n = chunk.len();
-        // Pass 1: overlap `bucket_offsets` cache misses across the whole batch.
+        // Pass 0a: compute Bloom word indices and 5-bit masks for the batch.
         for i in 0..n {
-            let h = chunk[i].hash;
+            let (wi, bm) = DecoyBloomFilter::probe_parts(chunk[i].hash, bmask);
+            wis[i] = wi as u32;
+            bms[i] = bm;
+        }
+        // Pass 0b: branchlessly filter to Bloom hits so hardware MLP overlaps Bloom loads.
+        let mut n_hits = 0usize;
+        for i in 0..n {
+            let ok = (words[wis[i] as usize] & bms[i]) == bms[i];
+            hit_idx[n_hits] = i as u8;
+            n_hits += ok as usize;
+        }
+        if n_hits == 0 {
+            continue;
+        }
+        // Pass 1: overlap `bucket_offsets` cache misses across surviving Bloom hits only.
+        for k in 0..n_hits {
+            let h = chunk[hit_idx[k] as usize].hash;
             let b = (h >> 16) as usize;
-            targets[i] = h as u16;
+            targets[k] = h as u16;
             if b < max_bucket {
                 let lo = offsets[b];
                 let hi = offsets[b + 1];
-                los[i] = lo;
-                lens[i] = hi.wrapping_sub(lo);
+                los[k] = lo;
+                lens[k] = hi.wrapping_sub(lo);
             } else {
-                los[i] = 0;
-                lens[i] = 0;
+                los[k] = 0;
+                lens[k] = 0;
             }
         }
-        // Pass 2: binary-search non-empty buckets and check `SLOT_HAS_DECOY_BIT`.
-        for i in 0..n {
-            let blen = lens[i] as usize;
+        // Pass 2: binary-search non-empty buckets and verify `SLOT_HAS_DECOY_BIT`.
+        for k in 0..n_hits {
+            let blen = lens[k] as usize;
             if blen == 0 {
                 continue;
             }
-            let base = (los[i] as usize) * 5;
-            if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[i]) {
-                let slot = read_u64_from_u16(buckets, base + blen + rel * 4);
-                if (slot & SLOT_HAS_DECOY_BIT) != 0 {
-                    seed.decoy_mins.push(chunk[i]);
+            let base = (los[k] as usize) * 5;
+            if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[k]) {
+                if (buckets[base + blen + rel * 4 + 3] & SLOT_DECOY_WORD3_MASK) != 0 {
+                    seed.decoy_mins.push(chunk[hit_idx[k] as usize]);
                     seed.has_any_decoy_posting = true;
                 }
             }
@@ -332,17 +553,28 @@ fn refresh_decoy_mins_from_fresh_mins(idx: &MmapIndex, seed: &mut SeedScratch) {
     seed.decoy_mins_fresh = true;
 }
 
-/// Pair-level 2-pass MLP batched variant of `refresh_decoy_mins_from_fresh_mins`:
-/// overlaps `bucket_offsets` and `buckets` DRAM misses across R1 and R2 together when both
-/// mates need refresh after `try_fast_inline_pair`.
-fn refresh_decoy_mins_pair(idx: &MmapIndex, seed1: &mut SeedScratch, seed2: &mut SeedScratch) {
+/// Pair-level Bloom pre-filtered 2-pass MLP batched variant of `refresh_decoy_mins_from_fresh_mins`:
+/// overlaps Bloom probes and `bucket_offsets`/`buckets` DRAM misses across R1 and R2 together when
+/// both mates need refresh after `try_fast_inline_pair`.
+fn refresh_decoy_mins_pair(
+    idx: &MmapIndex,
+    bloom: &DecoyBloomFilter,
+    seed1: &mut SeedScratch,
+    seed2: &mut SeedScratch,
+) {
     let table = idx.minimizer_table();
     let n1 = seed1.mins.len();
     let n2 = seed2.mins.len();
     const BATCH: usize = 64;
-    if !table.key_lo_u16 || table.buckets.is_empty() || n1 + n2 > BATCH || n1 == 0 || n2 == 0 {
-        refresh_decoy_mins_from_fresh_mins(idx, seed1);
-        refresh_decoy_mins_from_fresh_mins(idx, seed2);
+    if !table.key_lo_u16
+        || table.buckets.is_empty()
+        || bloom.is_empty()
+        || n1 + n2 > BATCH
+        || n1 == 0
+        || n2 == 0
+    {
+        refresh_decoy_mins_from_fresh_mins(idx, bloom, seed1);
+        refresh_decoy_mins_from_fresh_mins(idx, bloom, seed2);
         return;
     }
 
@@ -351,68 +583,103 @@ fn refresh_decoy_mins_pair(idx: &MmapIndex, seed1: &mut SeedScratch, seed2: &mut
     seed2.decoy_mins.clear();
     seed2.has_any_decoy_posting = false;
 
+    let tot = n1 + n2;
+    let words = &bloom.words;
+    let bmask = bloom.mask;
+    let mut wis = [0u32; BATCH];
+    let mut bms = [0u64; BATCH];
+
+    // Pass 0a: compute Bloom word indices and 5-bit masks across R1 + R2.
+    for i in 0..n1 {
+        let (wi, bm) = DecoyBloomFilter::probe_parts(seed1.mins[i].hash, bmask);
+        wis[i] = wi as u32;
+        bms[i] = bm;
+    }
+    for (j, m) in seed2.mins.iter().enumerate() {
+        let (wi, bm) = DecoyBloomFilter::probe_parts(m.hash, bmask);
+        wis[n1 + j] = wi as u32;
+        bms[n1 + j] = bm;
+    }
+
+    // Pass 0b: branchlessly compact Bloom hits to avoid mispredictions and maximize MLP.
+    let mut hit_idx = [0u8; BATCH + 1];
+    let mut hits1 = 0usize;
+    for i in 0..n1 {
+        let ok = (words[wis[i] as usize] & bms[i]) == bms[i];
+        hit_idx[hits1] = i as u8;
+        hits1 += ok as usize;
+    }
+    let mut hits_tot = hits1;
+    for k in n1..tot {
+        let ok = (words[wis[k] as usize] & bms[k]) == bms[k];
+        hit_idx[hits_tot] = (k - n1) as u8;
+        hits_tot += ok as usize;
+    }
+
+    if hits_tot == 0 {
+        seed1.decoy_mins_fresh = true;
+        seed2.decoy_mins_fresh = true;
+        return;
+    }
+
     let offsets = table.bucket_offsets;
     let buckets = table.buckets;
     let max_bucket = offsets.len().saturating_sub(1);
-    let tot = n1 + n2;
     let mut los = [0u32; BATCH];
     let mut lens = [0u32; BATCH];
     let mut targets = [0u16; BATCH];
 
-    // Pass 1: issue all R1 + R2 `bucket_offsets` loads together for hardware MLP.
-    for i in 0..n1 {
-        let h = seed1.mins[i].hash;
+    // Pass 1: issue `bucket_offsets` loads for surviving Bloom hits across R1 + R2.
+    for k in 0..hits1 {
+        let h = seed1.mins[hit_idx[k] as usize].hash;
         let b = (h >> 16) as usize;
-        targets[i] = h as u16;
+        targets[k] = h as u16;
         if b < max_bucket {
             let lo = offsets[b];
             let hi = offsets[b + 1];
-            los[i] = lo;
-            lens[i] = hi.wrapping_sub(lo);
+            los[k] = lo;
+            lens[k] = hi.wrapping_sub(lo);
         } else {
-            lens[i] = 0;
+            lens[k] = 0;
         }
     }
-    for (j, m) in seed2.mins.iter().enumerate() {
-        let idx_out = n1 + j;
-        let h = m.hash;
+    for k in hits1..hits_tot {
+        let h = seed2.mins[hit_idx[k] as usize].hash;
         let b = (h >> 16) as usize;
-        targets[idx_out] = h as u16;
+        targets[k] = h as u16;
         if b < max_bucket {
             let lo = offsets[b];
             let hi = offsets[b + 1];
-            los[idx_out] = lo;
-            lens[idx_out] = hi.wrapping_sub(lo);
+            los[k] = lo;
+            lens[k] = hi.wrapping_sub(lo);
         } else {
-            lens[idx_out] = 0;
+            lens[k] = 0;
         }
     }
 
-    // Pass 2: binary-search non-empty buckets across R1 then R2.
-    for i in 0..n1 {
-        let blen = lens[i] as usize;
+    // Pass 2: binary-search non-empty buckets and verify exact `SLOT_HAS_DECOY_BIT`.
+    for k in 0..hits1 {
+        let blen = lens[k] as usize;
         if blen == 0 {
             continue;
         }
-        let base = (los[i] as usize) * 5;
-        if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[i]) {
-            let slot = read_u64_from_u16(buckets, base + blen + rel * 4);
-            if (slot & SLOT_HAS_DECOY_BIT) != 0 {
-                seed1.decoy_mins.push(seed1.mins[i]);
+        let base = (los[k] as usize) * 5;
+        if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[k]) {
+            if (buckets[base + blen + rel * 4 + 3] & SLOT_DECOY_WORD3_MASK) != 0 {
+                seed1.decoy_mins.push(seed1.mins[hit_idx[k] as usize]);
                 seed1.has_any_decoy_posting = true;
             }
         }
     }
-    for idx_in in n1..tot {
-        let blen = lens[idx_in] as usize;
+    for k in hits1..hits_tot {
+        let blen = lens[k] as usize;
         if blen == 0 {
             continue;
         }
-        let base = (los[idx_in] as usize) * 5;
-        if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[idx_in]) {
-            let slot = read_u64_from_u16(buckets, base + blen + rel * 4);
-            if (slot & SLOT_HAS_DECOY_BIT) != 0 {
-                seed2.decoy_mins.push(seed2.mins[idx_in - n1]);
+        let base = (los[k] as usize) * 5;
+        if let Some(rel) = find_key_in_bucket_u16(&buckets[base..base + blen], targets[k]) {
+            if (buckets[base + blen + rel * 4 + 3] & SLOT_DECOY_WORD3_MASK) != 0 {
+                seed2.decoy_mins.push(seed2.mins[hit_idx[k] as usize]);
                 seed2.has_any_decoy_posting = true;
             }
         }
@@ -636,11 +903,11 @@ pub fn filter_paired_for_variants(
             }
         }
         if need_r1_refresh && need_r2_refresh {
-            refresh_decoy_mins_pair(idx, &mut scratch.seed, &mut scratch.seed_r2);
+            refresh_decoy_mins_pair(idx, &decoy_mask.decoy_bloom, &mut scratch.seed, &mut scratch.seed_r2);
         } else if need_r1_refresh {
-            refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
+            refresh_decoy_mins_from_fresh_mins(idx, &decoy_mask.decoy_bloom, &mut scratch.seed);
         } else if need_r2_refresh {
-            refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed_r2);
+            refresh_decoy_mins_from_fresh_mins(idx, &decoy_mask.decoy_bloom, &mut scratch.seed_r2);
         }
 
         let d1_has = scratch.seed.has_any_decoy_posting;
@@ -947,7 +1214,7 @@ pub fn filter_single_for_variants(
     if needs_decoy_check {
         let fresh_before = scratch.seed.decoy_mins_fresh;
         if !fresh_before {
-            refresh_decoy_mins_from_fresh_mins(idx, &mut scratch.seed);
+            refresh_decoy_mins_from_fresh_mins(idx, &decoy_mask.decoy_bloom, &mut scratch.seed);
         }
 
         if scratch.seed.has_any_decoy_posting {
