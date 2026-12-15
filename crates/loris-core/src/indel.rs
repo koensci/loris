@@ -29,6 +29,9 @@ const ROW_PAD_L: usize = AD_HALF + 2;
 const ROW_PAD_R: usize = INDEL_HALF_BAND + 2;
 const INDEL_NEG_INF: i32 = -1_000_000_000;
 const INDEL_NEG_INF_I16: i16 = -24_000;
+/// Half-sentinel for `i8` Suzuki-Kasahara difference-encoded band edges (`-32 + -32 = -64`),
+/// strictly below every reachable valid `a`/`b`/`sub` (`>= -20`) and leaving >30 headroom above `-128`.
+const INDEL_SENTINEL_HALF_I8: i8 = -32;
 /// Wide X-drop threshold (`100`) so a 24 bp deletion (affine cost `-29`) or 36 bp indel (`-41`)
 /// never terminates early.
 pub const INDEL_X_DROP: i32 = 100;
@@ -525,6 +528,21 @@ fn indel_fits_i16(qlen: usize, rlen: usize, cfg: &AlignConfig) -> bool {
         .max(-cfg.gap_open)
         .max(-cfg.gap_extend);
     max_mag <= 250 && ((qlen + rlen + 100) as i64) * (max_mag as i64) <= 10_000
+}
+
+/// Returns `true` iff every Suzuki-Kasahara difference variable (`u, v in [-O, M+O]`,
+/// `x, y in [-O, -E]`, `a, b in [-2O, M+O-E]`, `z in [-P, M+O-E]`, and sentinel intermediates
+/// `[-64 - (M+O), -64 + P - E]`) fits strictly inside `i8` with sentinel `-64` (`-32 + -32`),
+/// assuming `indel_fits_i16(qlen, rlen, cfg)` already holds.
+#[inline]
+fn indel_fits_i8(cfg: &AlignConfig) -> bool {
+    let max_mag = cfg
+        .match_score
+        .max(-cfg.mismatch_penalty)
+        .max(-cfg.ambig_score)
+        .max(-cfg.gap_open)
+        .max(-cfg.gap_extend);
+    max_mag <= 10
 }
 
 /// Exact scalar `i32` fallback for `banded_gotoh_align` (used only when scores or lengths
@@ -1716,6 +1734,1243 @@ fn banded_gotoh_align_i16<const HAS_N: bool>(
     Some(banded_gotoh_traceback_ad(dp_trace, qlen, best_end_score, best_end_j))
 }
 
+/// Anti-diagonal traceback for `banded_gotoh_align_i8`.
+///
+/// Each byte encodes 4 independent flags per cell `(i, j)` in Suzuki-Kasahara shifted-extension form:
+/// - bit 0 (`1`): `max(E(i,j), F(i,j)) > diag(i,j)` (`0` = diag, `1` = gap)
+/// - bit 1 (`2`): `F(i,j) > E(i,j)` (when bit 0 is set: `0` = E deletion, `1` = F insertion)
+/// - bit 2 (`4`): `ext_e(i, j+1) >= open_e(i, j+1)` (checked after stepping `cj -= 1`)
+/// - bit 3 (`8`): `ext_f(i+1, j) >= open_f(i+1, j)` (checked after stepping `ci -= 1`)
+#[inline]
+fn banded_gotoh_traceback_ad_i8(
+    dp_trace: &[u8],
+    qlen: usize,
+    best_end_score: i32,
+    best_end_j: usize,
+) -> (i32, usize, Vec<CigarOp>) {
+    let mut ops_rev: Vec<CigarOp> = Vec::with_capacity(8);
+    let mut ci = qlen;
+    let mut cj = best_end_j;
+    let mut state = 0u8; // 0 = H, 1 = E (del from ref, j--), 2 = F (ins in query, i--)
+
+    while ci > 0 {
+        if state == 0 {
+            let mut mlen = 0u32;
+            let d0 = ci + cj;
+            let mut idx = d0 * AD_STRIDE + (ci + AD_HALF - ((d0 + 1) >> 1));
+            loop {
+                let tb = dp_trace[idx];
+                if (tb & 1) == 0 {
+                    mlen += 1;
+                    ci -= 1;
+                    cj -= 1;
+                    if ci == 0 {
+                        break;
+                    }
+                    // Stepping (ci - 1, cj - 1) decrements d by 2 while keeping lane t identical.
+                    idx -= 2 * AD_STRIDE;
+                } else {
+                    state = if (tb & 2) == 0 { 1 } else { 2 };
+                    break;
+                }
+            }
+            if mlen > 0 {
+                ops_rev.push(CigarOp::M(mlen));
+            }
+        } else if state == 1 {
+            let mut dlen = 0u32;
+            loop {
+                dlen += 1;
+                cj -= 1;
+                let d = ci + cj;
+                let t = ci + AD_HALF - ((d + 1) >> 1);
+                if (dp_trace[d * AD_STRIDE + t] & 4) == 0 {
+                    state = 0;
+                    break;
+                }
+            }
+            ops_rev.push(CigarOp::D(dlen));
+        } else {
+            let mut ilen = 0u32;
+            loop {
+                ilen += 1;
+                ci -= 1;
+                if ci == 0 {
+                    break;
+                }
+                let d = ci + cj;
+                let t = ci + AD_HALF - ((d + 1) >> 1);
+                if (dp_trace[d * AD_STRIDE + t] & 8) == 0 {
+                    state = 0;
+                    break;
+                }
+            }
+            ops_rev.push(CigarOp::I(ilen));
+        }
+    }
+    ops_rev.reverse();
+    (best_end_score, cj, ops_rev)
+}
+
+#[derive(Copy, Clone)]
+struct ScoresI8 {
+    match_sc: i8,
+    mm_pen: i8,
+    ambig_sc: i8,
+    gap_open: i8,
+    gap_ext: i8,
+}
+
+struct AdStateI8 {
+    h_even: [i16; AD_EVEN_LANES],
+    u_even: [i8; AD_EVEN_LANES],
+    v_even: [i8; AD_EVEN_LANES],
+    x_even: [i8; AD_EVEN_LANES],
+    y_even: [i8; AD_EVEN_LANES],
+    u_odd: [i8; AD_ODD_LANES + 2],
+    v_odd: [i8; AD_ODD_LANES + 2],
+    x_odd: [i8; AD_ODD_LANES + 2],
+    y_odd: [i8; AD_ODD_LANES + 2],
+}
+
+/// Fixed-width `N`-lane even anti-diagonal Suzuki-Kasahara `i8` DP kernel.
+/// Updates `u_out`, `v_out`, `x_out`, `y_out`, `trace_out`, and `h_even += z as i16`.
+#[allow(clippy::too_many_arguments)]
+fn ad_step_i8_even<const N: usize, const HAS_N: bool>(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    v_up: &[i8],
+    y_up: &[i8],
+    u_lt: &[i8],
+    x_lt: &[i8],
+    u_out: &mut [i8],
+    v_out: &mut [i8],
+    x_out: &mut [i8],
+    y_out: &mut [i8],
+    h_even: &mut [i16],
+    trace_out: &mut [u8],
+    sc: ScoresI8,
+) {
+    let q_sl: &[u8; N] = q_slice[..N].try_into().unwrap();
+    let r_sl: &[u8; N] = r_slice[..N].try_into().unwrap();
+    let vu: &[i8; N] = v_up[..N].try_into().unwrap();
+    let yu: &[i8; N] = y_up[..N].try_into().unwrap();
+    let ul: &[i8; N] = u_lt[..N].try_into().unwrap();
+    let xl: &[i8; N] = x_lt[..N].try_into().unwrap();
+    let uo: &mut [i8; N] = (&mut u_out[..N]).try_into().unwrap();
+    let vo: &mut [i8; N] = (&mut v_out[..N]).try_into().unwrap();
+    let xo: &mut [i8; N] = (&mut x_out[..N]).try_into().unwrap();
+    let yo: &mut [i8; N] = (&mut y_out[..N]).try_into().unwrap();
+    let he: &mut [i16; N] = (&mut h_even[..N]).try_into().unwrap();
+    let tr: &mut [u8; N] = (&mut trace_out[..N]).try_into().unwrap();
+
+    for k in 0..N {
+        let qb = q_sl[k];
+        let rb = r_sl[k];
+        let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+        if HAS_N && (qb == b'N' || rb == b'N') {
+            sub = sc.ambig_sc;
+        }
+        let u_l = ul[k];
+        let v_u = vu[k];
+        let a = xl[k].wrapping_add(u_l);
+        let b = yu[k].wrapping_add(v_u);
+        let a_ge = a.wrapping_add(sc.gap_ext);
+        let b_ge = b.wrapping_add(sc.gap_ext);
+        let ef = a.max(b);
+        let z = sub.max(ef);
+        uo[k] = z.wrapping_sub(v_u);
+        vo[k] = z.wrapping_sub(u_l);
+        let a_ext = a_ge.wrapping_sub(z);
+        let b_ext = b_ge.wrapping_sub(z);
+        xo[k] = a_ext.max(sc.gap_open);
+        yo[k] = b_ext.max(sc.gap_open);
+        he[k] = he[k].wrapping_add(z as i16);
+        tr[k] = ((ef > sub) as u8)
+            | (((b > a) as u8) << 1)
+            | (((a_ext >= sc.gap_open) as u8) << 2)
+            | (((b_ext >= sc.gap_open) as u8) << 3);
+    }
+}
+
+/// Fixed-width `N`-lane odd anti-diagonal Suzuki-Kasahara `i8` DP kernel.
+/// When `PAIR_RMAX` is true, merges both `H_even(i, j-1)` and `H_odd(i, j) = H_even + v`
+/// into `rmax_out` via `h_even_lt[k] + v_new.max(0) as i16`, eliminating `h_odd`.
+#[allow(clippy::too_many_arguments)]
+fn ad_step_i8_odd<const N: usize, const HAS_N: bool, const PAIR_RMAX: bool>(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    v_up: &[i8],
+    y_up: &[i8],
+    u_lt: &[i8],
+    x_lt: &[i8],
+    u_out: &mut [i8],
+    v_out: &mut [i8],
+    x_out: &mut [i8],
+    y_out: &mut [i8],
+    h_even_lt: &[i16],
+    trace_out: &mut [u8],
+    rmax_out: &mut [i16],
+    sc: ScoresI8,
+) {
+    let q_sl: &[u8; N] = q_slice[..N].try_into().unwrap();
+    let r_sl: &[u8; N] = r_slice[..N].try_into().unwrap();
+    let vu: &[i8; N] = v_up[..N].try_into().unwrap();
+    let yu: &[i8; N] = y_up[..N].try_into().unwrap();
+    let ul: &[i8; N] = u_lt[..N].try_into().unwrap();
+    let xl: &[i8; N] = x_lt[..N].try_into().unwrap();
+    let uo: &mut [i8; N] = (&mut u_out[..N]).try_into().unwrap();
+    let vo: &mut [i8; N] = (&mut v_out[..N]).try_into().unwrap();
+    let xo: &mut [i8; N] = (&mut x_out[..N]).try_into().unwrap();
+    let yo: &mut [i8; N] = (&mut y_out[..N]).try_into().unwrap();
+    let tr: &mut [u8; N] = (&mut trace_out[..N]).try_into().unwrap();
+
+    if PAIR_RMAX {
+        let hl: &[i16; N] = h_even_lt[..N].try_into().unwrap();
+        let rm: &mut [i16; N] = (&mut rmax_out[..N]).try_into().unwrap();
+        for k in 0..N {
+            let qb = q_sl[k];
+            let rb = r_sl[k];
+            let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = sc.ambig_sc;
+            }
+            let u_l = ul[k];
+            let v_u = vu[k];
+            let a = xl[k].wrapping_add(u_l);
+            let b = yu[k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(sc.gap_ext);
+            let b_ge = b.wrapping_add(sc.gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            let v_new = z.wrapping_sub(u_l);
+            uo[k] = z.wrapping_sub(v_u);
+            vo[k] = v_new;
+            let a_ext = a_ge.wrapping_sub(z);
+            let b_ext = b_ge.wrapping_sub(z);
+            xo[k] = a_ext.max(sc.gap_open);
+            yo[k] = b_ext.max(sc.gap_open);
+            rm[k] = rm[k].max(hl[k].wrapping_add(v_new.max(0) as i16));
+            tr[k] = ((ef > sub) as u8)
+                | (((b > a) as u8) << 1)
+                | (((a_ext >= sc.gap_open) as u8) << 2)
+                | (((b_ext >= sc.gap_open) as u8) << 3);
+        }
+    } else {
+        for k in 0..N {
+            let qb = q_sl[k];
+            let rb = r_sl[k];
+            let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = sc.ambig_sc;
+            }
+            let u_l = ul[k];
+            let v_u = vu[k];
+            let a = xl[k].wrapping_add(u_l);
+            let b = yu[k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(sc.gap_ext);
+            let b_ge = b.wrapping_add(sc.gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            uo[k] = z.wrapping_sub(v_u);
+            vo[k] = z.wrapping_sub(u_l);
+            let a_ext = a_ge.wrapping_sub(z);
+            let b_ext = b_ge.wrapping_sub(z);
+            xo[k] = a_ext.max(sc.gap_open);
+            yo[k] = b_ext.max(sc.gap_open);
+            tr[k] = ((ef > sub) as u8)
+                | (((b > a) as u8) << 1)
+                | (((a_ext >= sc.gap_open) as u8) << 2)
+                | (((b_ext >= sc.gap_open) as u8) << 3);
+        }
+    }
+}
+
+/// Paired `(odd, even)` ramp-up loop for Phase 1 (`d <= INDEL_HALF_BAND`) when
+/// `qlen > INDEL_HALF_BAND && r_used > INDEL_HALF_BAND`, updating `row_max` in SIMD
+/// and resetting each newly entering row `d` / `d + 1` at `j = 0`.
+#[allow(clippy::too_many_arguments)]
+fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool>(
+    d_start: usize,
+    d_end_incl: usize,
+    q_pad: &[u8],
+    r_rev_pad: &[u8],
+    r_used: usize,
+    st: &mut AdStateI8,
+    dp_trace: &mut [u8],
+    row_max: &mut [i16],
+    sc: ScoresI8,
+) {
+    let match_sc = sc.match_sc;
+    let mm_pen = sc.mm_pen;
+    let ambig_sc = sc.ambig_sc;
+    let gap_open = sc.gap_open;
+    let gap_ext = sc.gap_ext;
+    let gap_open_i16 = gap_open as i16;
+    let gap_ext_i16 = gap_ext as i16;
+
+    let mut u_ev = st.u_even;
+    let mut v_ev = st.v_even;
+    let mut x_ev = st.x_even;
+    let mut y_ev = st.y_even;
+    let mut h_ev = st.h_even;
+    let mut u_od = [INDEL_SENTINEL_HALF_I8; AD_ODD_LANES + 2];
+    let mut v_od = [INDEL_SENTINEL_HALF_I8; AD_ODD_LANES + 2];
+    let mut x_od = [INDEL_SENTINEL_HALF_I8; AD_ODD_LANES + 2];
+    let mut y_od = [INDEL_SENTINEL_HALF_I8; AD_ODD_LANES + 2];
+
+    let mut d = d_start;
+    while d <= d_end_incl {
+        let m = d >> 1;
+        let (to_s, te_s) = dp_trace[d * AD_STRIDE..(d + 2) * AD_STRIDE].split_at_mut(AD_STRIDE);
+
+        let q_start_o = Q_PAD_L + m - AD_HALF + OFF;
+        let r_start_o = R_PAD_L + r_used - (m + AD_HALF) + OFF;
+        let r_off_o = ROW_PAD_L + m - AD_HALF;
+        let qo: &[u8; N] = q_pad[q_start_o..q_start_o + N].try_into().unwrap();
+        let ro: &[u8; N] = r_rev_pad[r_start_o..r_start_o + N].try_into().unwrap();
+        let to: &mut [u8; N] = (&mut to_s[OFF..OFF + N]).try_into().unwrap();
+        let rm: &mut [i16; N] = (&mut row_max[r_off_o + OFF + 1..r_off_o + OFF + 1 + N])
+            .try_into()
+            .unwrap();
+
+        for k in 0..N {
+            let qb = qo[k];
+            let rb = ro[k];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let u_l = u_ev[OFF + k + 1];
+            let v_u = v_ev[OFF + k];
+            let a = x_ev[OFF + k + 1].wrapping_add(u_l);
+            let b = y_ev[OFF + k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(gap_ext);
+            let b_ge = b.wrapping_add(gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            let v_new = z.wrapping_sub(u_l);
+            u_od[OFF + k + 1] = z.wrapping_sub(v_u);
+            v_od[OFF + k + 1] = v_new;
+            let a_ext = a_ge.wrapping_sub(z);
+            let b_ext = b_ge.wrapping_sub(z);
+            x_od[OFF + k + 1] = a_ext.max(gap_open);
+            y_od[OFF + k + 1] = b_ext.max(gap_open);
+            rm[k] = rm[k].max(h_ev[OFF + k + 1].wrapping_add(v_new.max(0) as i16));
+            to[k] = ((ef > sub) as u8)
+                | (((b > a) as u8) << 1)
+                | (((a_ext >= gap_open) as u8) << 2)
+                | (((b_ext >= gap_open) as u8) << 3);
+        }
+        let t0_o = AD_HALF - m;
+        v_od[t0_o] = 0;
+        y_od[t0_o] = gap_open;
+        u_od[t0_o] = INDEL_SENTINEL_HALF_I8;
+        x_od[t0_o] = INDEL_SENTINEL_HALF_I8;
+        to_s[t0_o - 1] = 0;
+
+        let tc_o = m + 1 + AD_HALF;
+        let f0_o = gap_open_i16 + ((d - 1) as i16) * gap_ext_i16;
+        u_od[tc_o] = if d == 1 { gap_open } else { gap_ext };
+        x_od[tc_o] = gap_open;
+        v_od[tc_o] = INDEL_SENTINEL_HALF_I8;
+        y_od[tc_o] = INDEL_SENTINEL_HALF_I8;
+        to_s[tc_o - 1] = 1 | 2 | 8;
+        row_max[r_off_o + tc_o] = f0_o;
+
+        let m_e = m + 1;
+        let q_start_e = Q_PAD_L + m_e - AD_HALF - 1 + OFF;
+        let r_start_e = R_PAD_L + r_used - (m_e + AD_HALF) + OFF;
+        let qe: &[u8; N] = q_pad[q_start_e..q_start_e + N].try_into().unwrap();
+        let re: &[u8; N] = r_rev_pad[r_start_e..r_start_e + N].try_into().unwrap();
+        let te: &mut [u8; N] = (&mut te_s[OFF..OFF + N]).try_into().unwrap();
+
+        for k in 0..N {
+            let qb = qe[k];
+            let rb = re[k];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let u_l = u_od[OFF + k + 1];
+            let v_u = v_od[OFF + k];
+            let a = x_od[OFF + k + 1].wrapping_add(u_l);
+            let b = y_od[OFF + k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(gap_ext);
+            let b_ge = b.wrapping_add(gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            u_ev[OFF + k] = z.wrapping_sub(v_u);
+            v_ev[OFF + k] = z.wrapping_sub(u_l);
+            let a_ext = a_ge.wrapping_sub(z);
+            let b_ext = b_ge.wrapping_sub(z);
+            x_ev[OFF + k] = a_ext.max(gap_open);
+            y_ev[OFF + k] = b_ext.max(gap_open);
+            h_ev[OFF + k] = h_ev[OFF + k].wrapping_add(z as i16);
+            te[k] = ((ef > sub) as u8)
+                | (((b > a) as u8) << 1)
+                | (((a_ext >= gap_open) as u8) << 2)
+                | (((b_ext >= gap_open) as u8) << 3);
+        }
+        let t0_e = AD_HALF - m_e;
+        h_ev[t0_e] = 0;
+        v_ev[t0_e] = 0;
+        y_ev[t0_e] = gap_open;
+        u_ev[t0_e] = INDEL_SENTINEL_HALF_I8;
+        x_ev[t0_e] = INDEL_SENTINEL_HALF_I8;
+        te_s[t0_e] = 0;
+
+        let tc_e = m_e + AD_HALF;
+        let f0_e = gap_open_i16 + (d as i16) * gap_ext_i16;
+        h_ev[tc_e] = f0_e;
+        u_ev[tc_e] = gap_ext;
+        x_ev[tc_e] = gap_open;
+        v_ev[tc_e] = INDEL_SENTINEL_HALF_I8;
+        y_ev[tc_e] = INDEL_SENTINEL_HALF_I8;
+        te_s[tc_e] = 1 | 2 | 8;
+        row_max[ROW_PAD_L + d + 1] = f0_e;
+
+        d += 2;
+    }
+
+    st.u_even = u_ev;
+    st.v_even = v_ev;
+    st.x_even = x_ev;
+    st.y_even = y_ev;
+    st.h_even = h_ev;
+}
+
+/// Paired `(even, odd)` interior loop for Phase 2a (`CHECK_END = false`) and Phase 2b
+/// (`CHECK_END = true`, `N` in `{48, 32, 16}`). Returns `false` if pruned by X-drop or `rem_max`.
+#[allow(clippy::too_many_arguments)]
+fn phase2_loop_i8<const N: usize, const HAS_N: bool, const CHECK_END: bool>(
+    d_start: usize,
+    d_end: usize,
+    qlen: usize,
+    r_used: usize,
+    d_q_lo: usize,
+    d_q_hi: usize,
+    min_score: i32,
+    q_pad: &[u8],
+    r_rev_pad: &[u8],
+    st: &mut AdStateI8,
+    dp_trace: &mut [u8],
+    row_max: &mut [i16],
+    sc: ScoresI8,
+    global_peak: &mut i32,
+    next_check_row: &mut usize,
+    best_end_score: &mut i32,
+    best_end_j: &mut usize,
+) -> bool {
+    let match_sc = sc.match_sc;
+    let mm_pen = sc.mm_pen;
+    let ambig_sc = sc.ambig_sc;
+    let gap_open = sc.gap_open;
+    let gap_ext = sc.gap_ext;
+    let match_sc_i32 = match_sc as i32;
+
+    let mut u_od = st.u_odd;
+    let mut v_od = st.v_odd;
+    let mut x_od = st.x_odd;
+    let mut y_od = st.y_odd;
+    let mut h_ev = st.h_even;
+    let mut gp = *global_peak;
+    let mut ncr = *next_check_row;
+    let mut bes = *best_end_score;
+    let mut bej = *best_end_j;
+
+    let mut u_ev = [0i8; AD_EVEN_LANES];
+    let mut x_ev = [0i8; AD_EVEN_LANES];
+    let mut d = d_start;
+
+    while d < d_end {
+        let m = d >> 1;
+        let r_off = ROW_PAD_L + m - AD_HALF;
+        let q_start_e = Q_PAD_L + m - AD_HALF - 1;
+        let q_start_o = Q_PAD_L + m - AD_HALF;
+        let r_start = R_PAD_L + r_used - (m + AD_HALF);
+        let (te_s, to_s) = dp_trace[d * AD_STRIDE..(d + 2) * AD_STRIDE].split_at_mut(AD_STRIDE);
+
+        let qe: &[u8; N] = q_pad[q_start_e..q_start_e + N].try_into().unwrap();
+        let qo: &[u8; N] = q_pad[q_start_o..q_start_o + N].try_into().unwrap();
+        let rs: &[u8; N] = r_rev_pad[r_start..r_start + N].try_into().unwrap();
+        let te: &mut [u8; N] = (&mut te_s[..N]).try_into().unwrap();
+        let to: &mut [u8; N] = (&mut to_s[..N]).try_into().unwrap();
+
+        let mut v_ev = [0i8; AD_ODD_LANES];
+        let mut y_ev = [0i8; AD_ODD_LANES];
+
+        for k in 0..N {
+            let qb = qe[k];
+            let rb = rs[k];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let u_l = u_od[k + 1];
+            let v_u = v_od[k];
+            let a = x_od[k + 1].wrapping_add(u_l);
+            let b = y_od[k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(gap_ext);
+            let b_ge = b.wrapping_add(gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            u_ev[k] = z.wrapping_sub(v_u);
+            v_ev[k] = z.wrapping_sub(u_l);
+            let a_ext = a_ge.wrapping_sub(z);
+            let b_ext = b_ge.wrapping_sub(z);
+            x_ev[k] = a_ext.max(gap_open);
+            y_ev[k] = b_ext.max(gap_open);
+            h_ev[k] = h_ev[k].wrapping_add(z as i16);
+            te[k] = ((ef > sub) as u8)
+                | (((b > a) as u8) << 1)
+                | (((a_ext >= gap_open) as u8) << 2)
+                | (((b_ext >= gap_open) as u8) << 3);
+        }
+
+        if N == AD_ODD_LANES {
+            let qb = q_pad[q_start_e + AD_ODD_LANES];
+            let rb = r_rev_pad[r_start + AD_ODD_LANES];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let b = y_od[AD_ODD_LANES].wrapping_add(v_od[AD_ODD_LANES]);
+            let z = sub.max(b);
+            h_ev[AD_ODD_LANES] = h_ev[AD_ODD_LANES].wrapping_add(z as i16);
+            u_ev[AD_ODD_LANES] = z.wrapping_sub(v_od[AD_ODD_LANES]);
+            x_ev[AD_ODD_LANES] = gap_open;
+            te_s[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
+        }
+
+        let rm_done = row_max[r_off].max(h_ev[0]) as i32;
+        if rm_done > gp {
+            gp = rm_done;
+        }
+        if rm_done < gp - INDEL_X_DROP {
+            return false;
+        }
+        let rem_max = ((qlen - ncr) as i32) * match_sc_i32;
+        if rm_done + rem_max < min_score {
+            return false;
+        }
+        ncr += 1;
+
+        if CHECK_END && d >= d_q_lo && d <= d_q_hi {
+            let tq = qlen + AD_HALF - m;
+            let hv = h_ev[tq] as i32;
+            if hv > bes {
+                bes = hv;
+                bej = d - qlen;
+            }
+        }
+
+        let rm_sl: &mut [i16; N] = (&mut row_max[r_off + 1..r_off + 1 + N])
+            .try_into()
+            .unwrap();
+        for k in 0..N {
+            let qb = qo[k];
+            let rb = rs[k];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let u_l = u_ev[k + 1];
+            let v_u = v_ev[k];
+            let a = x_ev[k + 1].wrapping_add(u_l);
+            let b = y_ev[k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(gap_ext);
+            let b_ge = b.wrapping_add(gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            let v_new = z.wrapping_sub(u_l);
+            u_od[k + 1] = z.wrapping_sub(v_u);
+            v_od[k + 1] = v_new;
+            let a_ext = a_ge.wrapping_sub(z);
+            let b_ext = b_ge.wrapping_sub(z);
+            x_od[k + 1] = a_ext.max(gap_open);
+            y_od[k + 1] = b_ext.max(gap_open);
+            rm_sl[k] = rm_sl[k].max(h_ev[k + 1].wrapping_add(v_new.max(0) as i16));
+            to[k] = ((ef > sub) as u8)
+                | (((b > a) as u8) << 1)
+                | (((a_ext >= gap_open) as u8) << 2)
+                | (((b_ext >= gap_open) as u8) << 3);
+        }
+
+        if CHECK_END {
+            let d1 = d + 1;
+            if d1 >= d_q_lo && d1 <= d_q_hi {
+                let tq = qlen + AD_HALF - m;
+                let hv = h_ev[tq].wrapping_add(v_od[tq] as i16) as i32;
+                if hv > bes {
+                    bes = hv;
+                    bej = d1 - qlen;
+                }
+            }
+        }
+        d += 2;
+    }
+
+    st.u_odd = u_od;
+    st.v_odd = v_od;
+    st.x_odd = x_od;
+    st.y_odd = y_od;
+    st.h_even = h_ev;
+    *global_peak = gp;
+    *next_check_row = ncr;
+    *best_end_score = bes;
+    *best_end_j = bej;
+    true
+}
+
+/// Suzuki-Kasahara `i8` difference-encoded anti-diagonal (`d = i + j`) banded Gotoh affine-gap DP
+/// (`±INDEL_HALF_BAND`, `const HAS_N: bool`), bitwise identical to `banded_gotoh_align_i32`.
+///
+/// Computes `u = H(i,j)-H(i-1,j)`, `v = H(i,j)-H(i,j-1)`, `x = E(i,j+1)-H(i,j)`,
+/// `y = F(i+1,j)-H(i,j)`, `z = H(i,j)-H(i-1,j-1)`, and 4-bit traceback flags natively in `i8`
+/// (doubling portable SIMD width to 16 lanes/vector while dropping `i16` `E`/`F`/`h_odd` arrays),
+/// accumulating `h_even` (`i16`) via `+= z as i16` and merging `row_max` on odd steps via
+/// `h_even[k + 1] + v.max(0) as i16` for exact per-row X-drop and `rem_max` pruning.
+fn banded_gotoh_align_i8<const HAS_N: bool>(
+    query: &[u8],
+    reference: &[u8],
+    cfg: &AlignConfig,
+    min_score: i32,
+    dp_trace: &mut Vec<u8>,
+) -> Option<(i32, usize, Vec<CigarOp>)> {
+    let qlen = query.len();
+    let rlen = reference.len();
+    if qlen > rlen + INDEL_HALF_BAND {
+        return None;
+    }
+    let r_used = rlen.min(qlen + INDEL_HALF_BAND);
+    let d_max = qlen + r_used;
+
+    let needed = (d_max + 1) * AD_STRIDE;
+    if dp_trace.len() < needed {
+        dp_trace.resize(needed, 0);
+    }
+
+    let q_need = qlen + Q_PAD_L + Q_PAD_R;
+    let r_need = r_used + R_PAD_L + R_PAD_R;
+    let row_need = qlen + ROW_PAD_L + ROW_PAD_R + 1;
+
+    let mut q_stack = [1u8; 256];
+    let mut r_stack = [2u8; 320];
+    let mut row_stack = [INDEL_NEG_INF_I16; 256];
+    let mut q_vec: Vec<u8>;
+    let mut r_vec: Vec<u8>;
+    let mut row_vec: Vec<i16>;
+
+    let q_pad: &mut [u8] = if q_need <= q_stack.len() {
+        &mut q_stack[..q_need]
+    } else {
+        q_vec = vec![1u8; q_need];
+        &mut q_vec
+    };
+    let r_rev_pad: &mut [u8] = if r_need <= r_stack.len() {
+        &mut r_stack[..r_need]
+    } else {
+        r_vec = vec![2u8; r_need];
+        &mut r_vec
+    };
+    let row_max: &mut [i16] = if row_need <= row_stack.len() {
+        &mut row_stack[..row_need]
+    } else {
+        row_vec = vec![INDEL_NEG_INF_I16; row_need];
+        &mut row_vec
+    };
+
+    q_pad[Q_PAD_L..Q_PAD_L + qlen].copy_from_slice(query);
+    for (dst, &src) in r_rev_pad[R_PAD_L..R_PAD_L + r_used]
+        .iter_mut()
+        .zip(reference[..r_used].iter().rev())
+    {
+        *dst = src;
+    }
+
+    let sc = ScoresI8 {
+        match_sc: cfg.match_score as i8,
+        mm_pen: cfg.mismatch_penalty as i8,
+        ambig_sc: cfg.ambig_score as i8,
+        gap_open: cfg.gap_open as i8,
+        gap_ext: cfg.gap_extend as i8,
+    };
+    let match_sc_i32 = sc.match_sc as i32;
+    let gap_open_i16 = sc.gap_open as i16;
+    let gap_ext_i16 = sc.gap_ext as i16;
+
+    let mut st = AdStateI8 {
+        h_even: [INDEL_NEG_INF_I16; AD_EVEN_LANES],
+        u_even: [INDEL_SENTINEL_HALF_I8; AD_EVEN_LANES],
+        v_even: [INDEL_SENTINEL_HALF_I8; AD_EVEN_LANES],
+        x_even: [INDEL_SENTINEL_HALF_I8; AD_EVEN_LANES],
+        y_even: [INDEL_SENTINEL_HALF_I8; AD_EVEN_LANES],
+        u_odd: [INDEL_SENTINEL_HALF_I8; AD_ODD_LANES + 2],
+        v_odd: [INDEL_SENTINEL_HALF_I8; AD_ODD_LANES + 2],
+        x_odd: [INDEL_SENTINEL_HALF_I8; AD_ODD_LANES + 2],
+        y_odd: [INDEL_SENTINEL_HALF_I8; AD_ODD_LANES + 2],
+    };
+    st.h_even[AD_HALF] = 0;
+    st.v_even[AD_HALF] = 0;
+    st.y_even[AD_HALF] = sc.gap_open;
+    st.u_even[AD_HALF] = sc.gap_open;
+    st.x_even[AD_HALF] = sc.gap_open;
+
+    let j0_hi = r_used.min(INDEL_HALF_BAND);
+    let i0_hi = qlen.min(INDEL_HALF_BAND);
+    let d_q_lo = qlen + qlen.saturating_sub(INDEL_HALF_BAND);
+    let d_q_hi = qlen + (qlen + INDEL_HALF_BAND).min(r_used);
+
+    let mut best_end_score = INDEL_NEG_INF;
+    let mut best_end_j = 0usize;
+    let mut global_peak = 0i32;
+    let mut next_check_row = 1usize;
+
+    let full_interior_end = if 2 * r_used > INDEL_HALF_BAND + 1 {
+        (2 * r_used - INDEL_HALF_BAND - 1).min(d_max)
+    } else {
+        0
+    };
+    let pre_q_end = full_interior_end.min(d_q_lo.saturating_sub(1));
+
+    let mut d = 1usize;
+    let mut dummy_rmax = [INDEL_NEG_INF_I16; AD_ODD_LANES];
+
+    // Phase 1: Ramp-up (`d = 1..=min(INDEL_HALF_BAND, d_max)`), growing width `16 -> 32 -> 48`.
+    if qlen > INDEL_HALF_BAND && r_used > INDEL_HALF_BAND {
+        phase1_band_i8::<16, 16, HAS_N>(
+            1, 13, q_pad, r_rev_pad, r_used, &mut st, dp_trace, row_max, sc,
+        );
+        phase1_band_i8::<32, 8, HAS_N>(
+            15, 29, q_pad, r_rev_pad, r_used, &mut st, dp_trace, row_max, sc,
+        );
+        phase1_band_i8::<48, 0, HAS_N>(
+            31, 47, q_pad, r_rev_pad, r_used, &mut st, dp_trace, row_max, sc,
+        );
+        d = INDEL_HALF_BAND + 1;
+    } else {
+        let phase1_end = INDEL_HALF_BAND.min(d_max);
+        while d <= phase1_end {
+            let m = d >> 1;
+            let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+            if (d & 1) == 1 {
+                let q_start = Q_PAD_L + m - AD_HALF;
+                let r_start = R_PAD_L + r_used - (m + AD_HALF);
+                if d <= 15 {
+                    ad_step_i8_odd::<16, HAS_N, false>(
+                        &q_pad[q_start + 16..],
+                        &r_rev_pad[r_start + 16..],
+                        &st.v_even[16..],
+                        &st.y_even[16..],
+                        &st.u_even[17..],
+                        &st.x_even[17..],
+                        &mut st.u_odd[17..],
+                        &mut st.v_odd[17..],
+                        &mut st.x_odd[17..],
+                        &mut st.y_odd[17..],
+                        &st.h_even[17..],
+                        &mut trace_diag[16..],
+                        &mut dummy_rmax,
+                        sc,
+                    );
+                } else if d <= 31 {
+                    ad_step_i8_odd::<32, HAS_N, false>(
+                        &q_pad[q_start + 8..],
+                        &r_rev_pad[r_start + 8..],
+                        &st.v_even[8..],
+                        &st.y_even[8..],
+                        &st.u_even[9..],
+                        &st.x_even[9..],
+                        &mut st.u_odd[9..],
+                        &mut st.v_odd[9..],
+                        &mut st.x_odd[9..],
+                        &mut st.y_odd[9..],
+                        &st.h_even[9..],
+                        &mut trace_diag[8..],
+                        &mut dummy_rmax,
+                        sc,
+                    );
+                } else {
+                    ad_step_i8_odd::<48, HAS_N, false>(
+                        &q_pad[q_start..],
+                        &r_rev_pad[r_start..],
+                        &st.v_even[0..],
+                        &st.y_even[0..],
+                        &st.u_even[1..],
+                        &st.x_even[1..],
+                        &mut st.u_odd[1..],
+                        &mut st.v_odd[1..],
+                        &mut st.x_odd[1..],
+                        &mut st.y_odd[1..],
+                        &st.h_even[1..],
+                        &mut trace_diag[0..],
+                        &mut dummy_rmax,
+                        sc,
+                    );
+                }
+                if d <= j0_hi {
+                    let t0 = AD_HALF - m;
+                    st.v_odd[t0] = 0;
+                    st.y_odd[t0] = sc.gap_open;
+                    st.u_odd[t0] = INDEL_SENTINEL_HALF_I8;
+                    st.x_odd[t0] = INDEL_SENTINEL_HALF_I8;
+                    trace_diag[t0 - 1] = 0;
+                }
+                let tc = m + 1 + AD_HALF;
+                if d <= i0_hi {
+                    st.u_odd[tc] = if d == 1 { sc.gap_open } else { sc.gap_ext };
+                    st.x_odd[tc] = sc.gap_open;
+                    st.v_odd[tc] = INDEL_SENTINEL_HALF_I8;
+                    st.y_odd[tc] = INDEL_SENTINEL_HALF_I8;
+                    trace_diag[tc - 1] = 1 | 2 | 8;
+                }
+                let t_lo = tc
+                    .saturating_sub(r_used)
+                    .max(AD_HALF.saturating_sub(m).max(1));
+                let t_hi = tc.min(AD_ODD_LANES);
+                if t_lo <= t_hi {
+                    let r_off = ROW_PAD_L + m - AD_HALF;
+                    let t_end = if d <= i0_hi && t_hi == tc {
+                        let f0 = gap_open_i16 + ((d - 1) as i16) * gap_ext_i16;
+                        row_max[r_off + tc] = row_max[r_off + tc].max(f0);
+                        t_hi - 1
+                    } else {
+                        t_hi
+                    };
+                    if t_lo <= t_end {
+                        for t in t_lo..=t_end {
+                            let hv = st.h_even[t].wrapping_add(st.v_odd[t] as i16);
+                            row_max[r_off + t] = row_max[r_off + t].max(hv);
+                        }
+                    }
+                }
+                if d >= d_q_lo && d <= d_q_hi {
+                    let tq = qlen + AD_HALF - m;
+                    let hv = if d == qlen {
+                        (gap_open_i16 + ((qlen - 1) as i16) * gap_ext_i16) as i32
+                    } else {
+                        st.h_even[tq].wrapping_add(st.v_odd[tq] as i16) as i32
+                    };
+                    if hv > best_end_score {
+                        best_end_score = hv;
+                        best_end_j = d - qlen;
+                    }
+                }
+            } else {
+                let q_start = Q_PAD_L + m - AD_HALF - 1;
+                let r_start = R_PAD_L + r_used - (m + AD_HALF);
+                if d <= 14 {
+                    ad_step_i8_even::<16, HAS_N>(
+                        &q_pad[q_start + 16..],
+                        &r_rev_pad[r_start + 16..],
+                        &st.v_odd[16..],
+                        &st.y_odd[16..],
+                        &st.u_odd[17..],
+                        &st.x_odd[17..],
+                        &mut st.u_even[16..],
+                        &mut st.v_even[16..],
+                        &mut st.x_even[16..],
+                        &mut st.y_even[16..],
+                        &mut st.h_even[16..],
+                        &mut trace_diag[16..],
+                        sc,
+                    );
+                } else if d <= 30 {
+                    ad_step_i8_even::<32, HAS_N>(
+                        &q_pad[q_start + 8..],
+                        &r_rev_pad[r_start + 8..],
+                        &st.v_odd[8..],
+                        &st.y_odd[8..],
+                        &st.u_odd[9..],
+                        &st.x_odd[9..],
+                        &mut st.u_even[8..],
+                        &mut st.v_even[8..],
+                        &mut st.x_even[8..],
+                        &mut st.y_even[8..],
+                        &mut st.h_even[8..],
+                        &mut trace_diag[8..],
+                        sc,
+                    );
+                } else {
+                    ad_step_i8_even::<48, HAS_N>(
+                        &q_pad[q_start..],
+                        &r_rev_pad[r_start..],
+                        &st.v_odd[0..],
+                        &st.y_odd[0..],
+                        &st.u_odd[1..],
+                        &st.x_odd[1..],
+                        &mut st.u_even[0..],
+                        &mut st.v_even[0..],
+                        &mut st.x_even[0..],
+                        &mut st.y_even[0..],
+                        &mut st.h_even[0..],
+                        &mut trace_diag[0..],
+                        sc,
+                    );
+                    let qb = q_pad[q_start + AD_ODD_LANES];
+                    let rb = r_rev_pad[r_start + AD_ODD_LANES];
+                    let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+                    if HAS_N && (qb == b'N' || rb == b'N') {
+                        sub = sc.ambig_sc;
+                    }
+                    let b = st.y_odd[AD_ODD_LANES].wrapping_add(st.v_odd[AD_ODD_LANES]);
+                    let z = sub.max(b);
+                    st.h_even[AD_ODD_LANES] = st.h_even[AD_ODD_LANES].wrapping_add(z as i16);
+                    st.u_even[AD_ODD_LANES] = z.wrapping_sub(st.v_odd[AD_ODD_LANES]);
+                    st.x_even[AD_ODD_LANES] = sc.gap_open;
+                    trace_diag[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
+                }
+                if d <= j0_hi {
+                    let t0 = AD_HALF - m;
+                    st.h_even[t0] = 0;
+                    st.v_even[t0] = 0;
+                    st.y_even[t0] = sc.gap_open;
+                    st.u_even[t0] = INDEL_SENTINEL_HALF_I8;
+                    st.x_even[t0] = INDEL_SENTINEL_HALF_I8;
+                    trace_diag[t0] = 0;
+                }
+                if d <= i0_hi {
+                    let tc = m + AD_HALF;
+                    let f0 = gap_open_i16 + ((d - 1) as i16) * gap_ext_i16;
+                    st.h_even[tc] = f0;
+                    st.u_even[tc] = sc.gap_ext;
+                    st.x_even[tc] = sc.gap_open;
+                    st.v_even[tc] = INDEL_SENTINEL_HALF_I8;
+                    st.y_even[tc] = INDEL_SENTINEL_HALF_I8;
+                    trace_diag[tc] = 1 | 2 | 8;
+                }
+                let j_top = m + AD_HALF;
+                let t_lo = j_top.saturating_sub(r_used).max(AD_HALF - m);
+                let t_hi = j_top.min(AD_ODD_LANES);
+                if t_lo <= t_hi {
+                    let r_off = ROW_PAD_L + m - AD_HALF;
+                    for t in t_lo..=t_hi {
+                        row_max[r_off + t] = row_max[r_off + t].max(st.h_even[t]);
+                    }
+                }
+                if d >= d_q_lo && d <= d_q_hi {
+                    let tq = qlen + AD_HALF - m;
+                    let hv = st.h_even[tq] as i32;
+                    if hv > best_end_score {
+                        best_end_score = hv;
+                        best_end_j = d - qlen;
+                    }
+                }
+            }
+            let done_d = next_check_row + (next_check_row + INDEL_HALF_BAND).min(r_used);
+            if d == done_d {
+                let rm = row_max[ROW_PAD_L + next_check_row] as i32;
+                if rm > global_peak {
+                    global_peak = rm;
+                }
+                if rm < global_peak - INDEL_X_DROP {
+                    return None;
+                }
+                let rem_max = ((qlen - next_check_row) as i32) * match_sc_i32;
+                if rm + rem_max < min_score {
+                    return None;
+                }
+                next_check_row += 1;
+            }
+            d += 1;
+        }
+    }
+
+    // Phase 2 entry: odd `d = INDEL_HALF_BAND + 1` (aligns loop to even/odd pairs).
+    if d <= full_interior_end && (d & 1) == 1 {
+        let m = d >> 1;
+        let q_start = Q_PAD_L + m - AD_HALF;
+        let r_start = R_PAD_L + r_used - (m + AD_HALF);
+        let r_off = ROW_PAD_L + m - AD_HALF + 1;
+        let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+        ad_step_i8_odd::<48, HAS_N, true>(
+            &q_pad[q_start..],
+            &r_rev_pad[r_start..],
+            &st.v_even[0..],
+            &st.y_even[0..],
+            &st.u_even[1..],
+            &st.x_even[1..],
+            &mut st.u_odd[1..],
+            &mut st.v_odd[1..],
+            &mut st.x_odd[1..],
+            &mut st.y_odd[1..],
+            &st.h_even[1..],
+            &mut trace_diag[0..],
+            &mut row_max[r_off..],
+            sc,
+        );
+        if d >= d_q_lo && d <= d_q_hi {
+            let tq = qlen + AD_HALF - m;
+            let hv = st.h_even[tq].wrapping_add(st.v_odd[tq] as i16) as i32;
+            if hv > best_end_score {
+                best_end_score = hv;
+                best_end_j = d - qlen;
+            }
+        }
+        d += 1;
+    }
+
+    // Phase 2a: Hot paired `(even, odd)` interior before `i == qlen` enters the band.
+    if d < pre_q_end {
+        if !phase2_loop_i8::<48, HAS_N, false>(
+            d,
+            pre_q_end,
+            qlen,
+            r_used,
+            d_q_lo,
+            d_q_hi,
+            min_score,
+            q_pad,
+            r_rev_pad,
+            &mut st,
+            dp_trace,
+            row_max,
+            sc,
+            &mut global_peak,
+            &mut next_check_row,
+            &mut best_end_score,
+            &mut best_end_j,
+        ) {
+            return None;
+        }
+        d += (pre_q_end - d).div_ceil(2) * 2;
+    }
+
+    // Phase 2b: Paired interior after `i == qlen` enters, shrinking active width `48 -> 32 -> 16`.
+    let p2b_48_end = full_interior_end.min(2 * qlen.saturating_sub(6));
+    if d < p2b_48_end {
+        if !phase2_loop_i8::<48, HAS_N, true>(
+            d,
+            p2b_48_end,
+            qlen,
+            r_used,
+            d_q_lo,
+            d_q_hi,
+            min_score,
+            q_pad,
+            r_rev_pad,
+            &mut st,
+            dp_trace,
+            row_max,
+            sc,
+            &mut global_peak,
+            &mut next_check_row,
+            &mut best_end_score,
+            &mut best_end_j,
+        ) {
+            return None;
+        }
+        d += (p2b_48_end - d).div_ceil(2) * 2;
+    }
+
+    let p2b_32_end = full_interior_end.min(2 * (qlen + 10));
+    if d < p2b_32_end {
+        if !phase2_loop_i8::<32, HAS_N, true>(
+            d,
+            p2b_32_end,
+            qlen,
+            r_used,
+            d_q_lo,
+            d_q_hi,
+            min_score,
+            q_pad,
+            r_rev_pad,
+            &mut st,
+            dp_trace,
+            row_max,
+            sc,
+            &mut global_peak,
+            &mut next_check_row,
+            &mut best_end_score,
+            &mut best_end_j,
+        ) {
+            return None;
+        }
+        d += (p2b_32_end - d).div_ceil(2) * 2;
+    }
+
+    if d < full_interior_end {
+        if !phase2_loop_i8::<16, HAS_N, true>(
+            d,
+            full_interior_end,
+            qlen,
+            r_used,
+            d_q_lo,
+            d_q_hi,
+            min_score,
+            q_pad,
+            r_rev_pad,
+            &mut st,
+            dp_trace,
+            row_max,
+            sc,
+            &mut global_peak,
+            &mut next_check_row,
+            &mut best_end_score,
+            &mut best_end_j,
+        ) {
+            return None;
+        }
+        d += (full_interior_end - d).div_ceil(2) * 2;
+    }
+
+    // Single final corner cell `(qlen, qlen + INDEL_HALF_BAND)` when `r_used == qlen + INDEL_HALF_BAND`.
+    if d == d_max && r_used == qlen + INDEL_HALF_BAND && d > INDEL_HALF_BAND {
+        let qb = query[qlen - 1];
+        let rb = reference[r_used - 1];
+        let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+        if HAS_N && (qb == b'N' || rb == b'N') {
+            sub = sc.ambig_sc;
+        }
+        let a = st.x_odd[1].wrapping_add(st.u_odd[1]);
+        let z = sub.max(a);
+        let h_sc = st.h_even[0].wrapping_add(z as i16);
+        dp_trace[d * AD_STRIDE] = (a > sub) as u8;
+        let rm = row_max[ROW_PAD_L + qlen].max(h_sc) as i32;
+        if rm > global_peak {
+            global_peak = rm;
+        }
+        if rm < global_peak - INDEL_X_DROP || rm < min_score {
+            return None;
+        }
+        let hv = h_sc as i32;
+        if hv > best_end_score {
+            best_end_score = hv;
+            best_end_j = r_used;
+        }
+        if best_end_score < min_score || best_end_j == 0 {
+            return None;
+        }
+        return Some(banded_gotoh_traceback_ad_i8(
+            dp_trace,
+            qlen,
+            best_end_score,
+            best_end_j,
+        ));
+    }
+
+    // Phase 3: Remaining anti-diagonals when `r_used < qlen + INDEL_HALF_BAND`.
+    while d <= d_max {
+        let m = d >> 1;
+        let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+        if (d & 1) == 1 {
+            let q_start = Q_PAD_L + m - AD_HALF;
+            let r_start = R_PAD_L + r_used - (m + AD_HALF);
+            ad_step_i8_odd::<48, HAS_N, false>(
+                &q_pad[q_start..],
+                &r_rev_pad[r_start..],
+                &st.v_even[0..],
+                &st.y_even[0..],
+                &st.u_even[1..],
+                &st.x_even[1..],
+                &mut st.u_odd[1..],
+                &mut st.v_odd[1..],
+                &mut st.x_odd[1..],
+                &mut st.y_odd[1..],
+                &st.h_even[1..],
+                &mut trace_diag[0..],
+                &mut dummy_rmax,
+                sc,
+            );
+            let j_top = m + 1 + AD_HALF;
+            let t_lo = j_top.saturating_sub(r_used).max(1);
+            let t_hi = j_top.min(AD_ODD_LANES);
+            if t_lo <= t_hi {
+                let r_off = ROW_PAD_L + m - AD_HALF;
+                for t in t_lo..=t_hi {
+                    let hv = st.h_even[t].wrapping_add(st.v_odd[t] as i16);
+                    row_max[r_off + t] = row_max[r_off + t].max(hv);
+                }
+            }
+            if d >= d_q_lo && d <= d_q_hi {
+                let tq = qlen + AD_HALF - m;
+                let hv = st.h_even[tq].wrapping_add(st.v_odd[tq] as i16) as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
+                }
+            }
+        } else {
+            let q_start = Q_PAD_L + m - AD_HALF - 1;
+            let r_start = R_PAD_L + r_used - (m + AD_HALF);
+            ad_step_i8_even::<48, HAS_N>(
+                &q_pad[q_start..],
+                &r_rev_pad[r_start..],
+                &st.v_odd[0..],
+                &st.y_odd[0..],
+                &st.u_odd[1..],
+                &st.x_odd[1..],
+                &mut st.u_even[0..],
+                &mut st.v_even[0..],
+                &mut st.x_even[0..],
+                &mut st.y_even[0..],
+                &mut st.h_even[0..],
+                &mut trace_diag[0..],
+                sc,
+            );
+            let qb = q_pad[q_start + AD_ODD_LANES];
+            let rb = r_rev_pad[r_start + AD_ODD_LANES];
+            let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = sc.ambig_sc;
+            }
+            let b = st.y_odd[AD_ODD_LANES].wrapping_add(st.v_odd[AD_ODD_LANES]);
+            let z = sub.max(b);
+            st.h_even[AD_ODD_LANES] = st.h_even[AD_ODD_LANES].wrapping_add(z as i16);
+            st.u_even[AD_ODD_LANES] = z.wrapping_sub(st.v_odd[AD_ODD_LANES]);
+            st.x_even[AD_ODD_LANES] = sc.gap_open;
+            trace_diag[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
+
+            let j_top = m + AD_HALF;
+            let t_lo = j_top.saturating_sub(r_used);
+            let t_hi = j_top.min(AD_ODD_LANES);
+            if t_lo <= t_hi {
+                let r_off = ROW_PAD_L + m - AD_HALF;
+                for t in t_lo..=t_hi {
+                    row_max[r_off + t] = row_max[r_off + t].max(st.h_even[t]);
+                }
+            }
+            if d >= d_q_lo && d <= d_q_hi {
+                let tq = qlen + AD_HALF - m;
+                let hv = st.h_even[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
+                }
+            }
+        }
+        if next_check_row <= qlen {
+            let done_d = next_check_row + (next_check_row + INDEL_HALF_BAND).min(r_used);
+            if d == done_d {
+                let rm = row_max[ROW_PAD_L + next_check_row] as i32;
+                if rm > global_peak {
+                    global_peak = rm;
+                }
+                if rm < global_peak - INDEL_X_DROP {
+                    return None;
+                }
+                let rem_max = ((qlen - next_check_row) as i32) * match_sc_i32;
+                if rm + rem_max < min_score {
+                    return None;
+                }
+                next_check_row += 1;
+            }
+        }
+        d += 1;
+    }
+
+    if best_end_score < min_score || best_end_j == 0 {
+        return None;
+    }
+    Some(banded_gotoh_traceback_ad_i8(
+        dp_trace,
+        qlen,
+        best_end_score,
+        best_end_j,
+    ))
+}
+
 /// Pure-Rust banded affine-gap Gotoh global-query / free-end-reference aligner (`HALF_BAND = 40`,
 /// `BW = 81`, `X_DROP = 100`) aligning `query` against `reference` starting near expected diagonal
 /// `ref_start_est = 0` (i.e., `query[0]` starts within `±INDEL_HALF_BAND` of `reference[0]`).
@@ -1741,7 +2996,13 @@ pub fn banded_gotoh_align(
     }
     let r_used = rlen.min(qlen + INDEL_HALF_BAND);
     let has_n = query.contains(&b'N') || reference[..r_used].contains(&b'N');
-    if has_n {
+    if indel_fits_i8(cfg) {
+        if has_n {
+            banded_gotoh_align_i8::<true>(query, reference, cfg, min_score, dp_trace)
+        } else {
+            banded_gotoh_align_i8::<false>(query, reference, cfg, min_score, dp_trace)
+        }
+    } else if has_n {
         banded_gotoh_align_i16::<true>(query, reference, cfg, min_score, dp_trace)
     } else {
         banded_gotoh_align_i16::<false>(query, reference, cfg, min_score, dp_trace)
