@@ -43,7 +43,7 @@ use crate::rescue::{
     MAX_RESCUE_CLIP_LEN, MIN_BOUNDARY_CLIP_LEN, MIN_RESCUE_CLIP_LEN,
 };
 use langur_core::align::seed::{
-    collect_seeds_from_mins, collect_seeds_from_mins_pair, GeneAnchor,
+    collect_seeds_from_mins, collect_seeds_from_mins_pair, GeneAnchor, GeneCandidate,
 };
 use langur_core::align::{
     align_paired_reads, align_single_read, AlignConfig, AlignScratch,
@@ -4331,6 +4331,63 @@ fn process_paired_chunk(
     );
 }
 
+/// Decide whether an unmapped paired-end mate needs `collect_seeds_from_mins`
+/// to repopulate independent per-mate `gene_candidates`, sorting `cands` in
+/// place by `sort_key` whenever `align_paired_reads` already populated every
+/// candidate that downstream indel rescue and fusion screening can observe.
+#[inline]
+fn prepare_unmapped_mate_candidates(
+    seq_len: usize,
+    s_n: u32,
+    s_h: u32,
+    other_h: u32,
+    can_split: bool,
+    max_cands: usize,
+    cands: &mut [GeneCandidate],
+) -> bool {
+    let c_len = cands.len();
+    // 1. All Pass-1 candidates (and their anchors) are already present from
+    //    `align_paired_reads`: sorting in place reproduces `collect_seeds_from_mins`
+    //    bit-identically with zero `.lidx` lookups.
+    if c_len == s_n as usize {
+        if c_len >= 2 && !cands.is_sorted_by_key(|c| c.sort_key) {
+            cands.sort_unstable_by_key(|c| c.sort_key);
+        }
+        return false;
+    }
+    // 2. If split-fusion is impossible on this mate and `cands` is empty
+    //    (`n_matched == 0`), only single-mate indel rescue (`>= 4`) or discordant
+    //    spanning fusion (`>= 3` on both mates) can use this mate.
+    if !can_split && c_len == 0 {
+        return s_h >= 4 || (s_h >= 3 && other_h >= 3);
+    }
+    // 3. On reads > 85 bp with max hit count < 2 (`!can_split` already holds and
+    //    `c_len > 0`): split fusion (`min_seed_hits = 2`), spanning (`>= 3`), and
+    //    single-mate indel rescue (`>= 4`) are all impossible; only concordant
+    //    2-mate indel rescue (`1 + >=3 >= 4`) can observe full candidate order.
+    if seq_len > 85 && s_h < 2 {
+        return other_h >= 3;
+    }
+    // 4. Partial-rescue completeness for `2 <= s_h <= 4` on reads > 85 bp:
+    //    when `other_h < 4` and `max_cands >= 4`, `collect_paired_seeds_from_mins`
+    //    already populated up to the top 4 candidates with `hit_count >= 2 &&
+    //    2 * hit_count >= s_h` (every `hit_count >= 2` candidate in the top 4).
+    //    If `1..4` candidates in `cands` have `hit_count >= 2`, then EVERY Pass-1
+    //    candidate with `hit_count >= 2` is already present; as long as no 1-hit
+    //    matched candidate could pair with `other_h == 3` in concordant indel
+    //    rescue (`other_h < 3 || c_len == n_ge2`), sorting in place is exact.
+    if seq_len > 85 && (2..=4).contains(&s_h) && other_h < 4 && max_cands >= 4 {
+        let n_ge2 = cands.iter().filter(|c| c.hit_count() >= 2).count();
+        if (1..4).contains(&n_ge2) && (other_h < 3 || c_len == n_ge2) {
+            if c_len >= 2 && !cands.is_sorted_by_key(|c| c.sort_key) {
+                cands.sort_unstable_by_key(|c| c.sort_key);
+            }
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_paired_chunk_with_joint(
     idx: &MmapIndex,
@@ -4514,28 +4571,39 @@ pub(crate) fn process_paired_chunk_with_joint(
                 // Starting in `langur-core 1.6.1`, `align_paired_reads` intersects Pass-1 R1∩R2
                 // before Pass-2 anchor building, so `gene_candidates` on discordant/fusion/unmapped
                 // pairs omits non-intersecting partner genes (spanning pairs and split-fusion reads).
-                // Use `pass1_gene_count` and `pass1_max_hits` to skip redundant `.lidx` re-probing
-                // on 0-hit microbial/intronic/intergenic pairs, 1-2 hit noise, and same-gene pairs,
-                // repopulating independent per-mate candidates ONLY when a split fusion (>= 2 genes)
-                // or discordant spanning pair (both mates >= 3 hits on distinct genes) is possible.
+                // Use `pass1_gene_count`, `pass1_max_hits`, and already-populated `gene_candidates`
+                // to skip `.lidx` re-probing (and downstream rescue/fusion calls) whenever no
+                // downstream path can trigger or every observable candidate is already present.
                 let k = idx.header().minimizer_k as usize;
                 if s1.len() >= 12 && s2.len() >= 12 && (s1.len() >= k || s2.len() >= k) {
                     let s1_n = ws.scratch.seed.pass1_gene_count;
                     let s2_n = ws.scratch.seed_r2.pass1_gene_count;
                     let s1_h = ws.scratch.seed.pass1_max_hits;
                     let s2_h = ws.scratch.seed_r2.pass1_max_hits;
-                    if s1_n > 0 || s2_n > 0 {
-                        // Repopulate per-mate `gene_candidates` whenever:
-                        // - a mate hit `>= 2` genes (potential split fusion), OR
-                        // - a mate had `>= 3` CSG hits and `R1 ∩ R2` intersection emptied its
-                        //   `gene_candidates` (discordant spanning fusion, retained-intron
-                        //   splice-flank read with an intronic mate, or long-ITD split read).
-                        // Same-gene concordant-seeded unmapped pairs already have populated
-                        // `gene_candidates`, so `is_empty()` avoids redundant work there too!
-                        let need_r1 = s1_n >= 2
-                            || (s1_h >= 3 && ws.scratch.seed.gene_candidates.is_empty());
-                        let need_r2 = s2_n >= 2
-                            || (s2_h >= 3 && ws.scratch.seed_r2.gene_candidates.is_empty());
+                    let can_indel = s1_h.saturating_add(s2_h) >= 4;
+                    let can_split_r1 =
+                        s1_n >= 2 && s1.len() >= 40 && (s1_h >= 2 || s1.len() <= 85);
+                    let can_split_r2 =
+                        s2_n >= 2 && s2.len() >= 40 && (s2_h >= 2 || s2.len() <= 85);
+                    if can_indel || can_split_r1 || can_split_r2 {
+                        let need_r1 = prepare_unmapped_mate_candidates(
+                            s1.len(),
+                            s1_n,
+                            s1_h,
+                            s2_h,
+                            can_split_r1,
+                            align_cfg.max_gene_candidates,
+                            &mut ws.scratch.seed.gene_candidates,
+                        );
+                        let need_r2 = prepare_unmapped_mate_candidates(
+                            s2.len(),
+                            s2_n,
+                            s2_h,
+                            s1_h,
+                            can_split_r2,
+                            align_cfg.max_gene_candidates,
+                            &mut ws.scratch.seed_r2.gene_candidates,
+                        );
                         if need_r1 || need_r2 {
                             let (r1_s, r1_a, r2_s, r2_a) = match align_cfg.strand_mode {
                                 StrandMode::ForwardFR => {
@@ -4592,34 +4660,38 @@ pub(crate) fn process_paired_chunk_with_joint(
                         if !ws.scratch.seed.gene_candidates.is_empty()
                             || !ws.scratch.seed_r2.gene_candidates.is_empty()
                         {
-                            rescue_unmapped_pair_indels(
-                                idx,
-                                decoy_mask,
-                                &ws.scratch,
-                                s1,
-                                q1,
-                                s2,
-                                q2,
-                                align_cfg,
-                                cfg.min_bq,
-                                &mut ws.acc,
-                                &mut ws.chunk_clips,
-                                &mut ws.indel_scratch,
-                                &mut ws.buf_a,
-                                &mut ws.buf_b,
-                            );
-                            screen_unmapped_pair_for_fusions(
-                                idx,
-                                decoy_mask,
-                                &mut ws.scratch,
-                                s1,
-                                s2,
-                                align_cfg,
-                                cfg.paralog_margin,
-                                cfg.decoy_margin,
-                                &mut ws.buf_a,
-                                &mut ws.acc.fusions,
-                            );
+                            if can_indel {
+                                rescue_unmapped_pair_indels(
+                                    idx,
+                                    decoy_mask,
+                                    &ws.scratch,
+                                    s1,
+                                    q1,
+                                    s2,
+                                    q2,
+                                    align_cfg,
+                                    cfg.min_bq,
+                                    &mut ws.acc,
+                                    &mut ws.chunk_clips,
+                                    &mut ws.indel_scratch,
+                                    &mut ws.buf_a,
+                                    &mut ws.buf_b,
+                                );
+                            }
+                            if can_split_r1 || can_split_r2 || (s1_h >= 3 && s2_h >= 3) {
+                                screen_unmapped_pair_for_fusions(
+                                    idx,
+                                    decoy_mask,
+                                    &mut ws.scratch,
+                                    s1,
+                                    s2,
+                                    align_cfg,
+                                    cfg.paralog_margin,
+                                    cfg.decoy_margin,
+                                    &mut ws.buf_a,
+                                    &mut ws.acc.fusions,
+                                );
+                            }
                         }
                     }
                 }
