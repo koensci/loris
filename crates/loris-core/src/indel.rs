@@ -17,7 +17,16 @@ use std::ops::Deref;
 /// 3–24 bp ex20ins) from both left-anchored and right-anchored reads.
 pub const INDEL_HALF_BAND: usize = 48;
 const INDEL_BW: usize = 2 * INDEL_HALF_BAND + 1; // 97
-const INDEL_E_LEN: usize = INDEL_BW - 1; // 96 (12 x 8-lane i16 NEON vectors)
+const AD_HALF: usize = INDEL_HALF_BAND / 2; // 24
+const AD_EVEN_LANES: usize = INDEL_HALF_BAND + 1; // 49
+const AD_ODD_LANES: usize = INDEL_HALF_BAND; // 48
+const AD_STRIDE: usize = AD_EVEN_LANES; // 49
+const Q_PAD_L: usize = AD_HALF + 2;
+const Q_PAD_R: usize = INDEL_HALF_BAND + 2;
+const R_PAD_L: usize = INDEL_HALF_BAND + 2;
+const R_PAD_R: usize = INDEL_HALF_BAND + 2;
+const ROW_PAD_L: usize = AD_HALF + 2;
+const ROW_PAD_R: usize = INDEL_HALF_BAND + 2;
 const INDEL_NEG_INF: i32 = -1_000_000_000;
 const INDEL_NEG_INF_I16: i16 = -24_000;
 /// Wide X-drop threshold (`100`) so a 24 bp deletion (affine cost `-29`) or 36 bp indel (`-41`)
@@ -712,15 +721,157 @@ fn banded_gotoh_traceback(
     (best_end_score, cj, ops_rev)
 }
 
-/// SIMD-friendly `i16` banded Gotoh affine-gap DP (`BW = 81`, `const HAS_N: bool`).
+/// Anti-diagonal traceback for `banded_gotoh_align_i16`.
 ///
-/// Key properties (bitwise identical to `banded_gotoh_align_i32`):
-/// - Contiguous `[i16; 81]` outer-loop `h`/`f` arrays with in-place `f[k]` update (`f[80] = NEG_INF`).
-/// - Inline Kogge-Stone horizontal `E` affine prefix-max (shifts `1, 2, 4, 8, 16, 32, 64`) using
-///   `saturating_add` and self-padded leading lanes (no `-31_000` constants).
-/// - `h[k + 1]` updated before direct `trace_row` bit-packing, decoupling the loop-carried
-///   `h -> df -> E -> h` critical path from traceback and removing intermediate `tb_out` copies.
-/// - Exact `diag > E > F` tie-breaking via `-1`/`0` `i16` mask: `e_wins = e_sc > d_sc + df_m`.
+/// Each byte encodes 4 independent flags per cell:
+/// - bit 0 (`1`): `max(E, F) > diag` (`0` = diag, `1` = gap)
+/// - bit 1 (`2`): `F > E` (when bit 0 is set: `0` = E deletion, `1` = F insertion)
+/// - bit 2 (`4`): `ext_e >= open_e`
+/// - bit 3 (`8`): `ext_f >= open_f`
+#[inline]
+fn banded_gotoh_traceback_ad(
+    dp_trace: &[u8],
+    qlen: usize,
+    best_end_score: i32,
+    best_end_j: usize,
+) -> (i32, usize, Vec<CigarOp>) {
+    let mut ops_rev: Vec<CigarOp> = Vec::with_capacity(16);
+    let mut ci = qlen;
+    let mut cj = best_end_j;
+    let mut state = 0u8; // 0 = H, 1 = E (del from ref, j--), 2 = F (ins in query, i--)
+
+    while ci > 0 {
+        let d = ci + cj;
+        let t = ci + AD_HALF - ((d + 1) >> 1);
+        let tb = dp_trace[d * AD_STRIDE + t];
+        if state == 0 {
+            if (tb & 1) == 0 {
+                push_op(&mut ops_rev, CigarOp::M(1));
+                ci -= 1;
+                cj -= 1;
+            } else if (tb & 2) == 0 {
+                state = 1;
+            } else {
+                state = 2;
+            }
+        } else if state == 1 {
+            push_op(&mut ops_rev, CigarOp::D(1));
+            cj -= 1;
+            if (tb & 4) == 0 {
+                state = 0;
+            }
+        } else {
+            push_op(&mut ops_rev, CigarOp::I(1));
+            ci -= 1;
+            if (tb & 8) == 0 {
+                state = 0;
+            }
+        }
+    }
+    ops_rev.reverse();
+    (best_end_score, cj, ops_rev)
+}
+
+/// Fixed-width `N`-lane (`N` in `{16, 32, 48}`) anti-diagonal Gotoh DP kernel.
+///
+/// Every lane on anti-diagonal `d = i + j` depends only on `d - 2` (`h_diag`) and `d - 1`
+/// (`h_prev`, `f_up`, `e_left`), so all `N` lanes execute with zero loop-carried dependencies.
+/// When `PAIR_RMAX` is true (odd step of an even+odd pair), merges both `h_prev[k + 1]`
+/// (the preceding even diagonal's cells for rows `m - 23..=m + 24`) and the new odd `h_sc`
+/// into `rmax_out`, halving `row_max` memory traffic in the hot interior.
+#[allow(clippy::too_many_arguments)]
+fn ad_step_n<const N: usize, const HAS_N: bool, const PAIR_RMAX: bool>(
+    q_slice: &[u8],
+    r_slice: &[u8],
+    h_diag: &mut [i16],
+    h_prev: &[i16],
+    f_up: &[i16],
+    e_left: &[i16],
+    f_out: &mut [i16],
+    e_out: &mut [i16],
+    trace_out: &mut [u8],
+    rmax_out: &mut [i16],
+    match_sc: i16,
+    mm_pen: i16,
+    ambig_sc: i16,
+    gap_open: i16,
+    gap_ext: i16,
+) {
+    let q_sl: &[u8; N] = q_slice[..N].try_into().unwrap();
+    let r_sl: &[u8; N] = r_slice[..N].try_into().unwrap();
+    let hd: &mut [i16; N] = (&mut h_diag[..N]).try_into().unwrap();
+    let hp_up: &[i16; N] = h_prev[..N].try_into().unwrap();
+    let hp_lt: &[i16; N] = h_prev[1..N + 1].try_into().unwrap();
+    let fu: &[i16; N] = f_up[..N].try_into().unwrap();
+    let el: &[i16; N] = e_left[..N].try_into().unwrap();
+    let fo: &mut [i16; N] = (&mut f_out[..N]).try_into().unwrap();
+    let eo: &mut [i16; N] = (&mut e_out[..N]).try_into().unwrap();
+    let tr: &mut [u8; N] = (&mut trace_out[..N]).try_into().unwrap();
+    if PAIR_RMAX {
+        let rm: &mut [i16; N] = (&mut rmax_out[..N]).try_into().unwrap();
+        for k in 0..N {
+            let qb = q_sl[k];
+            let rb = r_sl[k];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let diag = hd[k].saturating_add(sub);
+            let open_f = hp_up[k].saturating_add(gap_open);
+            let ext_f = fu[k].saturating_add(gap_ext);
+            let f_sc = ext_f.max(open_f);
+            let h_left_v = hp_lt[k];
+            let open_e = h_left_v.saturating_add(gap_open);
+            let ext_e = el[k].saturating_add(gap_ext);
+            let e_sc = ext_e.max(open_e);
+            let ef_sc = e_sc.max(f_sc);
+            let h_sc = diag.max(ef_sc);
+            hd[k] = h_sc;
+            fo[k] = f_sc;
+            eo[k] = e_sc;
+            rm[k] = rm[k].max(h_sc.max(h_left_v));
+            tr[k] = ((ef_sc > diag) as u8)
+                | (((f_sc > e_sc) as u8) << 1)
+                | (((ext_e >= open_e) as u8) << 2)
+                | (((ext_f >= open_f) as u8) << 3);
+        }
+    } else {
+        for k in 0..N {
+            let qb = q_sl[k];
+            let rb = r_sl[k];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let diag = hd[k].saturating_add(sub);
+            let open_f = hp_up[k].saturating_add(gap_open);
+            let ext_f = fu[k].saturating_add(gap_ext);
+            let f_sc = ext_f.max(open_f);
+            let open_e = hp_lt[k].saturating_add(gap_open);
+            let ext_e = el[k].saturating_add(gap_ext);
+            let e_sc = ext_e.max(open_e);
+            let ef_sc = e_sc.max(f_sc);
+            let h_sc = diag.max(ef_sc);
+            hd[k] = h_sc;
+            fo[k] = f_sc;
+            eo[k] = e_sc;
+            tr[k] = ((ef_sc > diag) as u8)
+                | (((f_sc > e_sc) as u8) << 1)
+                | (((ext_e >= open_e) as u8) << 2)
+                | (((ext_f >= open_f) as u8) << 3);
+        }
+    }
+}
+
+/// Anti-diagonal (`d = i + j`) `i16` banded Gotoh affine-gap DP (`±INDEL_HALF_BAND`,
+/// `const HAS_N: bool`), bitwise identical to `banded_gotoh_align_i32`.
+///
+/// Reverses `reference[..r_used]` once into a stack-padded buffer so `query`, `ref_rev`,
+/// `row_max`, and anti-diagonal traceback writes are all contiguous unit-stride slices.
+/// Each anti-diagonal updates at most 48 SIMD lanes in a single pass with zero horizontal
+/// loop-carried dependencies, shrinking width (`16 -> 32 -> 48 -> 32 -> 16`) across the
+/// triangular ramp-up and ramp-down corners and checking exact per-row X-drop/`min_score`
+/// as each row completes.
 fn banded_gotoh_align_i16<const HAS_N: bool>(
     query: &[u8],
     reference: &[u8],
@@ -730,264 +881,839 @@ fn banded_gotoh_align_i16<const HAS_N: bool>(
 ) -> Option<(i32, usize, Vec<CigarOp>)> {
     let qlen = query.len();
     let rlen = reference.len();
+    if qlen > rlen + INDEL_HALF_BAND {
+        return None;
+    }
+    let r_used = rlen.min(qlen + INDEL_HALF_BAND);
+    let d_max = qlen + r_used;
+
+    let needed = (d_max + 1) * AD_STRIDE;
+    if dp_trace.len() < needed {
+        dp_trace.resize(needed, 0);
+    }
+
+    let q_need = qlen + Q_PAD_L + Q_PAD_R;
+    let r_need = r_used + R_PAD_L + R_PAD_R;
+    let row_need = qlen + ROW_PAD_L + ROW_PAD_R + 1;
+
+    // Pad with distinct non-DNA sentinels (`1u8` vs `2u8`) so out-of-bounds lanes never match.
+    let mut q_stack = [1u8; 256];
+    let mut r_stack = [2u8; 320];
+    let mut row_stack = [INDEL_NEG_INF_I16; 256];
+    let mut q_vec: Vec<u8>;
+    let mut r_vec: Vec<u8>;
+    let mut row_vec: Vec<i16>;
+
+    let q_pad: &mut [u8] = if q_need <= q_stack.len() {
+        &mut q_stack[..q_need]
+    } else {
+        q_vec = vec![1u8; q_need];
+        &mut q_vec
+    };
+    let r_rev_pad: &mut [u8] = if r_need <= r_stack.len() {
+        &mut r_stack[..r_need]
+    } else {
+        r_vec = vec![2u8; r_need];
+        &mut r_vec
+    };
+    let row_max: &mut [i16] = if row_need <= row_stack.len() {
+        &mut row_stack[..row_need]
+    } else {
+        row_vec = vec![INDEL_NEG_INF_I16; row_need];
+        &mut row_vec
+    };
+
+    q_pad[Q_PAD_L..Q_PAD_L + qlen].copy_from_slice(query);
+    for (dst, &src) in r_rev_pad[R_PAD_L..R_PAD_L + r_used]
+        .iter_mut()
+        .zip(reference[..r_used].iter().rev())
+    {
+        *dst = src;
+    }
 
     let match_sc = cfg.match_score as i16;
     let mm_pen = cfg.mismatch_penalty as i16;
     let ambig_sc = cfg.ambig_score as i16;
     let gap_open = cfg.gap_open as i16;
     let gap_ext = cfg.gap_extend as i16;
-    let g1 = gap_ext;
-    let g2 = gap_ext * 2;
-    let g4 = gap_ext * 4;
-    let g8 = gap_ext * 8;
-    let g16 = gap_ext * 16;
-    let g32 = gap_ext * 32;
-    let g64 = gap_ext * 64;
 
-    let needed = (qlen + 1) * INDEL_BW;
-    if dp_trace.len() < needed {
-        dp_trace.resize(needed, 0);
-    }
+    // Even anti-diagonals `d = 2m`: active lanes `t in 0..=48` (`j - i = 48 - 2t`).
+    // Odd anti-diagonals `d = 2m + 1`: active lanes at `1..=48` (`j - i = 49 - 2t`),
+    // with permanent `INDEL_NEG_INF_I16` sentinels at indices `0` (+49) and `49` (-49).
+    let mut h_even = [INDEL_NEG_INF_I16; AD_EVEN_LANES];
+    let mut e_even = [INDEL_NEG_INF_I16; AD_EVEN_LANES];
+    let mut f_even = [INDEL_NEG_INF_I16; AD_EVEN_LANES];
+    let mut h_odd = [INDEL_NEG_INF_I16; AD_ODD_LANES + 2];
+    let mut e_odd = [INDEL_NEG_INF_I16; AD_ODD_LANES + 2];
+    let mut f_odd = [INDEL_NEG_INF_I16; AD_ODD_LANES + 2];
 
-    // Hoisted contiguous outer-loop arrays (no per-row realloc/zeroing; keeps LLVM SIMD intact).
-    // `e_a` and `e_b` carry 4 leading self-padding lanes (`data` at `4..84`) so Kogge-Stone
-    // shifts 1, 2, 4 read contiguous shifted slices with zero `_memcpy` calls per row.
-    let mut h = [INDEL_NEG_INF_I16; INDEL_BW];
-    let mut f = [INDEL_NEG_INF_I16; INDEL_BW];
-    let mut df = [INDEL_NEG_INF_I16; INDEL_BW];
-    let mut df_m = [0i16; INDEL_BW];
-    let mut f_ext = [0u8; INDEL_BW];
-    let mut a = [INDEL_NEG_INF_I16; INDEL_E_LEN];
-    let mut e_a = [INDEL_NEG_INF_I16; INDEL_E_LEN + 4];
-    let mut e_b = [INDEL_NEG_INF_I16; INDEL_E_LEN + 4];
+    h_even[AD_HALF] = 0; // (0, 0) on d = 0
 
-    // Row 0: free leading reference offset across `j in 0..=min(rlen, INDEL_HALF_BAND)`.
-    let j0_hi = rlen.min(INDEL_HALF_BAND);
-    for j in 0..=j0_hi {
-        let off = INDEL_HALF_BAND + j;
-        h[off] = 0;
-        dp_trace[off] = 0;
-    }
-
-    // Stack-padded leading/trailing reference windows so every row reads a fixed `&[u8; 81]`
-    // slice with zero per-row copies or variable-length loops.
-    let mut r_top = [0u8; INDEL_HALF_BAND + INDEL_BW]; // 121 bytes
-    let top_copy = rlen.min(INDEL_E_LEN);
-    r_top[INDEL_HALF_BAND..INDEL_HALF_BAND + top_copy].copy_from_slice(&reference[..top_copy]);
-
-    let mut r_bot = [0u8; INDEL_E_LEN + INDEL_BW]; // 161 bytes
-    let bot_r_start = rlen.saturating_sub(INDEL_E_LEN);
-    let bot_copy = rlen - bot_r_start;
-    r_bot[..bot_copy].copy_from_slice(&reference[bot_r_start..rlen]);
+    let j0_hi = r_used.min(INDEL_HALF_BAND);
+    let i0_hi = qlen.min(INDEL_HALF_BAND);
+    let d_q_lo = qlen + qlen.saturating_sub(INDEL_HALF_BAND);
+    let d_q_hi = qlen + (qlen + INDEL_HALF_BAND).min(r_used);
 
     let mut best_end_score = INDEL_NEG_INF;
     let mut best_end_j = 0usize;
     let mut global_peak = 0i32;
+    let mut next_check_row = 1usize;
 
-    let mut trace_rows = dp_trace[INDEL_BW..needed].chunks_exact_mut(INDEL_BW);
+    // Paired interior extends as long as every lane has `0 <= j <= r_used`.
+    let full_interior_end = if 2 * r_used > INDEL_HALF_BAND + 1 {
+        (2 * r_used - INDEL_HALF_BAND - 1).min(d_max)
+    } else {
+        0
+    };
+    let pre_q_end = full_interior_end.min(d_q_lo.saturating_sub(1));
 
-    for (i0, &qb) in query.iter().enumerate() {
-        let i = i0 + 1;
-        let trace_row = trace_rows.next().unwrap();
-        let j_lo = i.saturating_sub(INDEL_HALF_BAND);
-        let j_hi = (i + INDEL_HALF_BAND).min(rlen);
-        if j_lo > j_hi {
-            return None;
-        }
-        let off_lo = (j_lo + INDEL_HALF_BAND) - i;
-        let off_hi = (j_hi + INDEL_HALF_BAND) - i;
-        let is_full = i > INDEL_HALF_BAND && i + INDEL_HALF_BAND <= rlen;
+    let mut d = 1usize;
+    let mut dummy_rmax = [INDEL_NEG_INF_I16; AD_ODD_LANES];
 
-        let r_row: &[u8; INDEL_BW] = if is_full {
-            reference[j_lo - 1..j_lo - 1 + INDEL_BW].try_into().unwrap()
-        } else if i <= INDEL_HALF_BAND {
-            r_top[i - 1..i - 1 + INDEL_BW].try_into().unwrap()
-        } else {
-            let shift = (j_lo - 1) - bot_r_start;
-            r_bot[shift..shift + INDEL_BW].try_into().unwrap()
-        };
-
-        // Pass 1: vectorizable diagonal + in-place vertical F recurrence across all 81 lanes.
-        // Reading `f[k + 1]` and writing `f[k]` in ascending `k` order is safe in-place with
-        // `f[80]` pinned to `INDEL_NEG_INF_I16`.
-        if HAS_N && qb == b'N' {
-            for k in 0..INDEL_E_LEN {
-                let diag = h[k].saturating_add(ambig_sc);
-                let open_f = h[k + 1].saturating_add(gap_open);
-                let ext_f = f[k + 1].saturating_add(gap_ext);
-                let f_sc = ext_f.max(open_f);
-                f[k] = f_sc;
-                df[k] = diag.max(f_sc);
-                df_m[k] = -((f_sc > diag) as i16);
-                f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
+    // Phase 1: Ramp-up (`d = 1..=min(INDEL_HALF_BAND, d_max)`), growing width `16 -> 32 -> 48`.
+    let phase1_end = INDEL_HALF_BAND.min(d_max);
+    while d <= phase1_end {
+        let m = d >> 1;
+        let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+        if (d & 1) == 1 {
+            let q_start = Q_PAD_L + m - AD_HALF;
+            let r_start = R_PAD_L + r_used - (m + AD_HALF);
+            if d <= 15 {
+                ad_step_n::<16, HAS_N, false>(
+                    &q_pad[q_start + 16..],
+                    &r_rev_pad[r_start + 16..],
+                    &mut h_odd[17..],
+                    &h_even[16..],
+                    &f_even[16..],
+                    &e_even[17..],
+                    &mut f_odd[17..],
+                    &mut e_odd[17..],
+                    &mut trace_diag[16..],
+                    &mut dummy_rmax,
+                    match_sc,
+                    mm_pen,
+                    ambig_sc,
+                    gap_open,
+                    gap_ext,
+                );
+            } else if d <= 31 {
+                ad_step_n::<32, HAS_N, false>(
+                    &q_pad[q_start + 8..],
+                    &r_rev_pad[r_start + 8..],
+                    &mut h_odd[9..],
+                    &h_even[8..],
+                    &f_even[8..],
+                    &e_even[9..],
+                    &mut f_odd[9..],
+                    &mut e_odd[9..],
+                    &mut trace_diag[8..],
+                    &mut dummy_rmax,
+                    match_sc,
+                    mm_pen,
+                    ambig_sc,
+                    gap_open,
+                    gap_ext,
+                );
+            } else {
+                ad_step_n::<48, HAS_N, false>(
+                    &q_pad[q_start..],
+                    &r_rev_pad[r_start..],
+                    &mut h_odd[1..],
+                    &h_even,
+                    &f_even[0..],
+                    &e_even[1..],
+                    &mut f_odd[1..],
+                    &mut e_odd[1..],
+                    &mut trace_diag[0..],
+                    &mut dummy_rmax,
+                    match_sc,
+                    mm_pen,
+                    ambig_sc,
+                    gap_open,
+                    gap_ext,
+                );
             }
-            df[INDEL_E_LEN] = h[INDEL_E_LEN].saturating_add(ambig_sc);
-            f[INDEL_E_LEN] = INDEL_NEG_INF_I16;
-            df_m[INDEL_E_LEN] = 0;
-            f_ext[INDEL_E_LEN] = 0;
+            if d <= j0_hi {
+                let t0 = AD_HALF - m;
+                h_odd[t0] = 0;
+                e_odd[t0] = INDEL_NEG_INF_I16;
+                f_odd[t0] = INDEL_NEG_INF_I16;
+            }
+            if d <= i0_hi {
+                let tc = m + 1 + AD_HALF;
+                let f0 = gap_open + ((d - 1) as i16) * gap_ext;
+                h_odd[tc] = f0;
+                f_odd[tc] = f0;
+                e_odd[tc] = INDEL_NEG_INF_I16;
+                trace_diag[tc - 1] = 1 | 2 | if d > 1 { 8 } else { 0 };
+            }
+            let j_top = m + 1 + AD_HALF;
+            let t_lo = j_top.saturating_sub(r_used).max(AD_HALF.saturating_sub(m).max(1));
+            let t_hi = j_top.min(AD_ODD_LANES);
+            if t_lo <= t_hi {
+                let r_off = ROW_PAD_L + m - AD_HALF;
+                for t in t_lo..=t_hi {
+                    row_max[r_off + t] = row_max[r_off + t].max(h_odd[t]);
+                }
+            }
+            if d >= d_q_lo && d <= d_q_hi {
+                let tq = qlen + AD_HALF - m;
+                let hv = h_odd[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
+                }
+            }
         } else {
-            for k in 0..INDEL_E_LEN {
-                let rb = r_row[k];
-                let mut sub = if rb == qb { match_sc } else { mm_pen };
-                if HAS_N && rb == b'N' {
+            let q_start = Q_PAD_L + m - AD_HALF - 1;
+            let r_start = R_PAD_L + r_used - (m + AD_HALF);
+            if d <= 14 {
+                ad_step_n::<16, HAS_N, false>(
+                    &q_pad[q_start + 16..],
+                    &r_rev_pad[r_start + 16..],
+                    &mut h_even[16..],
+                    &h_odd[16..],
+                    &f_odd[16..],
+                    &e_odd[17..],
+                    &mut f_even[16..],
+                    &mut e_even[16..],
+                    &mut trace_diag[16..],
+                    &mut dummy_rmax,
+                    match_sc,
+                    mm_pen,
+                    ambig_sc,
+                    gap_open,
+                    gap_ext,
+                );
+            } else if d <= 30 {
+                ad_step_n::<32, HAS_N, false>(
+                    &q_pad[q_start + 8..],
+                    &r_rev_pad[r_start + 8..],
+                    &mut h_even[8..],
+                    &h_odd[8..],
+                    &f_odd[8..],
+                    &e_odd[9..],
+                    &mut f_even[8..],
+                    &mut e_even[8..],
+                    &mut trace_diag[8..],
+                    &mut dummy_rmax,
+                    match_sc,
+                    mm_pen,
+                    ambig_sc,
+                    gap_open,
+                    gap_ext,
+                );
+            } else {
+                ad_step_n::<48, HAS_N, false>(
+                    &q_pad[q_start..],
+                    &r_rev_pad[r_start..],
+                    &mut h_even[0..],
+                    &h_odd[0..],
+                    &f_odd[0..],
+                    &e_odd[1..],
+                    &mut f_even[0..],
+                    &mut e_even[0..],
+                    &mut trace_diag[0..],
+                    &mut dummy_rmax,
+                    match_sc,
+                    mm_pen,
+                    ambig_sc,
+                    gap_open,
+                    gap_ext,
+                );
+                f_even[0] = INDEL_NEG_INF_I16;
+                trace_diag[0] &= !8u8;
+                let qb = q_pad[q_start + AD_ODD_LANES];
+                let rb = r_rev_pad[r_start + AD_ODD_LANES];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
                     sub = ambig_sc;
                 }
-                let diag = h[k].saturating_add(sub);
-                let open_f = h[k + 1].saturating_add(gap_open);
-                let ext_f = f[k + 1].saturating_add(gap_ext);
+                let diag = h_even[AD_ODD_LANES].saturating_add(sub);
+                let open_f = h_odd[AD_ODD_LANES].saturating_add(gap_open);
+                let ext_f = f_odd[AD_ODD_LANES].saturating_add(gap_ext);
                 let f_sc = ext_f.max(open_f);
-                f[k] = f_sc;
-                df[k] = diag.max(f_sc);
-                df_m[k] = -((f_sc > diag) as i16);
-                f_ext[k] = if ext_f >= open_f { 8 } else { 0 };
+                h_even[AD_ODD_LANES] = diag.max(f_sc);
+                f_even[AD_ODD_LANES] = f_sc;
+                e_even[AD_ODD_LANES] = INDEL_NEG_INF_I16;
+                trace_diag[AD_ODD_LANES] = (if f_sc > diag { 1u8 | 2u8 } else { 0u8 })
+                    | if ext_f >= open_f { 8u8 } else { 0u8 };
             }
-            let rb_last = r_row[INDEL_E_LEN];
-            let mut sub_last = if rb_last == qb { match_sc } else { mm_pen };
-            if HAS_N && rb_last == b'N' {
-                sub_last = ambig_sc;
+            if d <= j0_hi {
+                let t0 = AD_HALF - m;
+                h_even[t0] = 0;
+                e_even[t0] = INDEL_NEG_INF_I16;
+                f_even[t0] = INDEL_NEG_INF_I16;
             }
-            df[INDEL_E_LEN] = h[INDEL_E_LEN].saturating_add(sub_last);
-            f[INDEL_E_LEN] = INDEL_NEG_INF_I16;
-            df_m[INDEL_E_LEN] = 0;
-            f_ext[INDEL_E_LEN] = 0;
-        }
-
-        // Top-edge left boundary (`j == 0`): seed `df[off_lo] = f[off_lo] = f0` and mask `< off_lo`.
-        if !is_full && j_lo == 0 {
-            let f0 = gap_open + ((i - 1) as i16) * gap_ext;
-            for k in 0..off_lo {
-                df[k] = INDEL_NEG_INF_I16;
-                f[k] = INDEL_NEG_INF_I16;
+            if d <= i0_hi {
+                let tc = m + AD_HALF;
+                let f0 = gap_open + ((d - 1) as i16) * gap_ext;
+                h_even[tc] = f0;
+                f_even[tc] = f0;
+                e_even[tc] = INDEL_NEG_INF_I16;
+                trace_diag[tc] = 1 | 2 | 8;
             }
-            df[off_lo] = f0;
-            f[off_lo] = f0;
-        }
-
-        // Pass 2: inline zero-copy Kogge-Stone horizontal E affine prefix-max
-        // (shifts 1, 2, 4, 8, 16, 32, 64) using 4 leading self-padded lanes in `e_a`/`e_b`
-        // so LLVM emits pure 8-lane NEON sqadd/smax with zero `_memcpy` calls per row.
-        for k in 0..INDEL_E_LEN {
-            let v = df[k].saturating_add(gap_open);
-            a[k] = v;
-            e_a[4 + k] = v;
-        }
-
-        // Shift 1 (self-pad lane 3 with lane 4)
-        e_a[3] = e_a[4];
-        for k in 0..INDEL_E_LEN {
-            e_b[4 + k] = e_a[4 + k].max(e_a[3 + k].saturating_add(g1));
-        }
-
-        // Shift 2 (self-pad lanes 2..4 with lanes 4..6)
-        e_b[2] = e_b[4];
-        e_b[3] = e_b[5];
-        for k in 0..INDEL_E_LEN {
-            e_a[4 + k] = e_b[4 + k].max(e_b[2 + k].saturating_add(g2));
-        }
-
-        // Shift 4 (self-pad lanes 0..4 with lanes 4..8)
-        e_a[0] = e_a[4];
-        e_a[1] = e_a[5];
-        e_a[2] = e_a[6];
-        e_a[3] = e_a[7];
-        for k in 0..INDEL_E_LEN {
-            e_b[4 + k] = e_a[4 + k].max(e_a[k].saturating_add(g4));
-        }
-
-        // Shifts 8, 16, 32 (exact multiples of 8-lane NEON vectors)
-        e_a[4..12].copy_from_slice(&e_b[4..12]);
-        for k in 8..INDEL_E_LEN {
-            e_a[4 + k] = e_b[4 + k].max(e_b[k - 4].saturating_add(g8));
-        }
-
-        e_b[4..20].copy_from_slice(&e_a[4..20]);
-        for k in 16..INDEL_E_LEN {
-            e_b[4 + k] = e_a[4 + k].max(e_a[k - 12].saturating_add(g16));
-        }
-
-        e_a[4..36].copy_from_slice(&e_b[4..36]);
-        for k in 32..INDEL_E_LEN {
-            e_a[4 + k] = e_b[4 + k].max(e_b[k - 28].saturating_add(g32));
-        }
-
-        // Shift 64 in-place (`64..80` is disjoint from `0..16` -> zero copy of 0..64!)
-        for k in 64..INDEL_E_LEN {
-            e_a[4 + k] = e_a[4 + k].max(e_a[k - 60].saturating_add(g64));
-        }
-        // `e_a[3]` acts as `e_prev[0] = NEG_INF`; `e_a[4 + k]` is `E[1 + k]` for `k in 0..80`.
-        e_a[3] = INDEL_NEG_INF_I16;
-
-        // Pass 3a: update `h` BEFORE traceback packing so loop-carried `h -> df -> E -> h`
-        // runs off the traceback critical path (no redundant `h[..off_lo].fill` needed).
-        h[0] = df[0];
-        for k in 0..INDEL_E_LEN {
-            h[k + 1] = df[k + 1].max(e_a[4 + k]);
-        }
-
-        // Pass 3b: pack `u8` traceback directly into `trace_row` (no intermediate `tb_out` copy).
-        // Exact tie-breaking `diag > E > F` via `df_m` (`0` for diag, `-1` for F):
-        // `e_wins` iff `e_sc > d_sc + df_m`.
-        trace_row[0] = (if df_m[0] != 0 { 2u8 } else { 0u8 }) | f_ext[0];
-        for k in 0..INDEL_E_LEN {
-            let e_sc = e_a[4 + k];
-            let d_sc = df[k + 1];
-            let m = df_m[k + 1];
-            let e_wins = e_sc > d_sc.saturating_add(m);
-            let e_is_ext = e_a[3 + k].saturating_add(gap_ext) >= a[k];
-            let h_src = if e_wins {
-                1u8
-            } else if m != 0 {
-                2u8
-            } else {
-                0u8
-            };
-            trace_row[k + 1] = h_src | (if e_is_ext { 4u8 } else { 0u8 }) | f_ext[k + 1];
-        }
-        if !is_full && j_lo == 0 {
-            trace_row[off_lo] = 2 | if i > 1 { 8 } else { 0 };
-        }
-
-        // Separate vectorizable `row_max` reduction (kept unfused from `h[k + 1]` update).
-        let row_max = if is_full {
-            let mut m = h[0];
-            for &hv in &h[1..] {
-                m = m.max(hv);
+            let j_top = m + AD_HALF;
+            let t_lo = j_top.saturating_sub(r_used).max(AD_HALF - m);
+            let t_hi = j_top.min(AD_ODD_LANES);
+            if t_lo <= t_hi {
+                let r_off = ROW_PAD_L + m - AD_HALF;
+                for t in t_lo..=t_hi {
+                    row_max[r_off + t] = row_max[r_off + t].max(h_even[t]);
+                }
             }
-            m as i32
-        } else {
-            let mut m = INDEL_NEG_INF_I16;
-            for &hv in &h[off_lo..=off_hi] {
-                m = m.max(hv);
-            }
-            m as i32
-        };
-
-        if row_max > global_peak {
-            global_peak = row_max;
-        }
-        if row_max < global_peak - INDEL_X_DROP {
-            return None;
-        }
-        let rem_max = ((qlen - i) as i32) * (match_sc as i32);
-        if row_max + rem_max < min_score {
-            return None;
-        }
-
-        if i == qlen {
-            for (rel, &hv) in h[off_lo..=off_hi].iter().enumerate() {
-                let hv32 = hv as i32;
-                if hv32 > best_end_score {
-                    best_end_score = hv32;
-                    best_end_j = (off_lo + rel) + qlen - INDEL_HALF_BAND;
+            if d >= d_q_lo && d <= d_q_hi {
+                let tq = qlen + AD_HALF - m;
+                let hv = h_even[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
                 }
             }
         }
+        let done_d = next_check_row + (next_check_row + INDEL_HALF_BAND).min(r_used);
+        if d == done_d {
+            let rm = row_max[ROW_PAD_L + next_check_row] as i32;
+            if rm > global_peak {
+                global_peak = rm;
+            }
+            if rm < global_peak - INDEL_X_DROP {
+                return None;
+            }
+            let rem_max = ((qlen - next_check_row) as i32) * (match_sc as i32);
+            if rm + rem_max < min_score {
+                return None;
+            }
+            next_check_row += 1;
+        }
+        d += 1;
+    }
+
+    // Phase 2 entry: odd `d = INDEL_HALF_BAND + 1` (aligns loop to even/odd pairs).
+    if d <= full_interior_end && (d & 1) == 1 {
+        let m = d >> 1;
+        let q_start = Q_PAD_L + m - AD_HALF;
+        let r_start = R_PAD_L + r_used - (m + AD_HALF);
+        let r_off = ROW_PAD_L + m - AD_HALF + 1;
+        let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+        ad_step_n::<48, HAS_N, true>(
+            &q_pad[q_start..],
+            &r_rev_pad[r_start..],
+            &mut h_odd[1..],
+            &h_even,
+            &f_even[0..],
+            &e_even[1..],
+            &mut f_odd[1..],
+            &mut e_odd[1..],
+            &mut trace_diag[0..],
+            &mut row_max[r_off..],
+            match_sc,
+            mm_pen,
+            ambig_sc,
+            gap_open,
+            gap_ext,
+        );
+        if d >= d_q_lo && d <= d_q_hi {
+            let tq = qlen + AD_HALF - m;
+            let hv = h_odd[tq] as i32;
+            if hv > best_end_score {
+                best_end_score = hv;
+                best_end_j = d - qlen;
+            }
+        }
+        d += 1;
+    }
+
+    // Phase 2a: Hot paired `(even, odd)` interior before `i == qlen` enters the band.
+    while d < pre_q_end {
+        let m = d >> 1;
+        let r_off = ROW_PAD_L + m - AD_HALF;
+        let q_start_e = Q_PAD_L + m - AD_HALF - 1;
+        let q_start_o = Q_PAD_L + m - AD_HALF;
+        let r_start = R_PAD_L + r_used - (m + AD_HALF);
+        {
+            let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+            ad_step_n::<48, HAS_N, false>(
+                &q_pad[q_start_e..],
+                &r_rev_pad[r_start..],
+                &mut h_even[0..],
+                &h_odd[0..],
+                &f_odd[0..],
+                &e_odd[1..],
+                &mut f_even[0..],
+                &mut e_even[0..],
+                &mut trace_diag[0..],
+                &mut dummy_rmax,
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            f_even[0] = INDEL_NEG_INF_I16;
+            trace_diag[0] &= !8u8;
+            let qb = q_pad[q_start_e + AD_ODD_LANES];
+            let rb = r_rev_pad[r_start + AD_ODD_LANES];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let diag = h_even[AD_ODD_LANES].saturating_add(sub);
+            let open_f = h_odd[AD_ODD_LANES].saturating_add(gap_open);
+            let ext_f = f_odd[AD_ODD_LANES].saturating_add(gap_ext);
+            let f_sc = ext_f.max(open_f);
+            h_even[AD_ODD_LANES] = diag.max(f_sc);
+            f_even[AD_ODD_LANES] = f_sc;
+            e_even[AD_ODD_LANES] = INDEL_NEG_INF_I16;
+            trace_diag[AD_ODD_LANES] = (if f_sc > diag { 1u8 | 2u8 } else { 0u8 })
+                | if ext_f >= open_f { 8u8 } else { 0u8 };
+
+            let rm = row_max[r_off].max(h_even[0]) as i32;
+            if rm > global_peak {
+                global_peak = rm;
+            }
+            if rm < global_peak - INDEL_X_DROP {
+                return None;
+            }
+            let rem_max = ((qlen - next_check_row) as i32) * (match_sc as i32);
+            if rm + rem_max < min_score {
+                return None;
+            }
+            next_check_row += 1;
+        }
+        {
+            let d1 = d + 1;
+            let trace_diag = &mut dp_trace[d1 * AD_STRIDE..(d1 + 1) * AD_STRIDE];
+            ad_step_n::<48, HAS_N, true>(
+                &q_pad[q_start_o..],
+                &r_rev_pad[r_start..],
+                &mut h_odd[1..],
+                &h_even,
+                &f_even[0..],
+                &e_even[1..],
+                &mut f_odd[1..],
+                &mut e_odd[1..],
+                &mut trace_diag[0..],
+                &mut row_max[r_off + 1..],
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+        }
+        d += 2;
+    }
+
+    // Phase 2b: Paired interior after `i == qlen` enters, shrinking active width `48 -> 32 -> 16`.
+    let p2b_48_end = full_interior_end.min(2 * qlen.saturating_sub(6));
+    while d < p2b_48_end {
+        let m = d >> 1;
+        let tq = qlen + AD_HALF - m;
+        let r_off = ROW_PAD_L + m - AD_HALF;
+        let q_start_e = Q_PAD_L + m - AD_HALF - 1;
+        let q_start_o = Q_PAD_L + m - AD_HALF;
+        let r_start = R_PAD_L + r_used - (m + AD_HALF);
+        {
+            let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+            ad_step_n::<48, HAS_N, false>(
+                &q_pad[q_start_e..],
+                &r_rev_pad[r_start..],
+                &mut h_even[0..],
+                &h_odd[0..],
+                &f_odd[0..],
+                &e_odd[1..],
+                &mut f_even[0..],
+                &mut e_even[0..],
+                &mut trace_diag[0..],
+                &mut dummy_rmax,
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            f_even[0] = INDEL_NEG_INF_I16;
+            trace_diag[0] &= !8u8;
+            let qb = q_pad[q_start_e + AD_ODD_LANES];
+            let rb = r_rev_pad[r_start + AD_ODD_LANES];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let diag = h_even[AD_ODD_LANES].saturating_add(sub);
+            let open_f = h_odd[AD_ODD_LANES].saturating_add(gap_open);
+            let ext_f = f_odd[AD_ODD_LANES].saturating_add(gap_ext);
+            let f_sc = ext_f.max(open_f);
+            h_even[AD_ODD_LANES] = diag.max(f_sc);
+            f_even[AD_ODD_LANES] = f_sc;
+            e_even[AD_ODD_LANES] = INDEL_NEG_INF_I16;
+            trace_diag[AD_ODD_LANES] = (if f_sc > diag { 1u8 | 2u8 } else { 0u8 })
+                | if ext_f >= open_f { 8u8 } else { 0u8 };
+
+            let rm = row_max[r_off].max(h_even[0]) as i32;
+            if rm > global_peak {
+                global_peak = rm;
+            }
+            if rm < global_peak - INDEL_X_DROP {
+                return None;
+            }
+            let rem_max = ((qlen - next_check_row) as i32) * (match_sc as i32);
+            if rm + rem_max < min_score {
+                return None;
+            }
+            next_check_row += 1;
+            if d >= d_q_lo && d <= d_q_hi {
+                let hv = h_even[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
+                }
+            }
+        }
+        {
+            let d1 = d + 1;
+            let trace_diag = &mut dp_trace[d1 * AD_STRIDE..(d1 + 1) * AD_STRIDE];
+            ad_step_n::<48, HAS_N, true>(
+                &q_pad[q_start_o..],
+                &r_rev_pad[r_start..],
+                &mut h_odd[1..],
+                &h_even,
+                &f_even[0..],
+                &e_even[1..],
+                &mut f_odd[1..],
+                &mut e_odd[1..],
+                &mut trace_diag[0..],
+                &mut row_max[r_off + 1..],
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            if d1 >= d_q_lo && d1 <= d_q_hi {
+                let hv = h_odd[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d1 - qlen;
+                }
+            }
+        }
+        d += 2;
+    }
+
+    let p2b_32_end = full_interior_end.min(2 * (qlen + 10));
+    while d < p2b_32_end {
+        let m = d >> 1;
+        let tq = qlen + AD_HALF - m;
+        let r_off = ROW_PAD_L + m - AD_HALF;
+        let q_start_e = Q_PAD_L + m - AD_HALF - 1;
+        let q_start_o = Q_PAD_L + m - AD_HALF;
+        let r_start = R_PAD_L + r_used - (m + AD_HALF);
+        {
+            let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+            ad_step_n::<32, HAS_N, false>(
+                &q_pad[q_start_e..],
+                &r_rev_pad[r_start..],
+                &mut h_even[0..],
+                &h_odd[0..],
+                &f_odd[0..],
+                &e_odd[1..],
+                &mut f_even[0..],
+                &mut e_even[0..],
+                &mut trace_diag[0..],
+                &mut dummy_rmax,
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            f_even[0] = INDEL_NEG_INF_I16;
+            trace_diag[0] &= !8u8;
+            let rm = row_max[r_off].max(h_even[0]) as i32;
+            if rm > global_peak {
+                global_peak = rm;
+            }
+            if rm < global_peak - INDEL_X_DROP {
+                return None;
+            }
+            let rem_max = ((qlen - next_check_row) as i32) * (match_sc as i32);
+            if rm + rem_max < min_score {
+                return None;
+            }
+            next_check_row += 1;
+            if d >= d_q_lo && d <= d_q_hi {
+                let hv = h_even[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
+                }
+            }
+        }
+        {
+            let d1 = d + 1;
+            let trace_diag = &mut dp_trace[d1 * AD_STRIDE..(d1 + 1) * AD_STRIDE];
+            ad_step_n::<32, HAS_N, true>(
+                &q_pad[q_start_o..],
+                &r_rev_pad[r_start..],
+                &mut h_odd[1..],
+                &h_even,
+                &f_even[0..],
+                &e_even[1..],
+                &mut f_odd[1..],
+                &mut e_odd[1..],
+                &mut trace_diag[0..],
+                &mut row_max[r_off + 1..],
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            if d1 >= d_q_lo && d1 <= d_q_hi {
+                let hv = h_odd[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d1 - qlen;
+                }
+            }
+        }
+        d += 2;
+    }
+
+    while d < full_interior_end {
+        let m = d >> 1;
+        let tq = qlen + AD_HALF - m;
+        let r_off = ROW_PAD_L + m - AD_HALF;
+        let q_start_e = Q_PAD_L + m - AD_HALF - 1;
+        let q_start_o = Q_PAD_L + m - AD_HALF;
+        let r_start = R_PAD_L + r_used - (m + AD_HALF);
+        {
+            let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+            ad_step_n::<16, HAS_N, false>(
+                &q_pad[q_start_e..],
+                &r_rev_pad[r_start..],
+                &mut h_even[0..],
+                &h_odd[0..],
+                &f_odd[0..],
+                &e_odd[1..],
+                &mut f_even[0..],
+                &mut e_even[0..],
+                &mut trace_diag[0..],
+                &mut dummy_rmax,
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            f_even[0] = INDEL_NEG_INF_I16;
+            trace_diag[0] &= !8u8;
+            let rm = row_max[r_off].max(h_even[0]) as i32;
+            if rm > global_peak {
+                global_peak = rm;
+            }
+            if rm < global_peak - INDEL_X_DROP {
+                return None;
+            }
+            let rem_max = ((qlen - next_check_row) as i32) * (match_sc as i32);
+            if rm + rem_max < min_score {
+                return None;
+            }
+            next_check_row += 1;
+            if d >= d_q_lo && d <= d_q_hi {
+                let hv = h_even[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
+                }
+            }
+        }
+        {
+            let d1 = d + 1;
+            let trace_diag = &mut dp_trace[d1 * AD_STRIDE..(d1 + 1) * AD_STRIDE];
+            ad_step_n::<16, HAS_N, true>(
+                &q_pad[q_start_o..],
+                &r_rev_pad[r_start..],
+                &mut h_odd[1..],
+                &h_even,
+                &f_even[0..],
+                &e_even[1..],
+                &mut f_odd[1..],
+                &mut e_odd[1..],
+                &mut trace_diag[0..],
+                &mut row_max[r_off + 1..],
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            if d1 >= d_q_lo && d1 <= d_q_hi {
+                let hv = h_odd[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d1 - qlen;
+                }
+            }
+        }
+        d += 2;
+    }
+
+    // Single final corner cell `(qlen, qlen + INDEL_HALF_BAND)` when `r_used == qlen + INDEL_HALF_BAND`.
+    if d == d_max && r_used == qlen + INDEL_HALF_BAND && d > INDEL_HALF_BAND {
+        let qb = query[qlen - 1];
+        let rb = reference[r_used - 1];
+        let mut sub = if qb == rb { match_sc } else { mm_pen };
+        if HAS_N && (qb == b'N' || rb == b'N') {
+            sub = ambig_sc;
+        }
+        let diag = h_even[0].saturating_add(sub);
+        let open_e = h_odd[1].saturating_add(gap_open);
+        let ext_e = e_odd[1].saturating_add(gap_ext);
+        let e_sc = ext_e.max(open_e);
+        let h_sc = diag.max(e_sc);
+        dp_trace[d * AD_STRIDE] = ((e_sc > diag) as u8) | (((ext_e >= open_e) as u8) << 2);
+        let rm = row_max[ROW_PAD_L + qlen].max(h_sc) as i32;
+        if rm > global_peak {
+            global_peak = rm;
+        }
+        if rm < global_peak - INDEL_X_DROP || rm < min_score {
+            return None;
+        }
+        let hv = h_sc as i32;
+        if hv > best_end_score {
+            best_end_score = hv;
+            best_end_j = r_used;
+        }
+        if best_end_score < min_score || best_end_j == 0 {
+            return None;
+        }
+        return Some(banded_gotoh_traceback_ad(dp_trace, qlen, best_end_score, best_end_j));
+    }
+
+    // Phase 3: Remaining anti-diagonals when `r_used < qlen + INDEL_HALF_BAND`.
+    while d <= d_max {
+        let m = d >> 1;
+        let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+        if (d & 1) == 1 {
+            let q_start = Q_PAD_L + m - AD_HALF;
+            let r_start = R_PAD_L + r_used - (m + AD_HALF);
+            ad_step_n::<48, HAS_N, false>(
+                &q_pad[q_start..],
+                &r_rev_pad[r_start..],
+                &mut h_odd[1..],
+                &h_even,
+                &f_even[0..],
+                &e_even[1..],
+                &mut f_odd[1..],
+                &mut e_odd[1..],
+                &mut trace_diag[0..],
+                &mut dummy_rmax,
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            let j_top = m + 1 + AD_HALF;
+            let t_lo = j_top.saturating_sub(r_used).max(1);
+            let t_hi = j_top.min(AD_ODD_LANES);
+            if t_lo <= t_hi {
+                let r_off = ROW_PAD_L + m - AD_HALF;
+                for t in t_lo..=t_hi {
+                    row_max[r_off + t] = row_max[r_off + t].max(h_odd[t]);
+                }
+            }
+            if d >= d_q_lo && d <= d_q_hi {
+                let tq = qlen + AD_HALF - m;
+                let hv = h_odd[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
+                }
+            }
+        } else {
+            let q_start = Q_PAD_L + m - AD_HALF - 1;
+            let r_start = R_PAD_L + r_used - (m + AD_HALF);
+            ad_step_n::<48, HAS_N, false>(
+                &q_pad[q_start..],
+                &r_rev_pad[r_start..],
+                &mut h_even[0..],
+                &h_odd[0..],
+                &f_odd[0..],
+                &e_odd[1..],
+                &mut f_even[0..],
+                &mut e_even[0..],
+                &mut trace_diag[0..],
+                &mut dummy_rmax,
+                match_sc,
+                mm_pen,
+                ambig_sc,
+                gap_open,
+                gap_ext,
+            );
+            f_even[0] = INDEL_NEG_INF_I16;
+            trace_diag[0] &= !8u8;
+            let qb = q_pad[q_start + AD_ODD_LANES];
+            let rb = r_rev_pad[r_start + AD_ODD_LANES];
+            let mut sub = if qb == rb { match_sc } else { mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = ambig_sc;
+            }
+            let diag = h_even[AD_ODD_LANES].saturating_add(sub);
+            let open_f = h_odd[AD_ODD_LANES].saturating_add(gap_open);
+            let ext_f = f_odd[AD_ODD_LANES].saturating_add(gap_ext);
+            let f_sc = ext_f.max(open_f);
+            h_even[AD_ODD_LANES] = diag.max(f_sc);
+            f_even[AD_ODD_LANES] = f_sc;
+            e_even[AD_ODD_LANES] = INDEL_NEG_INF_I16;
+            trace_diag[AD_ODD_LANES] = (if f_sc > diag { 1u8 | 2u8 } else { 0u8 })
+                | if ext_f >= open_f { 8u8 } else { 0u8 };
+
+            let j_top = m + AD_HALF;
+            let t_lo = j_top.saturating_sub(r_used);
+            let t_hi = j_top.min(AD_ODD_LANES);
+            if t_lo <= t_hi {
+                let r_off = ROW_PAD_L + m - AD_HALF;
+                for t in t_lo..=t_hi {
+                    row_max[r_off + t] = row_max[r_off + t].max(h_even[t]);
+                }
+            }
+            if d >= d_q_lo && d <= d_q_hi {
+                let tq = qlen + AD_HALF - m;
+                let hv = h_even[tq] as i32;
+                if hv > best_end_score {
+                    best_end_score = hv;
+                    best_end_j = d - qlen;
+                }
+            }
+        }
+        if next_check_row <= qlen {
+            let done_d = next_check_row + (next_check_row + INDEL_HALF_BAND).min(r_used);
+            if d == done_d {
+                let rm = row_max[ROW_PAD_L + next_check_row] as i32;
+                if rm > global_peak {
+                    global_peak = rm;
+                }
+                if rm < global_peak - INDEL_X_DROP {
+                    return None;
+                }
+                let rem_max = ((qlen - next_check_row) as i32) * (match_sc as i32);
+                if rm + rem_max < min_score {
+                    return None;
+                }
+                next_check_row += 1;
+            }
+        }
+        d += 1;
     }
 
     if best_end_score < min_score || best_end_j == 0 {
         return None;
     }
-    Some(banded_gotoh_traceback(dp_trace, qlen, best_end_score, best_end_j))
+    Some(banded_gotoh_traceback_ad(dp_trace, qlen, best_end_score, best_end_j))
 }
 
 /// Pure-Rust banded affine-gap Gotoh global-query / free-end-reference aligner (`HALF_BAND = 40`,
