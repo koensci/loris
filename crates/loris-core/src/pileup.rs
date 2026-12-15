@@ -5120,7 +5120,11 @@ impl PendingPostPass {
         for m in ec_shards {
             ecs.extend(m);
         }
-        ecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if ecs.len() >= 2048 && rayon::current_num_threads() > 1 {
+            ecs.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        } else {
+            ecs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
 
         let vbem = solve_cc_vbem(idx, &ecs, tx_eff_len, &self.vbem_cfg, None);
         drop(ecs);
@@ -5133,6 +5137,46 @@ impl PendingPostPass {
 
     pub fn take_clip_clusters(&mut self) -> FxHashMap<ClipBreakKey, ClipCluster> {
         assemble_disjoint_vec(std::mem::take(&mut self.clip_clusters_shards))
+    }
+
+    /// Assemble all deferred shard maps (except `jnc_reach`, queried sharded in-place) into
+    /// `profile` concurrently across Rayon workers.
+    #[doc(hidden)]
+    pub fn take_deferred_maps(&mut self, profile: &mut ProfileResult<CompactAlleleObsMap>) {
+        let fusion_spanning_shards = std::mem::take(&mut self.fusion_spanning_shards);
+        let fusion_splits_shards = std::mem::take(&mut self.fusion_splits_shards);
+        let allele_obs_shards = std::mem::take(&mut self.allele_obs_shards);
+        let cis_alt_shards = std::mem::take(&mut self.cis_alt_shards);
+        let indel_obs_shards = std::mem::take(&mut self.indel_obs_shards);
+        let clip_clusters_shards = std::mem::take(&mut self.clip_clusters_shards);
+
+        let ((clip_clusters, indel_obs), (allele_obs, (cis_alt_jnc, fusions))) = rayon::join(
+            || {
+                rayon::join(
+                    || assemble_disjoint_vec(clip_clusters_shards),
+                    || assemble_disjoint_vec(indel_obs_shards),
+                )
+            },
+            || {
+                rayon::join(
+                    || assemble_allele_obs_vec(allele_obs_shards),
+                    || {
+                        rayon::join(
+                            || assemble_cis_alt_vec(cis_alt_shards),
+                            || FusionAccum {
+                                spanning: assemble_disjoint_vec(fusion_spanning_shards),
+                                splits: assemble_disjoint_vec(fusion_splits_shards),
+                            },
+                        )
+                    },
+                )
+            },
+        );
+        profile.clip_clusters = clip_clusters;
+        profile.indel_obs = indel_obs;
+        profile.allele_obs = allele_obs;
+        profile.cis_alt_jnc = cis_alt_jnc;
+        profile.fusions = fusions;
     }
 
     pub fn finish_all(mut self, idx: &MmapIndex, profile: &mut ProfileResult<CompactAlleleObsMap>) {

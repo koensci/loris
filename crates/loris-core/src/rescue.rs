@@ -13,6 +13,7 @@ use crate::indel::{CompactAlleleStr, IndelKey};
 use crate::lann::format::{complement_base, LannBinding, MmapAnn};
 use crate::pileup::UniqueStartTracker;
 use langur_core::index::MmapIndex;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 /// Minimum soft-clip length (bp) to enter general clip-consensus clustering (e.g. long ITDs).
@@ -825,27 +826,26 @@ pub fn detect_long_itds_from_clips(
     let mut keys: Vec<ClipBreakKey> = clusters.keys().copied().collect();
     keys.sort_unstable();
 
-    let mut raw_calls: Vec<LongItdCall> = Vec::new();
     let min_dup_len = 24usize;
     let max_dup_len = 180usize;
 
-    for key in keys {
+    let eval_key = |key: ClipBreakKey| -> Option<LongItdCall> {
         let cl = &clusters[&key];
         let total_clips = cl.total_clips();
         let unique_starts = cl.unique_starts_count();
         if total_clips < min_clips || unique_starts < min_unique_starts {
-            continue;
+            return None;
         }
         let min_pos_cov = (total_clips.min(MAX_CLIPS_PER_BREAKPOINT) / 3).max(3) as u16;
         let cons = cl.build_consensus(min_pos_cov);
         if cons.len() < MIN_RESCUE_CLIP_LEN {
-            continue;
+            return None;
         }
 
         let gene_seq = idx.gene_seq(key.gene_id);
         let csg_pos = key.csg_pos as usize;
         if csg_pos == 0 || csg_pos >= gene_seq.len() {
-            continue;
+            return None;
         }
 
         // (dup_len, spacer_len, matched_len, identity)
@@ -924,9 +924,7 @@ pub fn detect_long_itds_from_clips(
             }
         }
 
-        let Some((dup_len, spacer_len, matched_len, identity)) = best_dup else {
-            continue;
-        };
+        let (dup_len, spacer_len, matched_len, identity) = best_dup?;
 
         // Reconstruct full inserted transcript-sense sequence (spacer + tandem copy)
         let (dup_start_csg, dup_end_csg, ins_sense): (usize, usize, Vec<u8>) = if key.is_right_clip {
@@ -943,10 +941,7 @@ pub fn detect_long_itds_from_clips(
             (csg_pos, csg_pos + dup_len, v)
         };
         let anchor_csg = dup_start_csg.saturating_sub(1);
-        let Some((anchor_gpos, is_pos)) = csg_off_to_genomic(idx, key.gene_id, anchor_csg as u32)
-        else {
-            continue;
-        };
+        let (anchor_gpos, is_pos) = csg_off_to_genomic(idx, key.gene_id, anchor_csg as u32)?;
         let chrom_id = idx.genes()[key.gene_id as usize].chrom_id;
 
         let (g_pos, ref_b, ins_genomic): (u32, u8, Vec<u8>) = if is_pos {
@@ -954,11 +949,8 @@ pub fn detect_long_itds_from_clips(
             (anchor_gpos, rb, ins_sense)
         } else {
             // Minus strand: `dup_end_csg` sits at lower genomic coordinate
-            let Some((lo_gpos, _)) =
-                csg_off_to_genomic(idx, key.gene_id, (dup_end_csg - 1) as u32)
-            else {
-                continue;
-            };
+            let (lo_gpos, _) =
+                csg_off_to_genomic(idx, key.gene_id, (dup_end_csg - 1) as u32)?;
             let g_anchor = lo_gpos.saturating_sub(1).max(1);
             let rb_csg = if dup_end_csg < gene_seq.len() {
                 complement_base(gene_seq[dup_end_csg])
@@ -977,7 +969,7 @@ pub fn detect_long_itds_from_clips(
         alt_seq.push(ref_b as char);
         alt_seq.push_str(&String::from_utf8_lossy(&ins_genomic));
 
-        raw_calls.push(LongItdCall {
+        Some(LongItdCall {
             key: IndelKey {
                 chrom_id,
                 pos: g_pos,
@@ -994,8 +986,14 @@ pub fn detect_long_itds_from_clips(
             unique_starts,
             consensus_len: matched_len,
             match_identity: identity,
-        });
-    }
+        })
+    };
+
+    let raw_calls: Vec<LongItdCall> = if keys.len() >= 64 && rayon::current_num_threads() > 1 {
+        keys.into_par_iter().filter_map(eval_key).collect()
+    } else {
+        keys.into_iter().filter_map(eval_key).collect()
+    };
 
     // Deduplicate reciprocal left/right breakpoint calls for the exact same ITD (keep higher support, sum clips)
     let mut merged: FxHashMap<IndelKey, LongItdCall> = FxHashMap::default();
@@ -1067,17 +1065,18 @@ pub fn bind_lann_splice_flanks(
     if ann.splice_flanks().is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
     let genes = idx.genes();
+    let chroms = idx.chroms();
 
-    for (lcid, c) in idx.chroms().iter().enumerate() {
+    let bind_chrom = |lcid: usize| -> Vec<SpliceFlankSite> {
         let Some(acid) = binding.lidx_to_ann_chrom.get(lcid).copied().flatten() else {
-            continue;
+            return Vec::new();
         };
         let flanks = ann.chrom_splice_flanks(acid);
         if flanks.is_empty() {
-            continue;
+            return Vec::new();
         }
+        let c = &chroms[lcid];
         // Index all gene exon-boundary coordinates on this chromosome:
         // key = `(intron_base1_gpos, is_pos_strand, is_donor)` -> `(gene_id, boundary_csg_pos)`
         let mut boundary_map: FxHashMap<(u32, bool, bool), Vec<(u32, u32)>> = FxHashMap::default();
@@ -1123,6 +1122,7 @@ pub fn bind_lann_splice_flanks(
             }
         }
 
+        let mut local = Vec::new();
         for sf in flanks {
             let key = (sf.intron_pos, sf.is_pos_strand(), sf.is_donor());
             let Some(targets) = boundary_map.get(&key) else {
@@ -1130,7 +1130,7 @@ pub fn bind_lann_splice_flanks(
             };
             let seq = sf.decode_outward_seq();
             for &(gid, csg_pos) in targets {
-                out.push(SpliceFlankSite {
+                local.push(SpliceFlankSite {
                     gene_id: gid,
                     chrom_id: lcid as u32,
                     boundary_csg_pos: csg_pos,
@@ -1141,9 +1141,28 @@ pub fn bind_lann_splice_flanks(
                 });
             }
         }
-    }
+        local
+    };
 
-    out
+    if chroms.len() > 1
+        && ann.splice_flanks().len() >= 256
+        && rayon::current_num_threads() > 1
+    {
+        let per_chrom: Vec<Vec<SpliceFlankSite>> =
+            (0..chroms.len()).into_par_iter().map(bind_chrom).collect();
+        let total: usize = per_chrom.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for mut v in per_chrom {
+            out.append(&mut v);
+        }
+        out
+    } else {
+        let mut out = Vec::new();
+        for lcid in 0..chroms.len() {
+            out.append(&mut bind_chrom(lcid));
+        }
+        out
+    }
 }
 
 /// Genotype canonical `±1–20 bp` intronic splice-flank mutations directly from exon-boundary
@@ -1155,142 +1174,160 @@ pub fn call_splice_flank_mutations(
     min_unique_starts: u32,
 ) -> Vec<SpliceFlankMutCall> {
     const BASES: [u8; 4] = *b"ACGT";
-    let mut calls = Vec::new();
 
-    for site in flanks {
-        let key = ClipBreakKey {
-            gene_id: site.gene_id,
-            csg_pos: site.boundary_csg_pos,
-            is_right_clip: site.is_donor,
-        };
-        let Some(cl) = clusters.get(&key) else {
-            continue;
-        };
-        let unique_starts = cl.unique_starts_count();
-        if cl.total_clips() < min_clips || unique_starts < min_unique_starts {
-            continue;
-        }
-        let cmp_len = site.outward_intron_ref.len().min(MAX_RESCUE_CLIP_LEN);
-        if cmp_len < MIN_BOUNDARY_CLIP_LEN {
-            continue;
-        }
-        let cons = cl.build_consensus((min_clips / 2).max(2) as u16);
-        let ov = cons.len().min(cmp_len);
-        if ov < MIN_BOUNDARY_CLIP_LEN {
-            continue;
-        }
-
-        // Verify the soft-clip genuinely reads into this intron (>= 85% identity over >= 12 bp;
-        // at most 2 mismatches across 12-20 bp so spliced-exon bleed never passes by chance).
-        let mut matches = 0usize;
-        for d in 0..ov {
-            if cons[d] == site.outward_intron_ref[d] {
-                matches += 1;
-            }
-        }
-        if (matches as f64) / (ov as f64) < 0.85 || ov.saturating_sub(matches) > 2 {
-            continue;
-        }
-
-        let cl_tot = cl.total_clips().max(1);
-        let cl_fwd = cl.fwd_clips();
-        let cl_mean_bq = ((cl.bq_sum() as f64) / (cl_tot as f64)).clamp(20.0, 40.0);
-
-        // Precompute per-position depth and non-ref vote counts across `0..ov` so we can
-        // reject mixed novel-splice-junction or indel-shifted clip sub-populations that share
-        // an exon boundary with genuine retained-intron clips (where `>= 2` other intronic
-        // positions carry comparable non-ref support from the same non-intronic sub-population).
-        let mut pos_tot = [0u32; MAX_RESCUE_CLIP_LEN];
-        let mut pos_non_ref = [0u32; MAX_RESCUE_CLIP_LEN];
-        for d in 0..ov {
-            let ref_sense = site.outward_intron_ref[d];
-            let votes = cl.pos_votes_at(d);
-            let mut tot = 0u32;
-            let mut non_ref = 0u32;
-            for (bi, &vc) in votes.iter().enumerate() {
-                let v = vc as u32;
-                tot += v;
-                if BASES[bi] != ref_sense {
-                    non_ref += v;
-                }
-            }
-            pos_tot[d] = tot;
-            pos_non_ref[d] = non_ref;
-        }
-
-        // Scan intronic positions `d in 0..ov` for clean single-base substitutions
-        for d in 0..ov {
-            let ref_sense = site.outward_intron_ref[d];
-            let votes = cl.pos_votes_at(d);
-            let tot = pos_tot[d];
-            if tot < min_clips {
+    let scan_slice = |slice: &[SpliceFlankSite]| -> Vec<SpliceFlankMutCall> {
+        let mut local = Vec::new();
+        for site in slice {
+            let key = ClipBreakKey {
+                gene_id: site.gene_id,
+                csg_pos: site.boundary_csg_pos,
+                is_right_clip: site.is_donor,
+            };
+            let Some(cl) = clusters.get(&key) else {
+                continue;
+            };
+            let unique_starts = cl.unique_starts_count();
+            if cl.total_clips() < min_clips || unique_starts < min_unique_starts {
                 continue;
             }
-            for (bi, &vc) in votes.iter().enumerate() {
-                let alt_sense = BASES[bi];
-                if alt_sense == ref_sense || (vc as u32) < min_clips {
+            let cmp_len = site.outward_intron_ref.len().min(MAX_RESCUE_CLIP_LEN);
+            if cmp_len < MIN_BOUNDARY_CLIP_LEN {
+                continue;
+            }
+            let cons = cl.build_consensus((min_clips / 2).max(2) as u16);
+            let ov = cons.len().min(cmp_len);
+            if ov < MIN_BOUNDARY_CLIP_LEN {
+                continue;
+            }
+
+            // Verify the soft-clip genuinely reads into this intron (>= 85% identity over >= 12 bp;
+            // at most 2 mismatches across 12-20 bp so spliced-exon bleed never passes by chance).
+            let mut matches = 0usize;
+            for d in 0..ov {
+                if cons[d] == site.outward_intron_ref[d] {
+                    matches += 1;
+                }
+            }
+            if (matches as f64) / (ov as f64) < 0.85 || ov.saturating_sub(matches) > 2 {
+                continue;
+            }
+
+            let cl_tot = cl.total_clips().max(1);
+            let cl_fwd = cl.fwd_clips();
+            let cl_mean_bq = ((cl.bq_sum() as f64) / (cl_tot as f64)).clamp(20.0, 40.0);
+
+            // Precompute per-position depth and non-ref vote counts across `0..ov` so we can
+            // reject mixed novel-splice-junction or indel-shifted clip sub-populations that share
+            // an exon boundary with genuine retained-intron clips (where `>= 2` other intronic
+            // positions carry comparable non-ref support from the same non-intronic sub-population).
+            let mut pos_tot = [0u32; MAX_RESCUE_CLIP_LEN];
+            let mut pos_non_ref = [0u32; MAX_RESCUE_CLIP_LEN];
+            for d in 0..ov {
+                let ref_sense = site.outward_intron_ref[d];
+                let votes = cl.pos_votes_at(d);
+                let mut tot = 0u32;
+                let mut non_ref = 0u32;
+                for (bi, &vc) in votes.iter().enumerate() {
+                    let v = vc as u32;
+                    tot += v;
+                    if BASES[bi] != ref_sense {
+                        non_ref += v;
+                    }
+                }
+                pos_tot[d] = tot;
+                pos_non_ref[d] = non_ref;
+            }
+
+            // Scan intronic positions `d in 0..ov` for clean single-base substitutions
+            for d in 0..ov {
+                let ref_sense = site.outward_intron_ref[d];
+                let votes = cl.pos_votes_at(d);
+                let tot = pos_tot[d];
+                if tot < min_clips {
                     continue;
                 }
-                let alt_cnt = vc as u32;
-                if (alt_cnt as f64) / (tot as f64) < 0.25 {
-                    continue;
-                }
-                // Reject if `>= 2` other positions in this 12-20 bp intronic flank carry
-                // comparable non-ref support (signature of a novel spliced exon or indel
-                // sub-population mixed into the retained-intron clip cluster).
-                let co_min_cnt = (alt_cnt / 2).max(2);
-                let mut co_mismatch_pos = 0usize;
-                for d2 in 0..ov {
-                    if d2 == d || pos_tot[d2] == 0 {
+                for (bi, &vc) in votes.iter().enumerate() {
+                    let alt_sense = BASES[bi];
+                    if alt_sense == ref_sense || (vc as u32) < min_clips {
                         continue;
                     }
-                    if pos_non_ref[d2] >= co_min_cnt
-                        && (pos_non_ref[d2] as f64) / (pos_tot[d2] as f64) >= 0.12
-                    {
-                        co_mismatch_pos += 1;
+                    let alt_cnt = vc as u32;
+                    if (alt_cnt as f64) / (tot as f64) < 0.25 {
+                        continue;
                     }
+                    // Reject if `>= 2` other positions in this 12-20 bp intronic flank carry
+                    // comparable non-ref support (signature of a novel spliced exon or indel
+                    // sub-population mixed into the retained-intron clip cluster).
+                    let co_min_cnt = (alt_cnt / 2).max(2);
+                    let mut co_mismatch_pos = 0usize;
+                    for d2 in 0..ov {
+                        if d2 == d || pos_tot[d2] == 0 {
+                            continue;
+                        }
+                        if pos_non_ref[d2] >= co_min_cnt
+                            && (pos_non_ref[d2] as f64) / (pos_tot[d2] as f64) >= 0.12
+                        {
+                            co_mismatch_pos += 1;
+                        }
+                    }
+                    if co_mismatch_pos >= 2 {
+                        continue;
+                    }
+                    // Convert outward intronic offset `d` to canonical genomic `+`-strand `(pos, ref, alt)`
+                    let gpos = if site.is_donor == site.is_pos_strand {
+                        site.intron_base1_gpos.saturating_add(d as u32)
+                    } else {
+                        site.intron_base1_gpos.saturating_sub(d as u32)
+                    };
+                    let (ref_g, alt_g) = if site.is_pos_strand {
+                        (ref_sense, alt_sense)
+                    } else {
+                        (complement_base(ref_sense), complement_base(alt_sense))
+                    };
+                    let signed_off = if site.is_donor {
+                        (d + 1) as i8
+                    } else {
+                        -((d + 1) as i8)
+                    };
+                    let est_fwd =
+                        ((alt_cnt as f64) * (cl_fwd as f64) / (cl_tot as f64)).round() as u32;
+                    let alt_fwd = est_fwd.min(alt_cnt);
+                    let alt_rev = alt_cnt.saturating_sub(alt_fwd);
+                    local.push(SpliceFlankMutCall {
+                        chrom_id: site.chrom_id,
+                        pos: gpos,
+                        ref_base: ref_g,
+                        alt_base: alt_g,
+                        gene_id: site.gene_id,
+                        is_donor: site.is_donor,
+                        intron_offset: signed_off,
+                        alt_count: alt_cnt,
+                        alt_fwd,
+                        alt_rev,
+                        mean_bq: cl_mean_bq,
+                        total_flank_clips: tot,
+                        unique_starts,
+                        is_canonical_gt_ag: d < 2,
+                    });
                 }
-                if co_mismatch_pos >= 2 {
-                    continue;
-                }
-                // Convert outward intronic offset `d` to canonical genomic `+`-strand `(pos, ref, alt)`
-                let gpos = if site.is_donor == site.is_pos_strand {
-                    site.intron_base1_gpos.saturating_add(d as u32)
-                } else {
-                    site.intron_base1_gpos.saturating_sub(d as u32)
-                };
-                let (ref_g, alt_g) = if site.is_pos_strand {
-                    (ref_sense, alt_sense)
-                } else {
-                    (complement_base(ref_sense), complement_base(alt_sense))
-                };
-                let signed_off = if site.is_donor {
-                    (d + 1) as i8
-                } else {
-                    -((d + 1) as i8)
-                };
-                let est_fwd = ((alt_cnt as f64) * (cl_fwd as f64) / (cl_tot as f64)).round() as u32;
-                let alt_fwd = est_fwd.min(alt_cnt);
-                let alt_rev = alt_cnt.saturating_sub(alt_fwd);
-                calls.push(SpliceFlankMutCall {
-                    chrom_id: site.chrom_id,
-                    pos: gpos,
-                    ref_base: ref_g,
-                    alt_base: alt_g,
-                    gene_id: site.gene_id,
-                    is_donor: site.is_donor,
-                    intron_offset: signed_off,
-                    alt_count: alt_cnt,
-                    alt_fwd,
-                    alt_rev,
-                    mean_bq: cl_mean_bq,
-                    total_flank_clips: tot,
-                    unique_starts,
-                    is_canonical_gt_ag: d < 2,
-                });
             }
         }
-    }
+        local
+    };
+
+    let mut calls: Vec<SpliceFlankMutCall> =
+        if flanks.len() >= 1024 && rayon::current_num_threads() > 1 {
+            let chunks: Vec<Vec<SpliceFlankMutCall>> =
+                flanks.par_chunks(1024).map(scan_slice).collect();
+            let total: usize = chunks.iter().map(Vec::len).sum();
+            let mut out = Vec::with_capacity(total);
+            for mut v in chunks {
+                out.append(&mut v);
+            }
+            out
+        } else {
+            scan_slice(flanks)
+        };
 
     calls.sort_by_key(|c| (c.chrom_id, c.pos, c.alt_base));
     calls

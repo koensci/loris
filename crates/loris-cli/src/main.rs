@@ -547,6 +547,331 @@ fn drop_profile_parallel<A: Send>(profile: ProfileResult<A>) {
     });
 }
 
+struct NonOrfTailSummary {
+    eff_var_cfg: VariantCallConfig,
+    fp_rep_opt: Option<SampleFingerprintReport>,
+    sex_opt: Option<SexQcReport>,
+    ase_null_alt_frac: f64,
+    ase_estimated_rho: f64,
+    ase_snps_len: usize,
+    sig_ase_genes: usize,
+    cis_calls_len: usize,
+    sig_cis_hits: usize,
+    cnv_baseline_mode: &'static str,
+    altered_arms: usize,
+    cnv_arms_len: usize,
+    focal_amps: usize,
+    top_amplicon: String,
+    has_micro_rep: bool,
+    myco_status: String,
+    myco_reads: u64,
+    myco_rpm: String,
+    myco_unique_kmers: usize,
+    top_myco: String,
+    viral_hits: String,
+    cross_species_hits: String,
+}
+
+fn write_gene_tpm_tsv_gz(
+    tpm_path: &Path,
+    idx: &MmapIndex,
+    profile: &ProfileResult<CompactAlleleObsMap>,
+) -> Result<()> {
+    let f = File::create(tpm_path)?;
+    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    writeln!(w, "Gene_ID\tGene_Name\tChrom\tStrand\tCounts\tTPM")?;
+    let chroms = idx.chroms();
+    for (gid, g) in idx.genes().iter().enumerate() {
+        let strand = if g.is_pos_strand() { '+' } else { '-' };
+        let cname = idx.get_str(chroms[g.chrom_id as usize].name);
+        writeln!(
+            w,
+            "{}\t{}\t{}\t{}\t{:.3}\t{:.4}",
+            idx.get_str(g.gene_id),
+            idx.get_str(g.gene_name),
+            cname,
+            strand,
+            profile.vbem.gene_counts[gid],
+            profile.vbem.gene_tpm[gid]
+        )?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+struct MicroTailSummary {
+    has_micro_rep: bool,
+    myco_status: String,
+    myco_reads: u64,
+    myco_rpm: String,
+    myco_unique_kmers: usize,
+    top_myco: String,
+    viral_hits: String,
+    cross_species_hits: String,
+}
+
+struct AseCnvTailSummary {
+    ase_null_alt_frac: f64,
+    ase_estimated_rho: f64,
+    ase_snps_len: usize,
+    sig_ase_genes: usize,
+    cnv_baseline_mode: &'static str,
+    altered_arms: usize,
+    cnv_arms_len: usize,
+    focal_amps: usize,
+    top_amplicon: String,
+}
+
+/// Run all post-pass stages and file writers that read `ProfileResult` without requiring
+/// `OrfAnnotator` or modifying `ProfileResult`, optionally in parallel across the Rayon pool.
+#[allow(clippy::too_many_arguments)]
+fn run_non_orf_tail_outputs(
+    out_prefix: &Path,
+    idx: &MmapIndex,
+    ann: Option<&MmapAnn>,
+    binding: Option<&LannBinding>,
+    cnv_baseline: Option<&CnvBaseline>,
+    profile: &ProfileResult<CompactAlleleObsMap>,
+    pending: Option<&PendingPostPass>,
+    var_cfg: &VariantCallConfig,
+    split_parallel: bool,
+) -> Result<NonOrfTailSummary> {
+    let run_micro = || -> Result<MicroTailSummary> {
+        let micro_rep_opt = ann.and_then(|a| {
+            if a.microbial_taxa().is_empty() || a.microbial_kmers().is_empty() {
+                None
+            } else {
+                Some(summarize_microbial(a, &profile.microbial, profile.total_reads))
+            }
+        });
+        if let Some(ref mr) = micro_rep_opt {
+            let micro_path = PathBuf::from(format!("{}.microbial.tsv", out_prefix.display()));
+            write_microbial_tsv(&micro_path, mr)?;
+        }
+        let has_micro_rep = micro_rep_opt.is_some();
+        let summary = if let Some(ref mr) = micro_rep_opt {
+            MicroTailSummary {
+                has_micro_rep,
+                myco_status: mr.mycoplasma_status.to_owned(),
+                myco_reads: mr.mycoplasma_reads,
+                myco_rpm: format!("{:.2}", mr.mycoplasma_rpm),
+                myco_unique_kmers: mr.mycoplasma_unique_kmers,
+                top_myco: mr.top_mycoplasma_species.clone(),
+                viral_hits: mr.viral_hits_summary.clone(),
+                cross_species_hits: mr.cross_species_hits_summary.clone(),
+            }
+        } else {
+            MicroTailSummary {
+                has_micro_rep,
+                myco_status: "NA".to_owned(),
+                myco_reads: 0,
+                myco_rpm: "NA".to_owned(),
+                myco_unique_kmers: 0,
+                top_myco: "NA".to_owned(),
+                viral_hits: "NA".to_owned(),
+                cross_species_hits: "NA".to_owned(),
+            }
+        };
+        Ok(summary)
+    };
+
+    let run_cis = || -> Result<(usize, usize)> {
+        let cis_calls = if let Some(p) = pending {
+            let jnc_lookup = p.jnc_reach_lookup();
+            call_cis_splice_variants_with_jnc(idx, profile, &jnc_lookup, &CisSpliceConfig::default())
+        } else {
+            call_cis_splice_variants(idx, profile, &CisSpliceConfig::default())
+        };
+        let cis_path = PathBuf::from(format!("{}.cis_splice.tsv.gz", out_prefix.display()));
+        write_cis_splice_tsv_gz(&cis_path, &cis_calls)?;
+        let cis_calls_len = cis_calls.len();
+        let sig_cis_hits = cis_calls.iter().filter(|c| c.significant).count();
+        Ok((cis_calls_len, sig_cis_hits))
+    };
+
+    let run_tpm = || -> Result<()> {
+        let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", out_prefix.display()));
+        write_gene_tpm_tsv_gz(&tpm_path, idx, profile)
+    };
+
+    let run_fp = || -> Result<(VariantCallConfig, Option<SampleFingerprintReport>, Option<SexQcReport>)> {
+        let mut eff_var_cfg = var_cfg.clone();
+        let (fp_rep_opt, sex_opt) = if let Some(a) = ann {
+            let fp = fingerprint_sample(idx, a, profile, &FingerprintConfig::default());
+            eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
+            (Some(fp), None)
+        } else {
+            (None, Some(infer_genetic_sex(idx, profile, None)))
+        };
+        let fp_sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", out_prefix.display()));
+        write_fp_sites_tsv_gz(&fp_sites_path, idx, ann, profile, 10)?;
+        Ok((eff_var_cfg, fp_rep_opt, sex_opt))
+    };
+
+    let run_ase_cnv = || -> Result<AseCnvTailSummary> {
+        let ase_res = call_ase(idx, profile, ann, binding, &AseConfig::default());
+        let ase_snps_path = PathBuf::from(format!("{}.ase.snps.tsv.gz", out_prefix.display()));
+        let ase_genes_path = PathBuf::from(format!("{}.ase.genes.tsv.gz", out_prefix.display()));
+
+        let write_ase = || -> Result<()> {
+            if split_parallel {
+                let (s_res, g_res) = rayon::join(
+                    || write_ase_snps_tsv_gz(&ase_snps_path, &ase_res),
+                    || write_ase_genes_tsv_gz(&ase_genes_path, &ase_res),
+                );
+                s_res?;
+                g_res?;
+            } else {
+                write_ase_snps_tsv_gz(&ase_snps_path, &ase_res)?;
+                write_ase_genes_tsv_gz(&ase_genes_path, &ase_res)?;
+            }
+            Ok(())
+        };
+
+        let run_cnv = || -> Result<(&'static str, usize, usize, usize, String)> {
+            let cnv_res = call_cnv_and_amplicons(
+                idx,
+                profile,
+                Some(&ase_res),
+                ann,
+                binding,
+                cnv_baseline,
+                &CnvConfig::default(),
+            );
+            let cnv_seg_path = PathBuf::from(format!("{}.cnv.segments.tsv", out_prefix.display()));
+            let cnv_arm_path = PathBuf::from(format!("{}.cnv.arms.tsv", out_prefix.display()));
+            let cnv_amp_path = PathBuf::from(format!("{}.cnv.amplicons.tsv", out_prefix.display()));
+            write_cnv_segments_tsv(&cnv_seg_path, &cnv_res)?;
+            write_cnv_arms_tsv(&cnv_arm_path, &cnv_res)?;
+            write_cnv_amplicons_tsv(&cnv_amp_path, &cnv_res)?;
+            let cnv_baseline_mode = cnv_res.baseline_mode.as_str();
+            let altered_arms = cnv_res
+                .arms
+                .iter()
+                .filter(|a| a.dominant_state != CnvState::Neutral)
+                .count();
+            let cnv_arms_len = cnv_res.arms.len();
+            let focal_amps = cnv_res.amplicons.len();
+            let top_amplicon = cnv_res
+                .amplicons
+                .first()
+                .map(|a| format!("{}:{}({:.0}TPM)", a.arm, a.lead_gene, a.lead_tpm))
+                .unwrap_or_else(|| "None".to_owned());
+            Ok((
+                cnv_baseline_mode,
+                altered_arms,
+                cnv_arms_len,
+                focal_amps,
+                top_amplicon,
+            ))
+        };
+
+        let (ase_w_res, cnv_res) = if split_parallel {
+            rayon::join(write_ase, run_cnv)
+        } else {
+            (write_ase(), run_cnv())
+        };
+        ase_w_res?;
+        let (cnv_baseline_mode, altered_arms, cnv_arms_len, focal_amps, top_amplicon) = cnv_res?;
+        let ase_null_alt_frac = ase_res.null_alt_frac;
+        let ase_estimated_rho = ase_res.estimated_rho;
+        let ase_snps_len = ase_res.snps.len();
+        let sig_ase_genes = ase_res.genes.iter().filter(|g| g.significant).count();
+        Ok(AseCnvTailSummary {
+            ase_null_alt_frac,
+            ase_estimated_rho,
+            ase_snps_len,
+            sig_ase_genes,
+            cnv_baseline_mode,
+            altered_arms,
+            cnv_arms_len,
+            focal_amps,
+            top_amplicon,
+        })
+    };
+
+    let (micro_res, cis_res, tpm_res, fp_res, ase_cnv_res) = if split_parallel {
+        let (ase_cnv_res, (cis_res, (fp_res, (tpm_res, micro_res)))) = rayon::join(
+            run_ase_cnv,
+            || rayon::join(run_cis, || rayon::join(run_fp, || rayon::join(run_tpm, run_micro))),
+        );
+        (micro_res, cis_res, tpm_res, fp_res, ase_cnv_res)
+    } else {
+        let micro_res = run_micro();
+        let cis_res = run_cis();
+        let tpm_res = run_tpm();
+        let fp_res = run_fp();
+        let ase_cnv_res = run_ase_cnv();
+        (micro_res, cis_res, tpm_res, fp_res, ase_cnv_res)
+    };
+
+    let micro = micro_res?;
+    let (cis_calls_len, sig_cis_hits) = cis_res?;
+    tpm_res?;
+    let (eff_var_cfg, fp_rep_opt, sex_opt) = fp_res?;
+    let ase_cnv = ase_cnv_res?;
+
+    Ok(NonOrfTailSummary {
+        eff_var_cfg,
+        fp_rep_opt,
+        sex_opt,
+        ase_null_alt_frac: ase_cnv.ase_null_alt_frac,
+        ase_estimated_rho: ase_cnv.ase_estimated_rho,
+        ase_snps_len: ase_cnv.ase_snps_len,
+        sig_ase_genes: ase_cnv.sig_ase_genes,
+        cis_calls_len,
+        sig_cis_hits,
+        cnv_baseline_mode: ase_cnv.cnv_baseline_mode,
+        altered_arms: ase_cnv.altered_arms,
+        cnv_arms_len: ase_cnv.cnv_arms_len,
+        focal_amps: ase_cnv.focal_amps,
+        top_amplicon: ase_cnv.top_amplicon,
+        has_micro_rep: micro.has_micro_rep,
+        myco_status: micro.myco_status,
+        myco_reads: micro.myco_reads,
+        myco_rpm: micro.myco_rpm,
+        myco_unique_kmers: micro.myco_unique_kmers,
+        top_myco: micro.top_myco,
+        viral_hits: micro.viral_hits,
+        cross_species_hits: micro.cross_species_hits,
+    })
+}
+
+fn assemble_staged_outputs(
+    metrics: ProfileQcMetrics,
+    staged_variants: StagedVariantCandidates,
+    staged_fusions: StagedFusionCandidates,
+    tail: NonOrfTailSummary,
+) -> StagedProfileOutputs {
+    StagedProfileOutputs {
+        metrics,
+        eff_var_cfg: tail.eff_var_cfg,
+        staged_variants,
+        staged_fusions,
+        fp_rep_opt: tail.fp_rep_opt,
+        sex_opt: tail.sex_opt,
+        ase_null_alt_frac: tail.ase_null_alt_frac,
+        ase_estimated_rho: tail.ase_estimated_rho,
+        ase_snps_len: tail.ase_snps_len,
+        sig_ase_genes: tail.sig_ase_genes,
+        cis_calls_len: tail.cis_calls_len,
+        sig_cis_hits: tail.sig_cis_hits,
+        cnv_baseline_mode: tail.cnv_baseline_mode,
+        altered_arms: tail.altered_arms,
+        cnv_arms_len: tail.cnv_arms_len,
+        focal_amps: tail.focal_amps,
+        top_amplicon: tail.top_amplicon,
+        has_micro_rep: tail.has_micro_rep,
+        myco_status: tail.myco_status,
+        myco_reads: tail.myco_reads,
+        myco_rpm: tail.myco_rpm,
+        myco_unique_kmers: tail.myco_unique_kmers,
+        top_myco: tail.top_myco,
+        viral_hits: tail.viral_hits,
+        cross_species_hits: tail.cross_species_hits,
+    }
+}
+
 /// Execute all post-pass stages that read `ProfileResult` without requiring `OrfAnnotator`,
 /// staging raw variant and fusion candidates so the caller can drop `ProfileResult` before
 /// loading `OrfAnnotator` from `--gtf`.
@@ -578,210 +903,80 @@ fn stage_non_orf_profile_outputs(
         let t_vbem = Instant::now();
         profile.vbem = p.solve_vbem(idx);
         metrics.elapsed_secs += t_vbem.elapsed().as_secs_f64();
+        p.take_deferred_maps(profile);
     }
 
-    // 1a. Optional Mycoplasma, Viral, and Cross-Species contamination QC (`<prefix>.microbial.tsv`)
-    let micro_rep_opt = ann.and_then(|a| {
-        if a.microbial_taxa().is_empty() || a.microbial_kmers().is_empty() {
-            None
-        } else {
-            Some(summarize_microbial(a, &profile.microbial, profile.total_reads))
-        }
-    });
-    if let Some(ref mr) = micro_rep_opt {
-        let micro_path = PathBuf::from(format!("{}.microbial.tsv", out_prefix.display()));
-        write_microbial_tsv(&micro_path, mr)?;
-    }
-    let has_micro_rep = micro_rep_opt.is_some();
-    let (myco_status, myco_reads, myco_rpm, myco_unique_kmers, top_myco, viral_hits, cross_species_hits) =
-        if let Some(ref mr) = micro_rep_opt {
-            (
-                mr.mycoplasma_status.to_owned(),
-                mr.mycoplasma_reads,
-                format!("{:.2}", mr.mycoplasma_rpm),
-                mr.mycoplasma_unique_kmers,
-                mr.top_mycoplasma_species.clone(),
-                mr.viral_hits_summary.clone(),
-                mr.cross_species_hits_summary.clone(),
-            )
-        } else {
-            (
-                "NA".to_owned(),
-                0,
-                "NA".to_owned(),
-                0,
-                "NA".to_owned(),
-                "NA".to_owned(),
-                "NA".to_owned(),
-            )
-        };
-    drop(micro_rep_opt);
+    let split_parallel = rayon::current_num_threads() > 1;
+    let ((staged_fusions, staged_variants), tail_res) = if split_parallel {
+        rayon::join(
+            || {
+                rayon::join(
+                    || extract_fusion_candidates(idx, &profile.fusions, &FusionConfig::default()),
+                    || {
+                        extract_variant_candidates(
+                            idx,
+                            profile,
+                            ann,
+                            binding,
+                            normal_set,
+                            pon_set,
+                            var_cfg,
+                        )
+                    },
+                )
+            },
+            || {
+                run_non_orf_tail_outputs(
+                    out_prefix,
+                    idx,
+                    ann,
+                    binding,
+                    cnv_baseline,
+                    profile,
+                    pending.as_ref(),
+                    var_cfg,
+                    true,
+                )
+            },
+        )
+    } else {
+        let sf = extract_fusion_candidates(idx, &profile.fusions, &FusionConfig::default());
+        let sv = extract_variant_candidates(
+            idx,
+            profile,
+            ann,
+            binding,
+            normal_set,
+            pon_set,
+            var_cfg,
+        );
+        let tr = run_non_orf_tail_outputs(
+            out_prefix,
+            idx,
+            ann,
+            binding,
+            cnv_baseline,
+            profile,
+            pending.as_ref(),
+            var_cfg,
+            false,
+        );
+        ((sf, sv), tr)
+    };
+
     if eager_release {
         profile.microbial = Default::default();
-    }
-
-    // 1b. Assemble `fusions` just-in-time, extract fusion candidates, and free immediately.
-    if let Some(ref mut p) = pending {
-        profile.fusions = p.take_fusions();
-    }
-    let staged_fusions = extract_fusion_candidates(idx, &profile.fusions, &FusionConfig::default());
-    if eager_release {
         profile.fusions = Default::default();
-    }
-
-    // 1c. Assemble `allele_obs` + `cis_alt_jnc`, query sharded `jnc_reach` directly without copying,
-    //     and drop both `cis_alt_jnc` and `jnc_reach` immediately afterwards.
-    if let Some(ref mut p) = pending {
-        profile.allele_obs = p.take_allele_obs();
-        profile.cis_alt_jnc = p.take_cis_alt();
-    }
-    let cis_calls = if let Some(ref p) = pending {
-        let jnc_lookup = p.jnc_reach_lookup();
-        call_cis_splice_variants_with_jnc(idx, profile, &jnc_lookup, &CisSpliceConfig::default())
-    } else {
-        call_cis_splice_variants(idx, profile, &CisSpliceConfig::default())
-    };
-    let cis_path = PathBuf::from(format!("{}.cis_splice.tsv.gz", out_prefix.display()));
-    write_cis_splice_tsv_gz(&cis_path, &cis_calls)?;
-    let cis_calls_len = cis_calls.len();
-    let sig_cis_hits = cis_calls.iter().filter(|c| c.significant).count();
-    drop(cis_calls);
-    if eager_release {
         profile.cis_alt_jnc = Default::default();
         profile.jnc_reach = Default::default();
-        if let Some(ref mut p) = pending {
+        profile.fp_counts = Vec::new();
+        if let Some(mut p) = pending {
             p.drop_jnc_reach();
         }
     }
 
-    // 2a. Write `<prefix>.gene.tpm.tsv.gz`
-    let tpm_path = PathBuf::from(format!("{}.gene.tpm.tsv.gz", out_prefix.display()));
-    {
-        let f = File::create(&tpm_path)?;
-        let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
-        writeln!(w, "Gene_ID\tGene_Name\tChrom\tStrand\tCounts\tTPM")?;
-        let chroms = idx.chroms();
-        for (gid, g) in idx.genes().iter().enumerate() {
-            let strand = if g.is_pos_strand() { '+' } else { '-' };
-            let cname = idx.get_str(chroms[g.chrom_id as usize].name);
-            writeln!(
-                w,
-                "{}\t{}\t{}\t{}\t{:.3}\t{:.4}",
-                idx.get_str(g.gene_id),
-                idx.get_str(g.gene_name),
-                cname,
-                strand,
-                profile.vbem.gene_counts[gid],
-                profile.vbem.gene_tpm[gid]
-            )?;
-        }
-        w.flush()?;
-    }
-
-    // 2b. Fingerprinting / genetic sex inference + compact genotype sidecar (`<prefix>.fp_sites.tsv.gz`)
-    let mut eff_var_cfg = var_cfg.clone();
-    let (fp_rep_opt, sex_opt) = if let Some(a) = ann {
-        let fp = fingerprint_sample(idx, a, profile, &FingerprintConfig::default());
-        eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
-        (Some(fp), None)
-    } else {
-        (None, Some(infer_genetic_sex(idx, profile, None)))
-    };
-
-    let fp_sites_path = PathBuf::from(format!("{}.fp_sites.tsv.gz", out_prefix.display()));
-    write_fp_sites_tsv_gz(&fp_sites_path, idx, ann, profile, 10)?;
-    if eager_release {
-        profile.fp_counts = Vec::new();
-    }
-
-    // 2d. Allele-Specific Expression (ASE) -> `.ase.snps.tsv.gz` & `.ase.genes.tsv.gz`
-    let ase_res = call_ase(idx, profile, ann, binding, &AseConfig::default());
-    let ase_snps_path = PathBuf::from(format!("{}.ase.snps.tsv.gz", out_prefix.display()));
-    let ase_genes_path = PathBuf::from(format!("{}.ase.genes.tsv.gz", out_prefix.display()));
-    write_ase_snps_tsv_gz(&ase_snps_path, &ase_res)?;
-    write_ase_genes_tsv_gz(&ase_genes_path, &ase_res)?;
-    let ase_null_alt_frac = ase_res.null_alt_frac;
-    let ase_estimated_rho = ase_res.estimated_rho;
-    let ase_snps_len = ase_res.snps.len();
-    let sig_ase_genes = ase_res.genes.iter().filter(|g| g.significant).count();
-
-    // 2e. Joint Log2-TPM + BAF CNV / cnLOH HMM + Focal Amplicon detector
-    let cnv_res = call_cnv_and_amplicons(
-        idx,
-        profile,
-        Some(&ase_res),
-        ann,
-        binding,
-        cnv_baseline,
-        &CnvConfig::default(),
-    );
-    let cnv_seg_path = PathBuf::from(format!("{}.cnv.segments.tsv", out_prefix.display()));
-    let cnv_arm_path = PathBuf::from(format!("{}.cnv.arms.tsv", out_prefix.display()));
-    let cnv_amp_path = PathBuf::from(format!("{}.cnv.amplicons.tsv", out_prefix.display()));
-    write_cnv_segments_tsv(&cnv_seg_path, &cnv_res)?;
-    write_cnv_arms_tsv(&cnv_arm_path, &cnv_res)?;
-    write_cnv_amplicons_tsv(&cnv_amp_path, &cnv_res)?;
-    let cnv_baseline_mode = cnv_res.baseline_mode.as_str();
-    let altered_arms = cnv_res
-        .arms
-        .iter()
-        .filter(|a| a.dominant_state != CnvState::Neutral)
-        .count();
-    let cnv_arms_len = cnv_res.arms.len();
-    let focal_amps = cnv_res.amplicons.len();
-    let top_amplicon = cnv_res
-        .amplicons
-        .first()
-        .map(|a| format!("{}:{}({:.0}TPM)", a.arm, a.lead_gene, a.lead_tpm))
-        .unwrap_or_else(|| "None".to_owned());
-    drop(cnv_res);
-    drop(ase_res);
-
-    // 2f. Assemble `indel_obs` + `clip_clusters` just-in-time for variant extraction, drop `pending`.
-    if let Some(mut p) = pending {
-        profile.indel_obs = p.take_indel_obs();
-        profile.clip_clusters = p.take_clip_clusters();
-        drop(p);
-    }
-
-    // 2g. Extract raw SNV/indel/ITD/splice-flank candidates prior to dropping `ProfileResult`
-    let staged_variants = extract_variant_candidates(
-        idx,
-        profile,
-        ann,
-        binding,
-        normal_set,
-        pon_set,
-        &eff_var_cfg,
-    );
-
-    Ok(StagedProfileOutputs {
-        metrics,
-        eff_var_cfg,
-        staged_variants,
-        staged_fusions,
-        fp_rep_opt,
-        sex_opt,
-        ase_null_alt_frac,
-        ase_estimated_rho,
-        ase_snps_len,
-        sig_ase_genes,
-        cis_calls_len,
-        sig_cis_hits,
-        cnv_baseline_mode,
-        altered_arms,
-        cnv_arms_len,
-        focal_amps,
-        top_amplicon,
-        has_micro_rep,
-        myco_status,
-        myco_reads,
-        myco_rpm,
-        myco_unique_kmers,
-        top_myco,
-        viral_hits,
-        cross_species_hits,
-    })
+    let tail = tail_res?;
+    Ok(assemble_staged_outputs(metrics, staged_variants, staged_fusions, tail))
 }
 
 /// Complete ORF annotation for staged variants and fusions, and emit `.variants.*`,
@@ -826,38 +1021,43 @@ fn finish_orf_profile_outputs(
         .or_else(|| out_prefix.file_name().and_then(|s| s.to_str()))
         .unwrap_or("SAMPLE");
 
-    // 1. Finalize ORF-annotated variants -> `.variants.tsv.gz` & `.variants.vcf.gz`
+    // 1. Finalize ORF-annotated variants & fusions -> `.variants.{tsv,vcf}.gz` & `.fusions.tsv`
     let calls = finalize_variant_candidates(idx, staged_variants, orf, &eff_var_cfg);
     let tsv_path = PathBuf::from(format!("{}.variants.tsv.gz", out_prefix.display()));
     let vcf_path = PathBuf::from(format!("{}.variants.vcf.gz", out_prefix.display()));
-    let (tsv_res, vcf_res) = rayon::join(
-        || write_variants_tsv_gz(&tsv_path, &calls),
-        || write_variants_vcf_gz(&vcf_path, sample_name, idx, &calls),
+    let fusions_path = PathBuf::from(format!("{}.fusions.tsv", out_prefix.display()));
+    let ((tsv_res, vcf_res), fusion_res) = rayon::join(
+        || {
+            rayon::join(
+                || write_variants_tsv_gz(&tsv_path, &calls),
+                || write_variants_vcf_gz(&vcf_path, sample_name, idx, &calls),
+            )
+        },
+        || -> Result<(usize, String)> {
+            let fusion_calls = finalize_fusion_candidates(staged_fusions, orf);
+            write_fusions_tsv(&fusions_path, &fusion_calls)?;
+            let pass_fusions = fusion_calls.iter().filter(|f| f.is_pass()).count();
+            let top_fusion = fusion_calls
+                .iter()
+                .find(|f| f.is_pass())
+                .map(|f| {
+                    format!(
+                        "{}-{}({}s/{}p,{})",
+                        f.gene_5p, f.gene_3p, f.split_reads, f.spanning_pairs, f.reading_frame
+                    )
+                })
+                .unwrap_or_else(|| "None".to_owned());
+            Ok((pass_fusions, top_fusion))
+        },
     );
     tsv_res?;
     vcf_res?;
+    let (pass_fusions, top_fusion) = fusion_res?;
 
     let emitted_total = calls.len();
     let pass_snvs = calls.iter().filter(|c| c.is_pass() && !c.is_indel).count();
     let pass_indels = calls.iter().filter(|c| c.is_pass() && c.is_indel).count();
     drop(calls);
-
-    // 2. Finalize ORF-annotated gene fusions -> `<prefix>.fusions.tsv`
-    let fusion_calls = finalize_fusion_candidates(staged_fusions, orf);
-    let fusions_path = PathBuf::from(format!("{}.fusions.tsv", out_prefix.display()));
-    write_fusions_tsv(&fusions_path, &fusion_calls)?;
-    let pass_fusions = fusion_calls.iter().filter(|f| f.is_pass()).count();
-    let top_fusion = fusion_calls
-        .iter()
-        .find(|f| f.is_pass())
-        .map(|f| {
-            format!(
-                "{}-{}({}s/{}p,{})",
-                f.gene_5p, f.gene_3p, f.split_reads, f.spanning_pairs, f.reading_frame
-            )
-        })
-        .unwrap_or_else(|| "None".to_owned());
-    drop(fusion_calls);
 
     // 3. Sex QC + optional Cell-Line Fingerprinting report (`<prefix>.qc.tsv` & `<prefix>.fingerprint.tsv`)
     let qc_path = PathBuf::from(format!("{}.qc.tsv", out_prefix.display()));
@@ -1754,21 +1954,41 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(ref fa) = genome_fasta {
                 verify_readable_file(fa)?;
             }
-            let idx = MmapIndex::open(&index)?;
-            let decoy_mask = DecoyNodeMask::build(&idx);
-            let (ann_opt, binding_opt, tracked) = if let Some(ref db_path) = db {
-                let ann = MmapAnn::open(db_path)?;
-                let binding = bind_lann_to_lidx(&ann, &idx)?;
-                let tr = TrackedSiteIndex::build(&idx, &ann, &binding);
-                (Some(ann), Some(binding), tr)
-            } else {
-                (None, None, TrackedSiteIndex::empty())
-            };
-
-            let xeno_idx = match xeno_filter {
-                Some(ref xp) => Some(Arc::new(XenoFilterIndex::open(xp)?)),
-                None => None,
-            };
+            let (idx_res, (ann_res, xeno_res)) = rayon::join(
+                || MmapIndex::open(&index),
+                || {
+                    rayon::join(
+                        || db.as_ref().map(|p| MmapAnn::open(p)).transpose(),
+                        || {
+                            xeno_filter
+                                .as_ref()
+                                .map(|xp| XenoFilterIndex::open(xp).map(Arc::new))
+                                .transpose()
+                        },
+                    )
+                },
+            );
+            let idx = idx_res?;
+            let ann_opt = ann_res?;
+            let (decoy_mask, (bind_tracked_res, microbial_screen)) = rayon::join(
+                || DecoyNodeMask::build(&idx),
+                || {
+                    rayon::join(
+                        || -> Result<(Option<LannBinding>, TrackedSiteIndex)> {
+                            if let Some(ref ann) = ann_opt {
+                                let binding = bind_lann_to_lidx(ann, &idx)?;
+                                let tr = TrackedSiteIndex::build(&idx, ann, &binding);
+                                Ok((Some(binding), tr))
+                            } else {
+                                Ok((None, TrackedSiteIndex::empty()))
+                            }
+                        },
+                        || MicrobialScreenIndex::from_ann(ann_opt.as_ref()),
+                    )
+                },
+            );
+            let (binding_opt, tracked) = bind_tracked_res?;
+            let xeno_idx = xeno_res?;
             let mut cfg = ProfileConfig {
                 r1: r1.clone(),
                 r2: r2.clone(),
@@ -1830,8 +2050,7 @@ fn run(cli: Cli) -> Result<()> {
                 discover: joint_discover,
             };
 
-            let microbial_screen = MicrobialScreenIndex::from_ann(ann_opt.as_ref());
-            let (mut profile, pending_vbem, mut pending_joint) =
+            let (mut profile, mut pending_vbem, mut pending_joint) =
                 run_single_pass_joint_compact_deferred(
                     &idx,
                     &decoy_mask,
@@ -1844,6 +2063,12 @@ fn run(cli: Cli) -> Result<()> {
             drop(microbial_screen);
             drop(tracked);
             drop(decoy_mask);
+
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
 
             let normal_opt = if let Some(ref np) = normal {
                 Some(VariantSiteSet::load(np)?)
@@ -1867,39 +2092,129 @@ fn run(cli: Cli) -> Result<()> {
                 germline_gnomad_af,
                 ..VariantCallConfig::default()
             };
-            let staged = stage_non_orf_profile_outputs(
-                &out,
-                &idx,
-                ann_opt.as_ref(),
-                binding_opt.as_ref(),
-                normal_opt.as_ref(),
-                pon_opt.as_ref(),
-                cnv_base_opt.as_ref(),
-                &mut profile,
-                Some(pending_vbem),
-                &var_cfg,
-                true,
-            )?;
-            let metrics = staged.metrics;
-            // Release all remaining ProfileResult maps, depth arrays, and .lann tables
-            // before parsing `--gtf` into OrfAnnotator.
-            drop_profile_parallel(profile);
+
+            let mut metrics = ProfileQcMetrics::from_profile(&profile);
+            // 1. Solve deferred VBEM first so `ec_shards` and `ecs` are freed early before
+            //    assembling the remaining sharded maps.
+            {
+                let t_vbem = Instant::now();
+                profile.vbem = pending_vbem.solve_vbem(&idx);
+                metrics.elapsed_secs += t_vbem.elapsed().as_secs_f64();
+            }
+            pending_vbem.take_deferred_maps(&mut profile);
+
+            // 2. Stage raw variant and fusion candidates concurrently so `OrfAnnotator::from_gtf_for_loci`
+            //    can overlap with all independent non-ORF post-pass stages, file writers, and cleanup.
+            let (staged_fusions, staged_variants) = rayon::join(
+                || extract_fusion_candidates(&idx, &profile.fusions, &FusionConfig::default()),
+                || {
+                    extract_variant_candidates(
+                        &idx,
+                        &profile,
+                        ann_opt.as_ref(),
+                        binding_opt.as_ref(),
+                        normal_opt.as_ref(),
+                        pon_opt.as_ref(),
+                        &var_cfg,
+                    )
+                },
+            );
+            profile.fusions = Default::default();
+            profile.indel_obs = Default::default();
+            profile.clip_clusters = Default::default();
             drop(normal_opt);
             drop(pon_opt);
-            drop(cnv_base_opt);
-            drop(binding_opt);
-            drop(ann_opt);
 
-            let orf_opt = if let Some(ref gp) = gtf {
-                Some(OrfAnnotator::from_gtf_for_loci(
-                    gp,
-                    &idx,
-                    &staged.staged_variants,
-                    &staged.staged_fusions,
-                )?)
+            let (tail, orf_opt) = if let Some(ref gp) = gtf {
+                if rayon::current_num_threads() > 1 {
+                    let split_tail = rayon::current_num_threads() >= 3;
+                    let mut tail_slot: Option<Result<NonOrfTailSummary>> = None;
+                    let mut orf_slot: Option<Result<OrfAnnotator>> = None;
+                    rayon::in_place_scope(|s| {
+                        let tail_out = &mut tail_slot;
+                        let idx_ref = &idx;
+                        let out_ref = &out;
+                        let var_cfg_ref = &var_cfg;
+                        s.spawn(move |_| {
+                            let res = run_non_orf_tail_outputs(
+                                out_ref,
+                                idx_ref,
+                                ann_opt.as_ref(),
+                                binding_opt.as_ref(),
+                                cnv_base_opt.as_ref(),
+                                &profile,
+                                Some(&pending_vbem),
+                                var_cfg_ref,
+                                split_tail,
+                            );
+                            drop_profile_parallel(profile);
+                            drop(pending_vbem);
+                            drop(cnv_base_opt);
+                            drop(binding_opt);
+                            drop(ann_opt);
+                            *tail_out = Some(res);
+                        });
+                        // Calling thread remains outside the Rayon pool (`current_thread_index().is_none()`),
+                        // enabling pipelined `.gtf.gz` decompression + parallel slab parsing while Rayon
+                        // workers concurrently finish the non-ORF tail and release `ProfileResult`.
+                        orf_slot = Some(OrfAnnotator::from_gtf_for_loci(
+                            gp,
+                            &idx,
+                            &staged_variants,
+                            &staged_fusions,
+                        ));
+                    });
+                    let tail = tail_slot.expect("non-orf post-pass task ran")?;
+                    let orf = orf_slot.expect("orf load ran")?;
+                    (tail, Some(orf))
+                } else {
+                    let res = run_non_orf_tail_outputs(
+                        &out,
+                        &idx,
+                        ann_opt.as_ref(),
+                        binding_opt.as_ref(),
+                        cnv_base_opt.as_ref(),
+                        &profile,
+                        Some(&pending_vbem),
+                        &var_cfg,
+                        false,
+                    );
+                    drop_profile_parallel(profile);
+                    drop(pending_vbem);
+                    drop(cnv_base_opt);
+                    drop(binding_opt);
+                    drop(ann_opt);
+                    let tail = res?;
+                    let orf = OrfAnnotator::from_gtf_for_loci(
+                        gp,
+                        &idx,
+                        &staged_variants,
+                        &staged_fusions,
+                    )?;
+                    (tail, Some(orf))
+                }
             } else {
-                None
+                let split_tail = rayon::current_num_threads() > 1;
+                let res = run_non_orf_tail_outputs(
+                    &out,
+                    &idx,
+                    ann_opt.as_ref(),
+                    binding_opt.as_ref(),
+                    cnv_base_opt.as_ref(),
+                    &profile,
+                    Some(&pending_vbem),
+                    &var_cfg,
+                    split_tail,
+                );
+                drop_profile_parallel(profile);
+                drop(pending_vbem);
+                drop(cnv_base_opt);
+                drop(binding_opt);
+                drop(ann_opt);
+                (res?, None)
             };
+
+            let staged = assemble_staged_outputs(metrics, staged_variants, staged_fusions, tail);
             let (_, summary) = finish_orf_profile_outputs(
                 &out,
                 sample_name.as_deref(),

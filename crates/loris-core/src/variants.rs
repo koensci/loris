@@ -347,10 +347,8 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
 ) -> StagedVariantCandidates {
     let chroms = idx.chroms();
     let is_unstranded = profile.resolved_strand_mode == StrandMode::Unstranded;
-    let (clustered_35bp, adar_150bp) = find_clustered_and_editing_keys(idx, profile);
-    let mut candidates: Vec<RawVariantCandidate> = Vec::new();
 
-    // Helper closure to build a raw candidate with .lann & normal/PoN lookups
+    // Helper closure to build a raw candidate with .lann & normal/PoN lookups (shared across Rayon tasks)
     let stage_candidate = |chrom_id: u32,
                            pos: u32,
                            ref_seq: String,
@@ -465,175 +463,207 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
         }
     };
 
-    // 1. Call SNVs from sparse canonical genomic allele_obs
-    profile.allele_obs.for_each_summary(cfg.min_alt, |key, obs| {
-        let (cid, pos) = unpack_genomic_key(key);
-        let best_cnt = obs.best_cnt;
-        let dp = profile.depths.genomic_depth(idx, cid, pos).max(best_cnt);
-        if dp < cfg.min_dp {
-            return;
-        }
-        let alt_char = decode_base_2bit(obs.best_b) as char;
-        let ref_char = obs.ref_base as char;
-        let mean_bq = (obs.best_bq_sum as f64) / (best_cnt as f64);
-        let mean_ed = (obs.best_end_dist_sum as f64) / (best_cnt as f64);
+    let depths = &profile.depths;
+    let indel_obs = &profile.indel_obs;
+    let clip_clusters = &profile.clip_clusters;
+    let stage_ref = &stage_candidate;
 
-        candidates.push(stage_candidate(
-            cid,
-            pos,
-            ref_char.to_string(),
-            alt_char.to_string(),
-            false,
-            dp,
-            best_cnt,
-            obs.best_fwd,
-            obs.best_rev,
-            mean_bq,
-            mean_ed,
-            obs.best_uniq_starts,
-            1,
-            obs.overlapping_gene_obs > 0,
-            clustered_35bp.contains(&key),
-            adar_150bp.contains(&key),
-            None,
-            false,
-        ));
-    });
+    let mut snv_cands: Vec<RawVariantCandidate> = Vec::new();
+    let mut indel_cands: Vec<RawVariantCandidate> = Vec::new();
+    let mut itd_cands: Vec<RawVariantCandidate> = Vec::new();
+    let mut sf_muts: Vec<crate::rescue::SpliceFlankMutCall> = Vec::new();
 
-    // 2. Call Indels from canonical left-normalized indel_obs
-    for (ikey, obs) in &profile.indel_obs {
-        if obs.alt_cnt < cfg.min_alt {
-            continue;
-        }
-        // Estimate spanning depth from ±8 bp flanking bases (so large deletions don't artificially deflate DP)
-        let left_dp = profile
-            .depths
-            .genomic_depth(idx, ikey.chrom_id, ikey.pos.saturating_sub(8).max(1));
-        let right_dp = profile.depths.genomic_depth(
-            idx,
-            ikey.chrom_id,
-            ikey.pos.saturating_add(ikey.ref_seq.len() as u32 + 8),
-        );
-        let anchor_dp = profile.depths.genomic_depth(idx, ikey.chrom_id, ikey.pos);
-        let flank_dp = left_dp.max(right_dp).max(anchor_dp);
-        // Include rescued indel reads in denominator when flank_dp < obs.alt_cnt (e.g., homozygous large deletion!)
-        let dp = flank_dp.max(obs.alt_cnt);
-        if dp < cfg.min_dp {
-            continue;
-        }
-        let mean_bq = (obs.alt_bq_sum as f64) / (obs.alt_cnt as f64);
-        let mean_ed = (obs.alt_end_dist_sum as f64) / (obs.alt_cnt as f64);
-        let uniq_starts = obs.alt_starts.count();
-
-        candidates.push(stage_candidate(
-            ikey.chrom_id,
-            ikey.pos,
-            ikey.ref_seq.as_str().to_owned(),
-            ikey.alt_seq.as_str().to_owned(),
-            true,
-            dp,
-            obs.alt_cnt,
-            obs.alt_fwd,
-            obs.alt_rev,
-            mean_bq,
-            mean_ed,
-            uniq_starts,
-            obs.homopolymer_len,
-            obs.overlapping_gene_obs > 0,
-            false,
-            false,
-            None,
-            false,
-        ));
-    }
-
-    // 2b. Long ITD / tandem duplication rescue (`24–180 bp`, e.g., `FLT3-ITD`) from soft-clip clusters
-    let long_itds = detect_long_itds_from_clips(idx, &profile.clip_clusters, 4, 3);
-    for itd in long_itds {
-        if profile.indel_obs.contains_key(&itd.key) {
-            continue;
-        }
-        let anchor_dp = profile
-            .depths
-            .genomic_depth(idx, itd.key.chrom_id, itd.key.pos);
-        let dp = anchor_dp.max(itd.alt_count);
-        if dp < cfg.min_dp {
-            continue;
-        }
-        candidates.push(stage_candidate(
-            itd.key.chrom_id,
-            itd.key.pos,
-            itd.key.ref_seq.as_str().to_owned(),
-            itd.key.alt_seq.as_str().to_owned(),
-            true,
-            dp,
-            itd.alt_count,
-            itd.alt_fwd,
-            itd.alt_rev,
-            itd.mean_bq,
-            itd.consensus_len as f64,
-            itd.unique_starts,
-            1,
-            false,
-            false,
-            false,
-            None,
-            false,
-        ));
-    }
-
-    // 2c. Canonical `±20 bp` intronic splice-flank (`GT/AG`) mutations from `.lann` `SpliceFlanks`
-    if let (Some(a), Some(b)) = (ann, binding) {
-        if !a.splice_flanks().is_empty() && !profile.clip_clusters.is_empty() {
-            let flank_sites = bind_lann_splice_flanks(idx, a, b);
-            let sf_muts = call_splice_flank_mutations(
-                &profile.clip_clusters,
-                &flank_sites,
-                cfg.min_alt,
-                cfg.min_unique_starts,
-            );
-            let mut seen_sf: FxHashSet<(u32, u32, u8)> = FxHashSet::default();
-            for sf in sf_muts {
-                let gkey = pack_genomic_key(sf.chrom_id, sf.pos);
-                if profile.allele_obs.contains_genomic_key(gkey)
-                    || !seen_sf.insert((sf.chrom_id, sf.pos, sf.alt_base))
-                {
+    // Run independent candidate-extraction phases concurrently: SNV clustering+extraction stays on
+    // the calling thread (so `A: AlleleObsStore` needs no `Sync` bound), while indels, long ITDs,
+    // and intronic splice-flank calling run on Rayon workers using unconditionally `Sync` fields.
+    rayon::in_place_scope(|s| {
+        // 2. Call Indels from canonical left-normalized indel_obs
+        s.spawn(|_| {
+            let mut local = Vec::new();
+            for (ikey, obs) in indel_obs {
+                if obs.alt_cnt < cfg.min_alt {
                     continue;
                 }
-                // Denominator: true intronic coverage at this splice-flank position (`total_flank_clips`),
-                // NOT mature spliced exon depth (spliced reads skip over the intron and do not cover `sf.pos`).
-                // Relax `min_dp` down to 5 ONLY at canonical `±1–2 bp` GT/AG sites (keeping full `cfg.min_dp`
-                // across `±3–20 bp` intronic polypyrimidine tracts to prevent low-depth noise).
-                let dp = sf.total_flank_clips;
-                let min_flank_dp = if sf.is_canonical_gt_ag {
-                    cfg.min_dp.min(5).max(cfg.min_alt)
-                } else {
-                    cfg.min_dp
-                };
-                if dp < min_flank_dp {
+                // Estimate spanning depth from ±8 bp flanking bases (so large deletions don't artificially deflate DP)
+                let left_dp = depths.genomic_depth(idx, ikey.chrom_id, ikey.pos.saturating_sub(8).max(1));
+                let right_dp = depths.genomic_depth(
+                    idx,
+                    ikey.chrom_id,
+                    ikey.pos.saturating_add(ikey.ref_seq.len() as u32 + 8),
+                );
+                let anchor_dp = depths.genomic_depth(idx, ikey.chrom_id, ikey.pos);
+                let flank_dp = left_dp.max(right_dp).max(anchor_dp);
+                // Include rescued indel reads in denominator when flank_dp < obs.alt_cnt (e.g., homozygous large deletion!)
+                let dp = flank_dp.max(obs.alt_cnt);
+                if dp < cfg.min_dp {
                     continue;
                 }
-                candidates.push(stage_candidate(
-                    sf.chrom_id,
-                    sf.pos,
-                    (sf.ref_base as char).to_string(),
-                    (sf.alt_base as char).to_string(),
-                    false,
+                let mean_bq = (obs.alt_bq_sum as f64) / (obs.alt_cnt as f64);
+                let mean_ed = (obs.alt_end_dist_sum as f64) / (obs.alt_cnt as f64);
+                let uniq_starts = obs.alt_starts.count();
+
+                local.push(stage_ref(
+                    ikey.chrom_id,
+                    ikey.pos,
+                    ikey.ref_seq.as_str().to_owned(),
+                    ikey.alt_seq.as_str().to_owned(),
+                    true,
                     dp,
-                    sf.alt_count,
-                    sf.alt_fwd,
-                    sf.alt_rev,
-                    sf.mean_bq,
-                    15.0,
-                    sf.unique_starts,
+                    obs.alt_cnt,
+                    obs.alt_fwd,
+                    obs.alt_rev,
+                    mean_bq,
+                    mean_ed,
+                    uniq_starts,
+                    obs.homopolymer_len,
+                    obs.overlapping_gene_obs > 0,
+                    false,
+                    false,
+                    None,
+                    false,
+                ));
+            }
+            indel_cands = local;
+        });
+
+        // 2b. Long ITD / tandem duplication rescue (`24–180 bp`, e.g., `FLT3-ITD`) from soft-clip clusters
+        s.spawn(|_| {
+            let long_itds = detect_long_itds_from_clips(idx, clip_clusters, 4, 3);
+            let mut local = Vec::new();
+            for itd in long_itds {
+                if indel_obs.contains_key(&itd.key) {
+                    continue;
+                }
+                let anchor_dp = depths.genomic_depth(idx, itd.key.chrom_id, itd.key.pos);
+                let dp = anchor_dp.max(itd.alt_count);
+                if dp < cfg.min_dp {
+                    continue;
+                }
+                local.push(stage_ref(
+                    itd.key.chrom_id,
+                    itd.key.pos,
+                    itd.key.ref_seq.as_str().to_owned(),
+                    itd.key.alt_seq.as_str().to_owned(),
+                    true,
+                    dp,
+                    itd.alt_count,
+                    itd.alt_fwd,
+                    itd.alt_rev,
+                    itd.mean_bq,
+                    itd.consensus_len as f64,
+                    itd.unique_starts,
                     1,
                     false,
                     false,
                     false,
-                    Some(sf.gene_id),
-                    sf.is_canonical_gt_ag,
+                    None,
+                    false,
                 ));
             }
+            itd_cands = local;
+        });
+
+        // 2c. Canonical `±20 bp` intronic splice-flank (`GT/AG`) mutations from `.lann` `SpliceFlanks`
+        s.spawn(|_| {
+            if let (Some(a), Some(b)) = (ann, binding) {
+                if !a.splice_flanks().is_empty() && !clip_clusters.is_empty() {
+                    let flank_sites = bind_lann_splice_flanks(idx, a, b);
+                    sf_muts = call_splice_flank_mutations(
+                        clip_clusters,
+                        &flank_sites,
+                        cfg.min_alt,
+                        cfg.min_unique_starts,
+                    );
+                }
+            }
+        });
+
+        // 1. Call SNVs from sparse canonical genomic allele_obs (runs on calling thread)
+        let (clustered_35bp, adar_150bp) = find_clustered_and_editing_keys(idx, profile);
+        profile.allele_obs.for_each_summary(cfg.min_alt, |key, obs| {
+            let (cid, pos) = unpack_genomic_key(key);
+            let best_cnt = obs.best_cnt;
+            let dp = depths.genomic_depth(idx, cid, pos).max(best_cnt);
+            if dp < cfg.min_dp {
+                return;
+            }
+            let alt_char = decode_base_2bit(obs.best_b) as char;
+            let ref_char = obs.ref_base as char;
+            let mean_bq = (obs.best_bq_sum as f64) / (best_cnt as f64);
+            let mean_ed = (obs.best_end_dist_sum as f64) / (best_cnt as f64);
+
+            snv_cands.push(stage_ref(
+                cid,
+                pos,
+                ref_char.to_string(),
+                alt_char.to_string(),
+                false,
+                dp,
+                best_cnt,
+                obs.best_fwd,
+                obs.best_rev,
+                mean_bq,
+                mean_ed,
+                obs.best_uniq_starts,
+                1,
+                obs.overlapping_gene_obs > 0,
+                clustered_35bp.contains(&key),
+                adar_150bp.contains(&key),
+                None,
+                false,
+            ));
+        });
+    });
+
+    let mut candidates = Vec::with_capacity(
+        snv_cands.len() + indel_cands.len() + itd_cands.len() + sf_muts.len(),
+    );
+    candidates.append(&mut snv_cands);
+    candidates.append(&mut indel_cands);
+    candidates.append(&mut itd_cands);
+
+    if !sf_muts.is_empty() {
+        let mut seen_sf: FxHashSet<(u32, u32, u8)> = FxHashSet::default();
+        for sf in sf_muts {
+            let gkey = pack_genomic_key(sf.chrom_id, sf.pos);
+            if profile.allele_obs.contains_genomic_key(gkey)
+                || !seen_sf.insert((sf.chrom_id, sf.pos, sf.alt_base))
+            {
+                continue;
+            }
+            // Denominator: true intronic coverage at this splice-flank position (`total_flank_clips`),
+            // NOT mature spliced exon depth (spliced reads skip over the intron and do not cover `sf.pos`).
+            // Relax `min_dp` down to 5 ONLY at canonical `±1–2 bp` GT/AG sites (keeping full `cfg.min_dp`
+            // across `±3–20 bp` intronic polypyrimidine tracts to prevent low-depth noise).
+            let dp = sf.total_flank_clips;
+            let min_flank_dp = if sf.is_canonical_gt_ag {
+                cfg.min_dp.min(5).max(cfg.min_alt)
+            } else {
+                cfg.min_dp
+            };
+            if dp < min_flank_dp {
+                continue;
+            }
+            candidates.push(stage_candidate(
+                sf.chrom_id,
+                sf.pos,
+                (sf.ref_base as char).to_string(),
+                (sf.alt_base as char).to_string(),
+                false,
+                dp,
+                sf.alt_count,
+                sf.alt_fwd,
+                sf.alt_rev,
+                sf.mean_bq,
+                15.0,
+                sf.unique_starts,
+                1,
+                false,
+                false,
+                false,
+                Some(sf.gene_id),
+                sf.is_canonical_gt_ag,
+            ));
         }
     }
 
