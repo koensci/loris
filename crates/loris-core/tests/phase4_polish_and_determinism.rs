@@ -2443,3 +2443,221 @@ chr1\tsim\texon\t2201\t2900\t.\t+\t.\tgene_id \"GH\"; transcript_id \"TH\"; gene
         );
     }
 }
+
+#[test]
+fn phase4_builtin_vector_cassette_screen_and_rpm_floor() {
+    use loris_core::lann::MicrobialCategory;
+    use loris_core::microbial::{
+        builtin_vector_indexed_kmers, summarize_microbial_with_optional_ann, MicrobialAccum,
+        MicrobialScreenIndex, BUILTIN_VECTOR_CASSETTES,
+    };
+    use loris_core::pileup::run_single_pass_profile_with_screen;
+    use loris_core::vector_cassettes::GRCH38_COLLIDING_VECTOR_K21;
+
+    // 1. All 17 built-in engineering / selection / PerturbAtlas cassettes must have non-zero
+    //    GRCh38-subtracted, uniquely-attributable canonical 21-mers.
+    assert_eq!(BUILTIN_VECTOR_CASSETTES.len(), 17);
+    let idx_counts = builtin_vector_indexed_kmers();
+    assert_eq!(idx_counts.len(), 17);
+    for ((name, _, seq), &kcnt) in BUILTIN_VECTOR_CASSETTES.iter().zip(idx_counts.iter()) {
+        assert!(
+            kcnt >= 35,
+            "cassette {name} ({} bp) has unexpectedly few indexed 21-mers: {kcnt}",
+            seq.len()
+        );
+    }
+
+    // `MicrobialScreenIndex::empty()` must remain a true no-op; `from_ann(None)` enables vectors.
+    assert!(MicrobialScreenIndex::empty().is_empty());
+    let screen = MicrobialScreenIndex::from_ann(None);
+    assert!(!screen.is_empty());
+
+    let cassette_seq = |target: &str| -> &'static [u8] {
+        BUILTIN_VECTOR_CASSETTES
+            .iter()
+            .find(|&&(n, _, _)| n == target)
+            .unwrap_or_else(|| panic!("missing cassette {target}"))
+            .2
+    };
+
+    // 2. Overlapping identical R1/R2 21-mer must deduplicate (1 distinct 21-mer != >=2 hits).
+    //    Guarantee the flanking bases mismatch `puro[99]` and `puro[121]` so exactly ONE 21-mer matches.
+    let mut rng = Rng64::new(2026_1216);
+    let mut acc_dup = MicrobialAccum::default();
+    let puro = cassette_seq("PuroR_pac");
+    let mismatch_base = |b: u8| match b {
+        b'A' => b'C',
+        b'C' => b'G',
+        b'G' => b'T',
+        _ => b'A',
+    };
+    let mut flank_l = rng.random_dna(30);
+    flank_l[29] = mismatch_base(puro[99]);
+    let mut flank_r = rng.random_dna(30);
+    flank_r[0] = mismatch_base(puro[121]);
+    let mut single_k21_read = flank_l;
+    single_k21_read.extend_from_slice(&puro[100..121]);
+    single_k21_read.extend_from_slice(&flank_r);
+    let single_k21_rc = revcomp(&single_k21_read);
+    screen.classify_pair(&single_k21_read, &single_k21_rc, &mut acc_dup);
+    let rep_dup = summarize_microbial_with_optional_ann(None, &acc_dup, 1_000);
+    assert!(
+        rep_dup.all_detected.is_empty(),
+        "overlapping single 21-mer on R1+R2 must not trigger >=2 distinct hits: {rep_dup:?}"
+    );
+
+    // 3. GRCh38-colliding 21-mers must be strictly excluded from BuiltinVectorIndex.
+    assert!(!GRCH38_COLLIDING_VECTOR_K21.is_empty());
+    let decode_k21 = |k: u64| -> Vec<u8> {
+        let mut s = vec![0u8; 21];
+        for (i, slot) in s.iter_mut().enumerate() {
+            let b = ((k >> (2 * (20 - i))) & 3) as usize;
+            *slot = b"ACGT"[b];
+        }
+        s
+    };
+    let mut grch_read = Vec::new();
+    for &k in GRCH38_COLLIDING_VECTOR_K21.iter().take(4) {
+        grch_read.extend_from_slice(&decode_k21(k));
+        grch_read.extend_from_slice(b"NNNNN");
+    }
+    let mut acc_grch = MicrobialAccum::default();
+    screen.classify_single(&grch_read, &mut acc_grch);
+    let rep_grch = summarize_microbial_with_optional_ann(None, &acc_grch, 1_000);
+    assert!(
+        rep_grch.all_detected.is_empty(),
+        "GRCh38-colliding 21-mers must be excluded: {rep_grch:?}"
+    );
+
+    // 4. Codon-disambiguated paralog pairs (`SpCas9_core` vs `dCas9_Gilbert`, `Cre_P1` vs `iCre`)
+    //    must not cross-talk, and short tags (`3xHA_tag`, `3xFLAG_tag`) must be detected in SE mode.
+    for target in [
+        "SpCas9_core",
+        "dCas9_Gilbert",
+        "Cre_P1",
+        "iCre",
+        "Firefly_Luc2",
+        "rtTA3",
+        "mTagBFP2",
+        "mAID_IAA17",
+        "3xHA_tag",
+        "3xFLAG_tag",
+    ] {
+        let seq = cassette_seq(target);
+        let mut acc = MicrobialAccum::default();
+        let n_reads = 15usize;
+        let read_len = seq.len().min(60);
+        let max_off = seq.len().saturating_sub(read_len);
+        for i in 0..n_reads {
+            let off = if max_off == 0 { 0 } else { (i * 19) % (max_off + 1) };
+            let read = if i % 2 == 0 {
+                seq[off..off + read_len].to_vec()
+            } else {
+                revcomp(&seq[off..off + read_len])
+            };
+            screen.classify_single(&read, &mut acc);
+        }
+        let rep = summarize_microbial_with_optional_ann(None, &acc, 100_000);
+        assert_eq!(
+            rep.vector_hits.len(),
+            1,
+            "expected exclusive detection of {target}, got {:?}",
+            rep.vector_hits
+        );
+        assert_eq!(rep.vector_hits[0].name, target);
+        assert_eq!(rep.vector_hits[0].category, MicrobialCategory::VectorCassette);
+        assert_eq!(rep.vector_hits[0].status, "Detected");
+        assert!(
+            rep.vector_hits_summary.starts_with(&format!("{target}:")),
+            "unexpected summary for {target}: {}",
+            rep.vector_hits_summary
+        );
+
+        // 5. Verify NovaSeq index-hopping RPM floor (< 1.0 RPM -> Trace, NOT Detected).
+        //    15 reads / 50,000,000 total reads = 0.30 RPM < 1.0 RPM.
+        let rep_deep = summarize_microbial_with_optional_ann(None, &acc, 50_000_000);
+        assert_eq!(
+            rep_deep.vector_hits_summary, "None",
+            "0.30 RPM for {target} must be downgraded to Trace by 1.0 RPM floor: {rep_deep:?}"
+        );
+        let trace_row = rep_deep
+            .all_detected
+            .iter()
+            .find(|r| r.name == target)
+            .expect("Trace row should still be emitted in all_detected");
+        assert_eq!(trace_row.status, "Trace");
+    }
+
+    // 6. Full single-pass profile end-to-end test (no `.lann` required!) + thread determinism.
+    let dir = tempdir().unwrap();
+    let human_chr = rng.random_dna(4000);
+    let fa_str = format!(">chr1\n{}\n", std::str::from_utf8(&human_chr).unwrap());
+    let gtf_str = "chr1\tsim\texon\t501\t2500\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"ACTB\";\n";
+    let (idx, _gtf_p) = build_lidx(dir.path(), &fa_str, gtf_str);
+    let decoy_mask = DecoyNodeMask::build(&idx);
+
+    let mut r1s: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut r2s: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let q100 = vec![b'I'; 100];
+    for i in 0..400usize {
+        let s = 500 + (i * 13) % 1700;
+        r1s.push((human_chr[s..s + 100].to_vec(), q100.clone()));
+        r2s.push((revcomp(&human_chr[s + 120..s + 220]), q100.clone()));
+    }
+    // Spike 25 PE pairs each from PuroR_pac, dCas9_Gilbert, mAID_IAA17, and 12 from 3xFLAG_tag
+    for &(name, count) in &[
+        ("PuroR_pac", 25usize),
+        ("dCas9_Gilbert", 25usize),
+        ("mAID_IAA17", 25usize),
+        ("3xFLAG_tag", 12usize),
+    ] {
+        let seq = cassette_seq(name);
+        let rlen = seq.len().min(66);
+        let max_s = seq.len().saturating_sub(rlen);
+        for i in 0..count {
+            let s1 = if max_s == 0 { 0 } else { (i * 23) % (max_s + 1) };
+            let s2 = if max_s == 0 {
+                0
+            } else {
+                (s1 + 17) % (max_s + 1)
+            };
+            let q = vec![b'I'; rlen];
+            r1s.push((seq[s1..s1 + rlen].to_vec(), q.clone()));
+            r2s.push((revcomp(&seq[s2..s2 + rlen]), q));
+        }
+    }
+
+    let p1 = dir.path().join("vec_R1.fq");
+    let p2 = dir.path().join("vec_R2.fq");
+    write_fastq(&p1, &r1s, "v").unwrap();
+    write_fastq(&p2, &r2s, "v").unwrap();
+
+    let mut pcfg = ProfileConfig {
+        r1: p1,
+        r2: Some(p2),
+        ..ProfileConfig::default()
+    };
+    pcfg.align.strand_mode = StrandMode::ForwardFR;
+    let prof = run_single_pass_profile_with_screen(
+        &idx,
+        &decoy_mask,
+        &TrackedSiteIndex::empty(),
+        Some(&screen),
+        &pcfg,
+    )
+    .unwrap();
+    let rep = summarize_microbial_with_optional_ann(None, &prof.microbial, prof.total_reads);
+    let det_names: Vec<&str> = rep.vector_hits.iter().map(|r| r.name.as_str()).collect();
+    for expected in ["PuroR_pac", "dCas9_Gilbert", "mAID_IAA17", "3xFLAG_tag"] {
+        assert!(
+            det_names.contains(&expected),
+            "expected {expected} in detected vectors, got {det_names:?} (summary={})",
+            rep.vector_hits_summary
+        );
+    }
+    assert_eq!(
+        det_names.len(),
+        4,
+        "unexpected extra vector detections: {det_names:?}"
+    );
+}

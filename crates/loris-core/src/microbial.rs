@@ -21,11 +21,14 @@ use crate::lann::format::{
     MmapAnn, TAXON_SHARED_BACTERIA, TAXON_SHARED_CROSS_SPECIES, TAXON_SHARED_MYCOPLASMA,
     TAXON_SHARED_VIRUS,
 };
-use rustc_hash::FxHashSet;
+pub use crate::vector_cassettes::BUILTIN_VECTOR_CASSETTES;
+use crate::vector_cassettes::GRCH38_COLLIDING_VECTOR_K21;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Default canonical k-mer length for microbial/cross-species screening (`25 <= 25`, 50 bits).
 pub const DEFAULT_MICROBIAL_K: u8 = 25;
@@ -202,7 +205,85 @@ pub fn taxon_code_category(
     }
 }
 
-/// Fast runtime index over `.lann`'s zero-copy `MicrobialKmers` slice:
+/// 64 KiB (`8,192 x u64` = `524,288` bits) L1/L2-cache-resident 5-probe blocked Bloom filter
+/// over the ~18,600 GRCh38-subtracted, disambiguated canonical 21-mers of [`BUILTIN_VECTOR_CASSETTES`]
+/// (~28 bits/k-mer, FPR < 1.5e-6).
+const VECTOR_BLOOM_WORDS: usize = 8_192;
+const VECTOR_BLOOM_WORD_MASK: usize = VECTOR_BLOOM_WORDS - 1;
+const VECTOR_AMBIGUOUS_SENTINEL: u16 = u16::MAX;
+
+/// Shared process-wide index over [`BUILTIN_VECTOR_CASSETTES`], built once via `OnceLock`.
+struct BuiltinVectorIndex {
+    bloom: Vec<u64>,
+    k21_to_cassette: FxHashMap<u64, u16>,
+    indexed_kmers: Vec<u32>,
+}
+
+fn builtin_vector_index() -> &'static BuiltinVectorIndex {
+    static IDX: OnceLock<BuiltinVectorIndex> = OnceLock::new();
+    IDX.get_or_init(|| {
+        const K: usize = 21;
+        const K_MASK: u64 = (1u64 << (2 * K)) - 1;
+        const RC_SHIFT: u32 = 2 * (K as u32 - 1);
+
+        let mut map: FxHashMap<u64, u16> = FxHashMap::default();
+        map.reserve(20_000);
+        for (vi, &(_, _, seq)) in BUILTIN_VECTOR_CASSETTES.iter().enumerate() {
+            let mut fwd = 0u64;
+            let mut rc = 0u64;
+            let mut valid = 0usize;
+            for &b in seq {
+                let code = BASE_2BIT_LUT[b as usize];
+                if code >= 4 {
+                    fwd = 0;
+                    rc = 0;
+                    valid = 0;
+                    continue;
+                }
+                let c = code as u64;
+                fwd = ((fwd << 2) | c) & K_MASK;
+                rc = (rc >> 2) | ((c ^ 3) << RC_SHIFT);
+                valid += 1;
+                if valid >= K {
+                    let canon = fwd.min(rc);
+                    if GRCH38_COLLIDING_VECTOR_K21.binary_search(&canon).is_ok() {
+                        continue;
+                    }
+                    map.entry(canon)
+                        .and_modify(|existing| {
+                            if *existing != vi as u16 {
+                                *existing = VECTOR_AMBIGUOUS_SENTINEL;
+                            }
+                        })
+                        .or_insert(vi as u16);
+                }
+            }
+        }
+        map.retain(|_, v| *v != VECTOR_AMBIGUOUS_SENTINEL);
+
+        let mut bloom = vec![0u64; VECTOR_BLOOM_WORDS];
+        let mut indexed_kmers = vec![0u32; BUILTIN_VECTOR_CASSETTES.len()];
+        for (&canon, &vi) in &map {
+            let x = mix64(canon);
+            bloom[(x as usize) & VECTOR_BLOOM_WORD_MASK] |= bloom_probe_mask(x);
+            indexed_kmers[vi as usize] += 1;
+        }
+        BuiltinVectorIndex {
+            bloom,
+            k21_to_cassette: map,
+            indexed_kmers,
+        }
+    })
+}
+
+/// Exact per-cassette count of GRCh38-subtracted, uniquely-attributable canonical 21-mers
+/// in [`BUILTIN_VECTOR_CASSETTES`].
+pub fn builtin_vector_indexed_kmers() -> &'static [u32] {
+    &builtin_vector_index().indexed_kmers
+}
+
+/// Fast runtime index over `.lann`'s zero-copy `MicrobialKmers` slice plus the built-in
+/// L1/L2-resident 21-mer engineering/selection/PerturbAtlas cassette screen:
 /// L2-cache-resident single-word 5-probe blocked Bloom filter + 16-bit prefix bucket table for ~4-step exact lookup.
 pub struct MicrobialScreenIndex<'a> {
     k: usize,
@@ -214,10 +295,11 @@ pub struct MicrobialScreenIndex<'a> {
     bloom: Vec<u64>,
     bloom_word_mask: u64,
     bucket_offsets: Vec<u32>,
+    vector_index: Option<&'static BuiltinVectorIndex>,
 }
 
 impl<'a> MicrobialScreenIndex<'a> {
-    /// Empty (no-op) screen index when no `.lann` or no microbial panel is loaded.
+    /// Empty (no-op) screen index when no screening is desired.
     pub fn empty() -> Self {
         Self {
             k: DEFAULT_MICROBIAL_K as usize,
@@ -229,18 +311,27 @@ impl<'a> MicrobialScreenIndex<'a> {
             bloom: Vec::new(),
             bloom_word_mask: 0,
             bucket_offsets: Vec::new(),
+            vector_index: None,
         }
     }
 
-    /// Build the lightweight Bloom filter & 16-bit prefix directory from an open `MmapAnn`.
+    /// Build the lightweight Bloom filter & 16-bit prefix directory from an open `MmapAnn`,
+    /// always enabling the built-in GRCh38-subtracted 21-mer engineering/selection cassette screen.
     pub fn from_ann(ann: Option<&'a MmapAnn>) -> Self {
+        let vector_index = Some(builtin_vector_index());
         let Some(ann) = ann else {
-            return Self::empty();
+            return Self {
+                vector_index,
+                ..Self::empty()
+            };
         };
         let kmers = ann.microbial_kmers();
         let taxa = ann.microbial_taxa();
         if kmers.is_empty() || taxa.is_empty() {
-            return Self::empty();
+            return Self {
+                vector_index,
+                ..Self::empty()
+            };
         }
         let k = ann.microbial_k().clamp(15, 25);
         let stride_shift = ann.microbial_stride_shift().min(12);
@@ -287,12 +378,13 @@ impl<'a> MicrobialScreenIndex<'a> {
             bloom,
             bloom_word_mask,
             bucket_offsets,
+            vector_index,
         }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.kmers.is_empty()
+        self.kmers.is_empty() && self.vector_index.is_none()
     }
 
     #[inline]
@@ -587,9 +679,177 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
     }
 
-    /// Screen an unmapped paired-end fragment `(s1, s2)` against the microbial/viral/cross-species panel.
+    #[inline]
+    fn collect_vector_k21_hits(
+        vidx: &BuiltinVectorIndex,
+        seq: &[u8],
+        hits: &mut SmallVec<[(u16, u64); 16]>,
+    ) {
+        let len = seq.len();
+        if len < 21 {
+            return;
+        }
+        const K21_MASK: u64 = (1u64 << 42) - 1;
+        let bloom = &vidx.bloom;
+        let mut fwd = 0u64;
+        let mut rc = 0u64;
+        let mut valid = 0usize;
+        let mut i = 0usize;
+
+        while i < len {
+            if valid == 0 && i + 20 <= len {
+                let mut f = 0u64;
+                let mut r = 0u64;
+                let mut bad = 0u8;
+                let mut j = i;
+                let end = i + 20;
+                while j < end {
+                    let c0 = BASE_2BIT_LUT[seq[j] as usize];
+                    let c1 = BASE_2BIT_LUT[seq[j + 1] as usize];
+                    let c2 = BASE_2BIT_LUT[seq[j + 2] as usize];
+                    let c3 = BASE_2BIT_LUT[seq[j + 3] as usize];
+                    bad |= c0 | c1 | c2 | c3;
+                    let u0 = (c0 & 3) as u64;
+                    let u1 = (c1 & 3) as u64;
+                    let u2 = (c2 & 3) as u64;
+                    let u3 = (c3 & 3) as u64;
+                    f = (f << 8) | (u0 << 6) | (u1 << 4) | (u2 << 2) | u3;
+                    r = (r >> 8)
+                        | ((u0 ^ 3) << 34)
+                        | ((u1 ^ 3) << 36)
+                        | ((u2 ^ 3) << 38)
+                        | ((u3 ^ 3) << 40);
+                    j += 4;
+                }
+                if bad < 4 {
+                    fwd = f;
+                    rc = r;
+                    valid = 20;
+                    i = end;
+                }
+            }
+            while valid < 20 && i < len {
+                let code = BASE_2BIT_LUT[seq[i] as usize];
+                i += 1;
+                if code >= 4 {
+                    fwd = 0;
+                    rc = 0;
+                    valid = 0;
+                } else {
+                    let c = code as u64;
+                    fwd = ((fwd << 2) | c) & K21_MASK;
+                    rc = (rc >> 2) | ((c ^ 3) << 40);
+                    valid += 1;
+                }
+            }
+            if valid < 20 {
+                break;
+            }
+            while i + 8 <= len {
+                let c0 = BASE_2BIT_LUT[seq[i] as usize];
+                let c1 = BASE_2BIT_LUT[seq[i + 1] as usize];
+                let c2 = BASE_2BIT_LUT[seq[i + 2] as usize];
+                let c3 = BASE_2BIT_LUT[seq[i + 3] as usize];
+                let c4 = BASE_2BIT_LUT[seq[i + 4] as usize];
+                let c5 = BASE_2BIT_LUT[seq[i + 5] as usize];
+                let c6 = BASE_2BIT_LUT[seq[i + 6] as usize];
+                let c7 = BASE_2BIT_LUT[seq[i + 7] as usize];
+                if (c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) >= 4 {
+                    break;
+                }
+                i += 8;
+                let cs = [c0, c1, c2, c3, c4, c5, c6, c7];
+                let mut ks = [0u64; 8];
+                let mut hs = [0u64; 8];
+                for (lane, &c) in cs.iter().enumerate() {
+                    let u = c as u64;
+                    fwd = ((fwd << 2) | u) & K21_MASK;
+                    rc = (rc >> 2) | ((u ^ 3) << 40);
+                    let canon = fwd.min(rc);
+                    ks[lane] = canon;
+                    hs[lane] = mix64(canon);
+                }
+                for lane in 0..8 {
+                    let x = hs[lane];
+                    let mask = bloom_probe_mask(x);
+                    if (bloom[(x as usize) & VECTOR_BLOOM_WORD_MASK] & mask) == mask {
+                        let canon = ks[lane];
+                        if let Some(&vi) = vidx.k21_to_cassette.get(&canon) {
+                            hits.push((vi, canon));
+                        }
+                    }
+                }
+            }
+            while i < len {
+                let code = BASE_2BIT_LUT[seq[i] as usize];
+                i += 1;
+                if code >= 4 {
+                    fwd = 0;
+                    rc = 0;
+                    valid = 0;
+                    break;
+                }
+                let c = code as u64;
+                fwd = ((fwd << 2) | c) & K21_MASK;
+                rc = (rc >> 2) | ((c ^ 3) << 40);
+                let canon = fwd.min(rc);
+                let x = mix64(canon);
+                let mask = bloom_probe_mask(x);
+                if (bloom[(x as usize) & VECTOR_BLOOM_WORD_MASK] & mask) == mask {
+                    if let Some(&vi) = vidx.k21_to_cassette.get(&canon) {
+                        hits.push((vi, canon));
+                    }
+                }
+            }
+        }
+    }
+
+    fn tally_vector_hits(hits: &mut SmallVec<[(u16, u64); 16]>, acc: &mut MicrobialAccum) {
+        if hits.len() < 2 {
+            return;
+        }
+        // Deduplicate identical 21-mers across overlapping R1/R2 mates so >=2 requires distinct k-mers.
+        hits.sort_unstable();
+        hits.dedup();
+        let mut best: Option<(u16, u32)> = None;
+        let mut i = 0usize;
+        while i < hits.len() {
+            let vi = hits[i].0;
+            let s = i;
+            while i < hits.len() && hits[i].0 == vi {
+                i += 1;
+            }
+            let cnt = (i - s) as u32;
+            if best.is_none_or(|(bvi, bc)| cnt > bc || (cnt == bc && vi < bvi)) {
+                best = Some((vi, cnt));
+            }
+        }
+        if let Some((vi, cnt)) = best {
+            if cnt >= 2 {
+                acc.ensure_vectors(BUILTIN_VECTOR_CASSETTES.len());
+                let idx = vi as usize;
+                acc.vector_reads[idx] = acc.vector_reads[idx].saturating_add(1);
+                for &(v, km) in hits.iter() {
+                    if v == vi {
+                        acc.vector_unique_kmers[idx].insert((mix64(km) & 0xFFFF_FFFF) as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Screen an unmapped paired-end fragment `(s1, s2)` against both the built-in 21-mer
+    /// engineering/selection cassette panel and the `.lann` microbial/viral/cross-species panel.
     #[inline]
     pub fn classify_pair(&self, s1: &[u8], s2: &[u8], acc: &mut MicrobialAccum) {
+        if let Some(vidx) = self.vector_index {
+            let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+            Self::collect_vector_k21_hits(vidx, s1, &mut vec_hits);
+            if !s2.is_empty() {
+                Self::collect_vector_k21_hits(vidx, s2, &mut vec_hits);
+            }
+            Self::tally_vector_hits(&mut vec_hits, acc);
+        }
         if self.kmers.is_empty() {
             return;
         }
@@ -610,9 +870,15 @@ impl<'a> MicrobialScreenIndex<'a> {
         self.classify_hits(&hits, min_hits, acc);
     }
 
-    /// Screen an unmapped single-end read `s` against the microbial/viral/cross-species panel.
+    /// Screen an unmapped single-end read `s` against both the built-in 21-mer
+    /// engineering/selection cassette panel and the `.lann` microbial/viral/cross-species panel.
     #[inline]
     pub fn classify_single(&self, s: &[u8], acc: &mut MicrobialAccum) {
+        if let Some(vidx) = self.vector_index {
+            let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+            Self::collect_vector_k21_hits(vidx, s, &mut vec_hits);
+            Self::tally_vector_hits(&mut vec_hits, acc);
+        }
         if self.kmers.is_empty() {
             return;
         }
@@ -707,13 +973,16 @@ impl<'a> MicrobialScreenIndex<'a> {
     }
 }
 
-/// Thread-local / global deterministic accumulator of microbial, viral, and cross-species hits.
+/// Thread-local / global deterministic accumulator of microbial, viral, cross-species,
+/// and built-in engineering/selection vector cassette hits.
 #[derive(Clone, Debug, Default)]
 pub struct MicrobialAccum {
     pub taxon_reads: Vec<u64>,
     pub taxon_unique_kmers: Vec<FxHashSet<u32>>,
     pub shared_reads: [u64; 4],
     pub shared_unique_kmers: [FxHashSet<u32>; 4],
+    pub vector_reads: Vec<u64>,
+    pub vector_unique_kmers: Vec<FxHashSet<u32>>,
 }
 
 impl MicrobialAccum {
@@ -723,6 +992,8 @@ impl MicrobialAccum {
             taxon_unique_kmers: vec![FxHashSet::default(); num_taxa],
             shared_reads: [0u64; 4],
             shared_unique_kmers: std::array::from_fn(|_| FxHashSet::default()),
+            vector_reads: Vec::new(),
+            vector_unique_kmers: Vec::new(),
         }
     }
 
@@ -731,6 +1002,14 @@ impl MicrobialAccum {
         if self.taxon_reads.len() < n {
             self.taxon_reads.resize(n, 0);
             self.taxon_unique_kmers.resize_with(n, FxHashSet::default);
+        }
+    }
+
+    #[inline]
+    fn ensure_vectors(&mut self, n: usize) {
+        if self.vector_reads.len() < n {
+            self.vector_reads.resize(n, 0);
+            self.vector_unique_kmers.resize_with(n, FxHashSet::default);
         }
     }
 
@@ -756,6 +1035,21 @@ impl MicrobialAccum {
                 self.shared_unique_kmers[i].extend(other.shared_unique_kmers[i].iter().copied());
             }
         }
+        if other.vector_reads.len() > self.vector_reads.len() {
+            self.ensure_vectors(other.vector_reads.len());
+        }
+        for (dst, src) in self.vector_reads.iter_mut().zip(other.vector_reads) {
+            *dst = dst.saturating_add(src);
+        }
+        for (dst, src) in self
+            .vector_unique_kmers
+            .iter_mut()
+            .zip(other.vector_unique_kmers)
+        {
+            if !src.is_empty() {
+                dst.extend(src);
+            }
+        }
     }
 }
 
@@ -773,7 +1067,7 @@ pub struct MicrobialTaxonSummary {
     pub status: &'static str,
 }
 
-/// Sample-level Mycoplasma, Viral, and Cross-Species contamination QC report.
+/// Sample-level Mycoplasma, Viral, Cross-Species, and Engineering/Vector Cassette QC report.
 #[derive(Clone, Debug)]
 pub struct MicrobialQcReport {
     pub mycoplasma_status: &'static str,
@@ -783,18 +1077,30 @@ pub struct MicrobialQcReport {
     pub top_mycoplasma_species: String,
     pub viral_hits_summary: String,
     pub cross_species_hits_summary: String,
+    pub vector_hits_summary: String,
     pub viral_hits: Vec<MicrobialTaxonSummary>,
     pub cross_species_hits: Vec<MicrobialTaxonSummary>,
+    pub vector_hits: Vec<MicrobialTaxonSummary>,
     pub all_detected: Vec<MicrobialTaxonSummary>,
 }
 
-/// Summarize `MicrobialAccum` against `.lann`'s taxon directory into structured QC calls.
+/// Summarize `MicrobialAccum` against `.lann`'s taxon directory and built-in vector cassettes
+/// into structured QC calls.
 pub fn summarize_microbial(
     ann: &MmapAnn,
     accum: &MicrobialAccum,
     total_reads: u64,
 ) -> MicrobialQcReport {
-    let taxa = ann.microbial_taxa();
+    summarize_microbial_with_optional_ann(Some(ann), accum, total_reads)
+}
+
+/// Summarize `MicrobialAccum` with an optional `.lann` database (supports built-in engineering /
+/// selection cassette reporting even when `--db` is not supplied).
+pub fn summarize_microbial_with_optional_ann(
+    ann: Option<&MmapAnn>,
+    accum: &MicrobialAccum,
+    total_reads: u64,
+) -> MicrobialQcReport {
     let denom = total_reads.max(1) as f64;
     let mut all_detected: Vec<MicrobialTaxonSummary> = Vec::new();
 
@@ -806,102 +1112,160 @@ pub fn summarize_microbial(
 
     let mut viral_hits: Vec<MicrobialTaxonSummary> = Vec::new();
     let mut cross_species_hits: Vec<MicrobialTaxonSummary> = Vec::new();
+    let mut vector_hits: Vec<MicrobialTaxonSummary> = Vec::new();
 
-    for (tid, t) in taxa.iter().enumerate() {
-        let reads = accum.taxon_reads.get(tid).copied().unwrap_or(0);
+    if let Some(ann) = ann {
+        let taxa = ann.microbial_taxa();
+        for (tid, t) in taxa.iter().enumerate() {
+            let reads = accum.taxon_reads.get(tid).copied().unwrap_or(0);
+            let uk = accum
+                .taxon_unique_kmers
+                .get(tid)
+                .map(|s| s.len())
+                .unwrap_or(0);
+            if reads == 0 && uk == 0 {
+                continue;
+            }
+            let cat = MicrobialCategory::from_u32(t.category);
+            let name = ann.get_str(t.name).to_owned();
+            let accession = ann.get_str(t.accession).to_owned();
+            let rpm = 1e6 * (reads as f64) / denom;
+            let breadth_pct = if t.indexed_kmers > 0 {
+                100.0 * (uk as f64) / (t.indexed_kmers as f64)
+            } else {
+                0.0
+            };
+
+            let status = match cat {
+                MicrobialCategory::Mycoplasma => {
+                    myco_reads = myco_reads.saturating_add(reads);
+                    myco_unique_kmers = myco_unique_kmers.saturating_add(uk);
+                    // Require genuine species-level genomic breadth (>= 0.15% for Contaminated,
+                    // >= 0.05% for Low_Trace) so conserved 16S/23S rRNA pileups in ribo-depleted
+                    // total-RNA clinical libraries (~0.01-0.03% breadth) never trigger false
+                    // Mycoplasma contamination flags.
+                    let broad_contam = uk >= 100 && (t.indexed_kmers == 0 || breadth_pct >= 0.15);
+                    let broad_trace = uk >= 25 && (t.indexed_kmers == 0 || breadth_pct >= 0.05);
+                    if broad_contam {
+                        has_broad_myco_contam = true;
+                    }
+                    if broad_trace {
+                        has_broad_myco_trace = true;
+                    }
+                    if reads >= 5 && uk >= 10 {
+                        let take = match &best_myco_sp {
+                            None => true,
+                            Some((_, br, bu)) => (reads, uk) > (*br, *bu),
+                        };
+                        if take {
+                            best_myco_sp = Some((name.clone(), reads, uk));
+                        }
+                    }
+                    if rpm >= 100.0 && broad_contam {
+                        "Contaminated"
+                    } else if rpm >= 10.0 && broad_trace {
+                        "Low_Trace"
+                    } else {
+                        "Trace"
+                    }
+                }
+                MicrobialCategory::Virus => {
+                    if (reads >= 20 && uk >= 15 && rpm >= 1.0) || (rpm >= 5.0 && uk >= 15) {
+                        "Detected"
+                    } else {
+                        "Trace"
+                    }
+                }
+                MicrobialCategory::CrossSpecies => {
+                    if rpm >= 250.0 && uk >= 200 {
+                        "Contaminated"
+                    } else if rpm >= 50.0 && uk >= 100 {
+                        "Low_Trace"
+                    } else {
+                        "Trace"
+                    }
+                }
+                MicrobialCategory::BacteriaOther => {
+                    if rpm >= 100.0 && uk >= 100 {
+                        "Detected"
+                    } else {
+                        "Trace"
+                    }
+                }
+                MicrobialCategory::VectorCassette => {
+                    if reads >= 10 && uk >= 10 && rpm >= 1.0 {
+                        "Detected"
+                    } else {
+                        "Trace"
+                    }
+                }
+            };
+
+            let row = MicrobialTaxonSummary {
+                name,
+                accession,
+                category: cat,
+                reads,
+                rpm,
+                unique_kmers: uk,
+                indexed_kmers: t.indexed_kmers,
+                breadth_pct,
+                status,
+            };
+            if cat == MicrobialCategory::Virus && status == "Detected" {
+                viral_hits.push(row.clone());
+            } else if cat == MicrobialCategory::CrossSpecies
+                && (status == "Contaminated" || status == "Low_Trace")
+            {
+                cross_species_hits.push(row.clone());
+            } else if cat == MicrobialCategory::VectorCassette && status == "Detected" {
+                vector_hits.push(row.clone());
+            }
+            all_detected.push(row);
+        }
+    }
+
+    // Add built-in 21-mer engineering / selection / PerturbAtlas cassette detections.
+    // Enforce an RPM floor (>= 1.0 RPM) to guard against NovaSeq lane index hopping in deep libraries.
+    let vec_indexed = builtin_vector_indexed_kmers();
+    for (vi, &(vname, vacc, vseq)) in BUILTIN_VECTOR_CASSETTES.iter().enumerate() {
+        let reads = accum.vector_reads.get(vi).copied().unwrap_or(0);
         let uk = accum
-            .taxon_unique_kmers
-            .get(tid)
+            .vector_unique_kmers
+            .get(vi)
             .map(|s| s.len())
             .unwrap_or(0);
         if reads == 0 && uk == 0 {
             continue;
         }
-        let cat = MicrobialCategory::from_u32(t.category);
-        let name = ann.get_str(t.name).to_owned();
-        let accession = ann.get_str(t.accession).to_owned();
+        let idx_k = vec_indexed.get(vi).copied().unwrap_or(0);
         let rpm = 1e6 * (reads as f64) / denom;
-        let breadth_pct = if t.indexed_kmers > 0 {
-            100.0 * (uk as f64) / (t.indexed_kmers as f64)
+        let breadth_pct = if idx_k > 0 {
+            100.0 * (uk as f64) / (idx_k as f64)
         } else {
             0.0
         };
-
-        let status = match cat {
-            MicrobialCategory::Mycoplasma => {
-                myco_reads = myco_reads.saturating_add(reads);
-                myco_unique_kmers = myco_unique_kmers.saturating_add(uk);
-                // Require genuine species-level genomic breadth (>= 0.15% for Contaminated,
-                // >= 0.05% for Low_Trace) so conserved 16S/23S rRNA pileups in ribo-depleted
-                // total-RNA clinical libraries (~0.01-0.03% breadth) never trigger false
-                // Mycoplasma contamination flags.
-                let broad_contam = uk >= 100 && (t.indexed_kmers == 0 || breadth_pct >= 0.15);
-                let broad_trace = uk >= 25 && (t.indexed_kmers == 0 || breadth_pct >= 0.05);
-                if broad_contam {
-                    has_broad_myco_contam = true;
-                }
-                if broad_trace {
-                    has_broad_myco_trace = true;
-                }
-                if reads >= 5 && uk >= 10 {
-                    let take = match &best_myco_sp {
-                        None => true,
-                        Some((_, br, bu)) => (reads, uk) > (*br, *bu),
-                    };
-                    if take {
-                        best_myco_sp = Some((name.clone(), reads, uk));
-                    }
-                }
-                if rpm >= 100.0 && broad_contam {
-                    "Contaminated"
-                } else if rpm >= 10.0 && broad_trace {
-                    "Low_Trace"
-                } else {
-                    "Trace"
-                }
-            }
-            MicrobialCategory::Virus => {
-                if (reads >= 20 && uk >= 15 && rpm >= 1.0) || (rpm >= 5.0 && uk >= 15) {
-                    "Detected"
-                } else {
-                    "Trace"
-                }
-            }
-            MicrobialCategory::CrossSpecies => {
-                if rpm >= 250.0 && uk >= 200 {
-                    "Contaminated"
-                } else if rpm >= 50.0 && uk >= 100 {
-                    "Low_Trace"
-                } else {
-                    "Trace"
-                }
-            }
-            MicrobialCategory::BacteriaOther => {
-                if rpm >= 100.0 && uk >= 100 {
-                    "Detected"
-                } else {
-                    "Trace"
-                }
-            }
+        let is_short_tag = vseq.len() < 150;
+        let min_reads = if is_short_tag { 5 } else { 10 };
+        let min_uk = if is_short_tag { 8 } else { 10 };
+        let status = if reads >= min_reads && uk >= min_uk && rpm >= 1.0 {
+            "Detected"
+        } else {
+            "Trace"
         };
-
         let row = MicrobialTaxonSummary {
-            name,
-            accession,
-            category: cat,
+            name: vname.to_owned(),
+            accession: vacc.to_owned(),
+            category: MicrobialCategory::VectorCassette,
             reads,
             rpm,
             unique_kmers: uk,
-            indexed_kmers: t.indexed_kmers,
+            indexed_kmers: idx_k,
             breadth_pct,
             status,
         };
-        if cat == MicrobialCategory::Virus && status == "Detected" {
-            viral_hits.push(row.clone());
-        } else if cat == MicrobialCategory::CrossSpecies
-            && (status == "Contaminated" || status == "Low_Trace")
-        {
-            cross_species_hits.push(row.clone());
+        if status == "Detected" {
+            vector_hits.push(row.clone());
         }
         all_detected.push(row);
     }
@@ -945,6 +1309,7 @@ pub fn summarize_microbial(
     viral_hits.sort_unstable_by(|a, b| b.reads.cmp(&a.reads).then_with(|| a.name.cmp(&b.name)));
     cross_species_hits
         .sort_unstable_by(|a, b| b.reads.cmp(&a.reads).then_with(|| a.name.cmp(&b.name)));
+    vector_hits.sort_unstable_by(|a, b| b.reads.cmp(&a.reads).then_with(|| a.name.cmp(&b.name)));
 
     let mycoplasma_rpm = 1e6 * (myco_reads as f64) / denom;
     let mycoplasma_status =
@@ -984,6 +1349,16 @@ pub fn summarize_microbial(
             .join(",")
     };
 
+    let vector_hits_summary = if vector_hits.is_empty() {
+        "None".to_owned()
+    } else {
+        vector_hits
+            .iter()
+            .map(|v| format!("{}:{:.1}RPM", v.name, v.rpm))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
     MicrobialQcReport {
         mycoplasma_status,
         mycoplasma_reads: myco_reads,
@@ -992,8 +1367,10 @@ pub fn summarize_microbial(
         top_mycoplasma_species,
         viral_hits_summary,
         cross_species_hits_summary,
+        vector_hits_summary,
         viral_hits,
         cross_species_hits,
+        vector_hits,
         all_detected,
     }
 }

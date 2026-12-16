@@ -37,6 +37,7 @@ pub enum MicrobialCategory {
     Virus = 1,
     CrossSpecies = 2,
     BacteriaOther = 3,
+    VectorCassette = 4,
 }
 
 impl MicrobialCategory {
@@ -46,6 +47,7 @@ impl MicrobialCategory {
             0 => Self::Mycoplasma,
             1 => Self::Virus,
             2 => Self::CrossSpecies,
+            4 => Self::VectorCassette,
             _ => Self::BacteriaOther,
         }
     }
@@ -57,6 +59,7 @@ impl MicrobialCategory {
             Self::Virus => "Virus",
             Self::CrossSpecies => "Cross_Species",
             Self::BacteriaOther => "Bacteria_Other",
+            Self::VectorCassette => "Vector_Cassette",
         }
     }
 
@@ -66,7 +69,7 @@ impl MicrobialCategory {
             Self::Mycoplasma => TAXON_SHARED_MYCOPLASMA,
             Self::Virus => TAXON_SHARED_VIRUS,
             Self::CrossSpecies => TAXON_SHARED_CROSS_SPECIES,
-            Self::BacteriaOther => TAXON_SHARED_BACTERIA,
+            Self::BacteriaOther | Self::VectorCassette => TAXON_SHARED_BACTERIA,
         }
     }
 

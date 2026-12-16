@@ -43,7 +43,8 @@ use loris_core::lann::{
     bind_lann_to_lidx, build_lann_from_files, BuildDbConfig, LannBinding, MicrobialCategory, MmapAnn,
 };
 use loris_core::microbial::{
-    summarize_microbial, write_microbial_tsv, MicrobialScreenIndex, DEFAULT_MICROBIAL_STRIDE_SHIFT,
+    summarize_microbial, summarize_microbial_with_optional_ann, write_microbial_tsv,
+    MicrobialScreenIndex, DEFAULT_MICROBIAL_STRIDE_SHIFT,
 };
 use loris_core::orf::OrfAnnotator;
 use loris_core::pileup::{
@@ -434,6 +435,7 @@ struct CohortSampleSummary {
     top_myco: String,
     viral_hits: String,
     cross_species_hits: String,
+    vector_hits: String,
     pass_snvs: usize,
     pass_indels: usize,
     pass_fusions: usize,
@@ -507,6 +509,7 @@ struct StagedProfileOutputs {
     top_myco: String,
     viral_hits: String,
     cross_species_hits: String,
+    vector_hits: String,
 }
 
 fn verify_readable_file(path: &Path) -> Result<()> {
@@ -570,6 +573,7 @@ struct NonOrfTailSummary {
     top_myco: String,
     viral_hits: String,
     cross_species_hits: String,
+    vector_hits: String,
 }
 
 fn write_gene_tpm_tsv_gz(
@@ -608,6 +612,7 @@ struct MicroTailSummary {
     top_myco: String,
     viral_hits: String,
     cross_species_hits: String,
+    vector_hits: String,
 }
 
 struct AseCnvTailSummary {
@@ -644,12 +649,10 @@ fn run_non_orf_tail_outputs(
                 Some(summarize_microbial(a, &profile.microbial, profile.total_reads))
             }
         });
-        if let Some(ref mr) = micro_rep_opt {
-            let micro_path = PathBuf::from(format!("{}.microbial.tsv", out_prefix.display()));
-            write_microbial_tsv(&micro_path, mr)?;
-        }
         let has_micro_rep = micro_rep_opt.is_some();
         let summary = if let Some(ref mr) = micro_rep_opt {
+            let micro_path = PathBuf::from(format!("{}.microbial.tsv", out_prefix.display()));
+            write_microbial_tsv(&micro_path, mr)?;
             MicroTailSummary {
                 has_micro_rep,
                 myco_status: mr.mycoplasma_status.to_owned(),
@@ -659,8 +662,18 @@ fn run_non_orf_tail_outputs(
                 top_myco: mr.top_mycoplasma_species.clone(),
                 viral_hits: mr.viral_hits_summary.clone(),
                 cross_species_hits: mr.cross_species_hits_summary.clone(),
+                vector_hits: mr.vector_hits_summary.clone(),
             }
         } else {
+            let vec_mr = summarize_microbial_with_optional_ann(
+                None,
+                &profile.microbial,
+                profile.total_reads,
+            );
+            if !vec_mr.all_detected.is_empty() {
+                let micro_path = PathBuf::from(format!("{}.microbial.tsv", out_prefix.display()));
+                write_microbial_tsv(&micro_path, &vec_mr)?;
+            }
             MicroTailSummary {
                 has_micro_rep,
                 myco_status: "NA".to_owned(),
@@ -670,6 +683,7 @@ fn run_non_orf_tail_outputs(
                 top_myco: "NA".to_owned(),
                 viral_hits: "NA".to_owned(),
                 cross_species_hits: "NA".to_owned(),
+                vector_hits: vec_mr.vector_hits_summary,
             }
         };
         Ok(summary)
@@ -834,6 +848,7 @@ fn run_non_orf_tail_outputs(
         top_myco: micro.top_myco,
         viral_hits: micro.viral_hits,
         cross_species_hits: micro.cross_species_hits,
+        vector_hits: micro.vector_hits,
     })
 }
 
@@ -869,6 +884,7 @@ fn assemble_staged_outputs(
         top_myco: tail.top_myco,
         viral_hits: tail.viral_hits,
         cross_species_hits: tail.cross_species_hits,
+        vector_hits: tail.vector_hits,
     }
 }
 
@@ -1014,6 +1030,7 @@ fn finish_orf_profile_outputs(
         top_myco,
         viral_hits,
         cross_species_hits,
+        vector_hits,
     } = staged;
 
     let sample_name = sample_name_override
@@ -1131,6 +1148,7 @@ fn finish_orf_profile_outputs(
                  Top_Mycoplasma_Species\t{}\n\
                  Viral_Hits\t{}\n\
                  Cross_Species_Hits\t{}\n\
+                 Vector_Hits\t{}\n\
                  Elapsed_Secs\t{:.2}",
                 sample_name,
                 metrics.total_reads,
@@ -1185,6 +1203,7 @@ fn finish_orf_profile_outputs(
                 top_myco,
                 viral_hits,
                 cross_species_hits,
+                vector_hits,
                 metrics.elapsed_secs,
             )?;
 
@@ -1231,6 +1250,7 @@ fn finish_orf_profile_outputs(
                 top_myco: top_myco.clone(),
                 viral_hits: viral_hits.clone(),
                 cross_species_hits: cross_species_hits.clone(),
+                vector_hits: vector_hits.clone(),
                 pass_snvs,
                 pass_indels,
                 pass_fusions,
@@ -1245,9 +1265,11 @@ fn finish_orf_profile_outputs(
 
             let micro_tag = if has_micro_rep {
                 format!(
-                    " myco={}({}RPM) virus={} xspec={}",
-                    myco_status, myco_rpm, viral_hits, cross_species_hits
+                    " myco={}({}RPM) virus={} xspec={} vec={}",
+                    myco_status, myco_rpm, viral_hits, cross_species_hits, vector_hits
                 )
+            } else if vector_hits != "None" {
+                format!(" vec={}", vector_hits)
             } else {
                 String::new()
             };
@@ -1294,6 +1316,7 @@ fn finish_orf_profile_outputs(
                  ChrY_TPM_Sum\t{:.2}\n\
                  XIST_TPM\t{:.2}\n\
                  ChrX_Het_Rate\t{:.4} ({}/{})\n\
+                 Vector_Hits\t{}\n\
                  Elapsed_Secs\t{:.2}",
                 sample_name,
                 metrics.total_reads,
@@ -1334,8 +1357,14 @@ fn finish_orf_profile_outputs(
                 sex.chrx_het_rate,
                 sex.chrx_het_snps,
                 sex.chrx_covered_snps,
+                vector_hits,
                 metrics.elapsed_secs,
             )?;
+            let vec_tag = if vector_hits != "None" {
+                format!(" vec={}", vector_hits)
+            } else {
+                String::new()
+            };
             summary_row = CohortSampleSummary {
                 sample: sample_name.to_owned(),
                 total_reads: metrics.total_reads,
@@ -1353,6 +1382,7 @@ fn finish_orf_profile_outputs(
                 top_myco,
                 viral_hits,
                 cross_species_hits,
+                vector_hits,
                 pass_snvs,
                 pass_indels,
                 pass_fusions,
@@ -1365,11 +1395,12 @@ fn finish_orf_profile_outputs(
                 elapsed_secs: metrics.elapsed_secs,
             };
             summary_line = format!(
-                "sex={} (chrY={:.1} XIST={:.1} chrX_het={:.2}) pass_snvs={} pass_indels={} fusions={} ase_genes={} cis_asts={} cnv_arms={} amps={}",
+                "sex={} (chrY={:.1} XIST={:.1} chrX_het={:.2}){} pass_snvs={} pass_indels={} fusions={} ase_genes={} cis_asts={} cnv_arms={} amps={}",
                 sex.inferred_sex,
                 sex.chry_tpm_sum,
                 sex.xist_tpm,
                 sex.chrx_het_rate,
+                vec_tag,
                 pass_snvs,
                 pass_indels,
                 pass_fusions,
@@ -1419,12 +1450,12 @@ fn write_cohort_summary_tsv(path: &Path, summaries: &[CohortSampleSummary]) -> R
     let mut sw = BufWriter::new(File::create(path)?);
     writeln!(
         sw,
-        "Sample\tTotal_Reads\tMapped_Pct\tVariant_Pass_Pct\tStrand\tInferred_Sex\tFP_Status\tFP_Top_Match\tFP_LOD\tFP_Mixture\tContam_Alpha\tMycoplasma_Status\tMycoplasma_RPM\tTop_Mycoplasma\tViral_Hits\tCross_Species_Hits\tPASS_SNVs\tPASS_Indels\tPASS_Fusions\tTop_Fusion\tSig_ASE_Genes\tSig_Cis_ASTS\tAltered_CNV_Arms\tFocal_Amplicons\tTop_Amplicon\tElapsed_Secs"
+        "Sample\tTotal_Reads\tMapped_Pct\tVariant_Pass_Pct\tStrand\tInferred_Sex\tFP_Status\tFP_Top_Match\tFP_LOD\tFP_Mixture\tContam_Alpha\tMycoplasma_Status\tMycoplasma_RPM\tTop_Mycoplasma\tViral_Hits\tCross_Species_Hits\tVector_Hits\tPASS_SNVs\tPASS_Indels\tPASS_Fusions\tTop_Fusion\tSig_ASE_Genes\tSig_Cis_ASTS\tAltered_CNV_Arms\tFocal_Amplicons\tTop_Amplicon\tElapsed_Secs"
     )?;
     for r in summaries {
         writeln!(
             sw,
-            "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}",
+            "{}\t{}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}",
             r.sample,
             r.total_reads,
             r.mapped_pct,
@@ -1441,6 +1472,7 @@ fn write_cohort_summary_tsv(path: &Path, summaries: &[CohortSampleSummary]) -> R
             r.top_myco,
             r.viral_hits,
             r.cross_species_hits,
+            r.vector_hits,
             r.pass_snvs,
             r.pass_indels,
             r.pass_fusions,
@@ -1628,6 +1660,7 @@ fn parse_qc_tsv_to_summary(qc_path: &Path, fallback_sample: &str) -> Result<Coho
         top_myco: get("Top_Mycoplasma_Species", "NA"),
         viral_hits: get("Viral_Hits", "NA"),
         cross_species_hits: get("Cross_Species_Hits", "NA"),
+        vector_hits: get("Vector_Hits", "None"),
         pass_snvs: extract_kv_usize(emitted_val, "PASS_SNVs="),
         pass_indels: extract_kv_usize(emitted_val, "PASS_Indels="),
         pass_fusions,
