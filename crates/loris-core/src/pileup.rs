@@ -1226,6 +1226,87 @@ struct GeneDepthView<'a> {
     seq_len: usize,
 }
 
+const SWAR_H64: u64 = 0x8080_8080_8080_8080;
+const SWAR_L64: u64 = 0x0101_0101_0101_0101;
+
+#[inline(always)]
+fn read_u64_le(s: &[u8]) -> u64 {
+    u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+}
+
+/// Per-byte MSB mask (`0x80` in each byte lane where `byte < min_q_ascii`) for `min_q_ascii < 128`.
+/// Exact for all unsigned byte values `0..=255`: `(x | 0x80) >= 0x80 > min_q_ascii` prevents
+/// cross-lane borrow and `!x & 0x80` clears bytes `>= 128`.
+#[inline(always)]
+fn swar_lt_mask_lt128(x: u64, t_splat: u64) -> u64 {
+    !(x | ((x | SWAR_H64).wrapping_sub(t_splat))) & SWAR_H64
+}
+
+/// True iff every byte in `slice` is `>= min_q_ascii` (exact for all `u8` thresholds).
+#[inline(always)]
+fn all_bytes_ge_u8(slice: &[u8], min_q_ascii: u8) -> bool {
+    let len = slice.len();
+    if len >= 16 {
+        let mut m = [255u8; 16];
+        for c in slice.chunks_exact(16) {
+            for j in 0..16 {
+                m[j] = m[j].min(c[j]);
+            }
+        }
+        let tail = &slice[len - 16..];
+        for j in 0..16 {
+            m[j] = m[j].min(tail[j]);
+        }
+        let mut mv = 255u8;
+        for &v in &m {
+            mv = mv.min(v);
+        }
+        return mv >= min_q_ascii;
+    }
+    if min_q_ascii < 128 && len >= 8 {
+        let t_splat = (min_q_ascii as u64) * SWAR_L64;
+        let lo = swar_lt_mask_lt128(read_u64_le(&slice[..8]), t_splat);
+        let hi = swar_lt_mask_lt128(read_u64_le(&slice[len - 8..]), t_splat);
+        return (lo | hi) == 0;
+    }
+    slice.iter().all(|&q| q >= min_q_ascii)
+}
+
+/// True iff all 8 aligned bases at `[k..k+8)` of an overlap region have
+/// `max(q1, q2) >= min_q_ascii` (requires `min_q_ascii < 128`).
+#[inline(always)]
+fn check_overlap_word_q_ok(
+    q5_sub: &[u8],
+    rev5: bool,
+    q3_sub: &[u8],
+    rev3: bool,
+    ov_len: usize,
+    k: usize,
+    t_splat: u64,
+) -> bool {
+    let q1_raw = if rev5 {
+        read_u64_le(&q5_sub[ov_len - k - 8..ov_len - k])
+    } else {
+        read_u64_le(&q5_sub[k..k + 8])
+    };
+    let lt1 = swar_lt_mask_lt128(q1_raw, t_splat);
+    if lt1 == 0 {
+        return true;
+    }
+    let q2_raw = if rev3 {
+        read_u64_le(&q3_sub[ov_len - k - 8..ov_len - k])
+    } else {
+        read_u64_le(&q3_sub[k..k + 8])
+    };
+    let lt2 = swar_lt_mask_lt128(q2_raw, t_splat);
+    if lt2 == 0 {
+        return true;
+    }
+    let lt1_aligned = if rev5 { lt1.swap_bytes() } else { lt1 };
+    let lt2_aligned = if rev3 { lt2.swap_bytes() } else { lt2 };
+    (lt1_aligned & lt2_aligned) == 0
+}
+
 impl<'a> GeneDepthView<'a> {
     #[inline]
     fn get_or_alloc_block(&self, bi: usize, block_len: usize) -> &'a DepthBlock {
@@ -1288,9 +1369,73 @@ impl<'a> GeneDepthView<'a> {
                 &read.qual[read_off..read_off + seg_len]
             };
 
-            if q_slice.iter().all(|&q| q >= min_q_ascii) {
+            if all_bytes_ge_u8(q_slice, min_q_ascii) {
                 let block = self.get_or_alloc_block(bi, block_end - block_start);
                 block.add_local(l_start, l_end);
+            } else if min_q_ascii < 128 {
+                let t_splat = (min_q_ascii as u64) * SWAR_L64;
+                let mut block_state: Option<(&'a DepthBlock, Option<&'a [AtomicI32; DEPTH_BLOCK_LEN]>)> = None;
+                let mut emit_run = |rs: usize, re: usize| {
+                    let (block, wide_opt) = *block_state.get_or_insert_with(|| {
+                        let b = self.get_or_alloc_block(bi, block_end - block_start);
+                        (b, b.resolve_wide_for_op())
+                    });
+                    if let Some(wide) = wide_opt {
+                        DepthBlock::add_local_i32(wide, l_start + rs, l_start + re, block.len());
+                    } else {
+                        DepthBlock::add_local_i16(&block.narrow, l_start + rs, l_start + re);
+                    }
+                };
+                let mut run_start: Option<usize> = None;
+                let mut i = 0usize;
+                while i + 8 <= seg_len {
+                    let w = if read.is_rev {
+                        read_u64_le(&q_slice[seg_len - i - 8..seg_len - i])
+                    } else {
+                        read_u64_le(&q_slice[i..i + 8])
+                    };
+                    let lt = swar_lt_mask_lt128(w, t_splat);
+                    if lt == 0 {
+                        if run_start.is_none() {
+                            run_start = Some(i);
+                        }
+                    } else {
+                        let mut lt_aligned = if read.is_rev { lt.swap_bytes() } else { lt };
+                        let mut pos = 0usize;
+                        while lt_aligned != 0 {
+                            let lane = (lt_aligned.trailing_zeros() >> 3) as usize;
+                            if lane > pos && run_start.is_none() {
+                                run_start = Some(i + pos);
+                            }
+                            if let Some(rs) = run_start.take() {
+                                emit_run(rs, i + lane);
+                            }
+                            lt_aligned &= !(0x80u64 << (lane << 3));
+                            pos = lane + 1;
+                        }
+                        if pos < 8 && run_start.is_none() {
+                            run_start = Some(i + pos);
+                        }
+                    }
+                    i += 8;
+                }
+                for ii in i..seg_len {
+                    let q_raw = if read.is_rev {
+                        q_slice[seg_len - 1 - ii]
+                    } else {
+                        q_slice[ii]
+                    };
+                    if q_raw >= min_q_ascii {
+                        if run_start.is_none() {
+                            run_start = Some(ii);
+                        }
+                    } else if let Some(rs) = run_start.take() {
+                        emit_run(rs, ii);
+                    }
+                }
+                if let Some(rs) = run_start {
+                    emit_run(rs, seg_len);
+                }
             } else if q_slice.iter().any(|&q| q >= min_q_ascii) {
                 let block = self.get_or_alloc_block(bi, block_end - block_start);
                 // Disjoint maximal high-BQ runs have >= 1 low-BQ base between them, so each
@@ -2480,6 +2625,135 @@ fn record_tracked_site(
     }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn record_nonoverlap_mismatch_at(
+    span: MateCsgSpan,
+    sub_start_rel: u32,
+    i: usize,
+    r0: usize,
+    rb: u8,
+    qb: u8,
+    chrom_id: u32,
+    is_pos_strand: bool,
+    is_fwd_orient: bool,
+    nd: &langur_core::index::NodeRecord,
+    read: &OrientedRead<'_>,
+    min_bq: u8,
+    frag_hash: u32,
+    overlapping_gene_tie: bool,
+    acc: &mut ChunkAccum,
+) {
+    if qb == b'N' || rb == b'N' {
+        return;
+    }
+    let (_, q) = read.base_and_q(r0 + i);
+    if q < min_bq {
+        return;
+    }
+    let node_off = span.node_offset + sub_start_rel + (i as u32);
+    let gpos = csg_to_genomic(nd, node_off, is_pos_strand);
+    let ref_canon = if is_pos_strand { rb } else { complement_base(rb) };
+    let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+    let end_dist = read.end_dist(r0 + i);
+    record_obs_at_base(
+        chrom_id,
+        gpos,
+        ref_canon,
+        obs_canon,
+        q,
+        end_dist,
+        is_fwd_orient,
+        frag_hash,
+        overlapping_gene_tie,
+        &mut acc.allele_obs,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn process_overlap_base_scalar(
+    k: usize,
+    ov_lo: u32,
+    r5_base: usize,
+    r3_base: usize,
+    sp5: MateCsgSpan,
+    chrom_id: u32,
+    is_pos_strand: bool,
+    is_fwd_orient: bool,
+    nd: &langur_core::index::NodeRecord,
+    gene_seq: &[u8],
+    or_5p: &OrientedRead<'_>,
+    or_3p: &OrientedRead<'_>,
+    diff: Option<GeneDepthView<'_>>,
+    min_bq: u8,
+    min_overlap_diff_q: u8,
+    check_mm: bool,
+    frag_hash: u32,
+    overlapping_gene_tie: bool,
+    ov_run_start: &mut Option<usize>,
+    acc: &mut ChunkAccum,
+) {
+    let csg_pos = (ov_lo as usize) + k;
+    let (b1, q1) = or_5p.base_and_q(r5_base + k);
+    let (b2, q2) = or_3p.base_and_q(r3_base + k);
+
+    let merged: Option<(u8, u8, u32)> = if b1 == b2 {
+        let q_eff = q1.max(q2);
+        if q_eff >= min_bq {
+            let ed = or_5p.end_dist(r5_base + k).max(or_3p.end_dist(r3_base + k));
+            Some((b1, q_eff, ed))
+        } else {
+            None
+        }
+    } else {
+        let q_diff = q1.abs_diff(q2);
+        if q_diff >= min_overlap_diff_q && q_diff >= min_bq {
+            if q1 > q2 {
+                Some((b1, q_diff, or_5p.end_dist(r5_base + k)))
+            } else {
+                Some((b2, q_diff, or_3p.end_dist(r3_base + k)))
+            }
+        } else {
+            None
+        }
+    };
+
+    let Some((qb, q_eff, end_dist)) = merged else {
+        if let Some(rs) = ov_run_start.take() {
+            if let Some(d) = diff {
+                d.add_interval(rs, csg_pos);
+            }
+        }
+        return;
+    };
+    if ov_run_start.is_none() {
+        *ov_run_start = Some(csg_pos);
+    }
+
+    if check_mm {
+        let rb = gene_seq[csg_pos];
+        if qb != rb && qb != b'N' && rb != b'N' {
+            let node_off = sp5.node_offset + (ov_lo - sp5.csg_start) + (k as u32);
+            let gpos = csg_to_genomic(nd, node_off, is_pos_strand);
+            let ref_canon = if is_pos_strand { rb } else { complement_base(rb) };
+            let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+            record_obs_at_base(
+                chrom_id,
+                gpos,
+                ref_canon,
+                obs_canon,
+                q_eff,
+                end_dist,
+                is_fwd_orient,
+                frag_hash,
+                overlapping_gene_tie,
+                &mut acc.allele_obs,
+            );
+        }
+    }
+}
+
 /// Process a single non-overlapping span `(csg_start..csg_end)` for depth, mismatches, and tracked sites.
 #[allow(clippy::too_many_arguments)]
 fn process_nonoverlap_span(
@@ -2527,32 +2801,60 @@ fn process_nonoverlap_span(
     }
 
     // Scan mismatches ONLY when this segment actually contains >= 1 mismatch!
+    // Compare 8 bytes at a time via SWAR XOR so matching words skip quality/rev loads entirely.
     if span.mismatches > 0 {
         let r0 = (span.read_start + sub_start_rel) as usize;
         let len = (sub_end_rel - sub_start_rel) as usize;
-        for i in 0..len {
-            let rb = gene_seq[csg_lo + i];
-            let (qb, q) = read.base_and_q(r0 + i);
-            if qb == rb || q < min_bq || qb == b'N' || rb == b'N' {
-                continue;
+        let ref_sub = &gene_seq[csg_lo..csg_lo + len];
+        let read_sub = &read.seq[r0..r0 + len];
+        let mut r_chunks = ref_sub.chunks_exact(8);
+        let mut q_chunks = read_sub.chunks_exact(8);
+        let mut base_i = 0usize;
+        for (rc, qc) in (&mut r_chunks).zip(&mut q_chunks) {
+            let mut diff = read_u64_le(rc) ^ read_u64_le(qc);
+            while diff != 0 {
+                let lane = (diff.trailing_zeros() >> 3) as usize;
+                diff &= !(0xFFu64 << (lane << 3));
+                record_nonoverlap_mismatch_at(
+                    span,
+                    sub_start_rel,
+                    base_i + lane,
+                    r0,
+                    rc[lane],
+                    qc[lane],
+                    chrom_id,
+                    is_pos_strand,
+                    is_fwd_orient,
+                    nd,
+                    read,
+                    min_bq,
+                    frag_hash,
+                    overlapping_gene_tie,
+                    acc,
+                );
             }
-            let node_off = span.node_offset + sub_start_rel + (i as u32);
-            let gpos = csg_to_genomic(nd, node_off, is_pos_strand);
-            let ref_canon = if is_pos_strand { rb } else { complement_base(rb) };
-            let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
-            let end_dist = read.end_dist(r0 + i);
-            record_obs_at_base(
-                chrom_id,
-                gpos,
-                ref_canon,
-                obs_canon,
-                q,
-                end_dist,
-                is_fwd_orient,
-                frag_hash,
-                overlapping_gene_tie,
-                &mut acc.allele_obs,
-            );
+            base_i += 8;
+        }
+        for (j, (&rb, &qb)) in r_chunks.remainder().iter().zip(q_chunks.remainder().iter()).enumerate() {
+            if qb != rb {
+                record_nonoverlap_mismatch_at(
+                    span,
+                    sub_start_rel,
+                    base_i + j,
+                    r0,
+                    rb,
+                    qb,
+                    chrom_id,
+                    is_pos_strand,
+                    is_fwd_orient,
+                    nd,
+                    read,
+                    min_bq,
+                    frag_hash,
+                    overlapping_gene_tie,
+                    acc,
+                );
+            }
         }
     }
 }
@@ -2824,80 +3126,263 @@ fn record_paired_pileup(
             let r5_base = (sp5.read_start + (ov_lo - sp5.csg_start)) as usize;
             let r3_base = (sp3.read_start + (ov_lo - sp3.csg_start)) as usize;
             let check_mm = sp5.mismatches > 0 || sp3.mismatches > 0;
-            let mut ov_run_start: Option<usize> = None;
+            let has_tracked_in_ov = ti < tracked_sites.len() && tracked_sites[ti].csg_off < ov_hi;
 
-            for k in 0..ov_len {
-                let csg_pos = (ov_lo as usize) + k;
-                let (b1, q1) = or_5p.base_and_q(r5_base + k);
-                let (b2, q2) = or_3p.base_and_q(r3_base + k);
+            if !has_tracked_in_ov && min_bq <= 94 {
+                let s5 = &or_5p.seq[r5_base..r5_base + ov_len];
+                let s3 = &or_3p.seq[r3_base..r3_base + ov_len];
+                let q5_len = or_5p.qual.len();
+                let q3_len = or_3p.qual.len();
+                let q5_sub = if or_5p.is_rev {
+                    &or_5p.qual[q5_len - r5_base - ov_len..q5_len - r5_base]
+                } else {
+                    &or_5p.qual[r5_base..r5_base + ov_len]
+                };
+                let q3_sub = if or_3p.is_rev {
+                    &or_3p.qual[q3_len - r3_base - ov_len..q3_len - r3_base]
+                } else {
+                    &or_3p.qual[r3_base..r3_base + ov_len]
+                };
+                let min_q_ascii = min_bq + 33;
 
-                let merged: Option<(u8, u8, u32)> = if b1 == b2 {
-                    let q_eff = q1.max(q2);
-                    if q_eff >= min_bq {
-                        let ed = or_5p.end_dist(r5_base + k).max(or_3p.end_dist(r3_base + k));
-                        Some((b1, q_eff, ed))
-                    } else {
-                        None
+                // Fast whole-overlap path when no mismatches/tracked sites and mates agree with high BQ.
+                if !check_mm
+                    && s5 == s3
+                    && (min_bq == 0
+                        || all_bytes_ge_u8(q5_sub, min_q_ascii)
+                        || all_bytes_ge_u8(q3_sub, min_q_ascii))
+                {
+                    if let Some(d) = diff {
+                        d.add_interval(ov_lo as usize, ov_hi as usize);
                     }
                 } else {
-                    let q_diff = q1.abs_diff(q2);
-                    if q_diff >= min_overlap_diff_q && q_diff >= min_bq {
-                        if q1 > q2 {
-                            Some((b1, q_diff, or_5p.end_dist(r5_base + k)))
+                    let ref_sub = &gene_seq[(ov_lo as usize)..(ov_hi as usize)];
+                    let t_splat = (min_q_ascii as u64) * SWAR_L64;
+                    let mut ov_run_start: Option<usize> = None;
+                    let mut k = 0usize;
+                    while k + 8 <= ov_len {
+                        let w1 = read_u64_le(&s5[k..k + 8]);
+                        let w2 = read_u64_le(&s3[k..k + 8]);
+                        if w1 == w2
+                            && (min_bq == 0
+                                || check_overlap_word_q_ok(
+                                    q5_sub,
+                                    or_5p.is_rev,
+                                    q3_sub,
+                                    or_3p.is_rev,
+                                    ov_len,
+                                    k,
+                                    t_splat,
+                                ))
+                        {
+                            if ov_run_start.is_none() {
+                                ov_run_start = Some((ov_lo as usize) + k);
+                            }
+                            if check_mm {
+                                let wr = read_u64_le(&ref_sub[k..k + 8]);
+                                let mut diff_w = w1 ^ wr;
+                                while diff_w != 0 {
+                                    let lane = (diff_w.trailing_zeros() >> 3) as usize;
+                                    diff_w &= !(0xFFu64 << (lane << 3));
+                                    let kk = k + lane;
+                                    let qb = s5[kk];
+                                    let rb = ref_sub[kk];
+                                    if qb != b'N' && rb != b'N' {
+                                        let (_, q1) = or_5p.base_and_q(r5_base + kk);
+                                        let (_, q2) = or_3p.base_and_q(r3_base + kk);
+                                        let q_eff = q1.max(q2);
+                                        let end_dist = or_5p
+                                            .end_dist(r5_base + kk)
+                                            .max(or_3p.end_dist(r3_base + kk));
+                                        let node_off =
+                                            sp5.node_offset + (ov_lo - sp5.csg_start) + (kk as u32);
+                                        let gpos = csg_to_genomic(nd, node_off, is_pos_strand);
+                                        let ref_canon =
+                                            if is_pos_strand { rb } else { complement_base(rb) };
+                                        let obs_canon =
+                                            if is_pos_strand { qb } else { complement_base(qb) };
+                                        record_obs_at_base(
+                                            chrom_id,
+                                            gpos,
+                                            ref_canon,
+                                            obs_canon,
+                                            q_eff,
+                                            end_dist,
+                                            is_fwd_orient,
+                                            frag_hash,
+                                            overlapping_gene_tie,
+                                            &mut acc.allele_obs,
+                                        );
+                                    }
+                                }
+                            }
                         } else {
-                            Some((b2, q_diff, or_3p.end_dist(r3_base + k)))
+                            for j in 0..8 {
+                                process_overlap_base_scalar(
+                                    k + j,
+                                    ov_lo,
+                                    r5_base,
+                                    r3_base,
+                                    sp5,
+                                    chrom_id,
+                                    is_pos_strand,
+                                    is_fwd_orient,
+                                    nd,
+                                    gene_seq,
+                                    &or_5p,
+                                    &or_3p,
+                                    diff,
+                                    min_bq,
+                                    min_overlap_diff_q,
+                                    check_mm,
+                                    frag_hash,
+                                    overlapping_gene_tie,
+                                    &mut ov_run_start,
+                                    acc,
+                                );
+                            }
+                        }
+                        k += 8;
+                    }
+                    if k < ov_len {
+                        let mut tail_fast = false;
+                        if ov_len >= 8 {
+                            let tk = ov_len - 8;
+                            let w1 = read_u64_le(&s5[tk..ov_len]);
+                            let w2 = read_u64_le(&s3[tk..ov_len]);
+                            let seq_ok = if check_mm {
+                                let wr = read_u64_le(&ref_sub[tk..ov_len]);
+                                ((w1 ^ w2) | (w1 ^ wr)) == 0
+                            } else {
+                                w1 == w2
+                            };
+                            if seq_ok
+                                && (min_bq == 0
+                                    || check_overlap_word_q_ok(
+                                        q5_sub,
+                                        or_5p.is_rev,
+                                        q3_sub,
+                                        or_3p.is_rev,
+                                        ov_len,
+                                        tk,
+                                        t_splat,
+                                    ))
+                            {
+                                if ov_run_start.is_none() {
+                                    ov_run_start = Some((ov_lo as usize) + k);
+                                }
+                                tail_fast = true;
+                            }
+                        }
+                        if !tail_fast {
+                            for kk in k..ov_len {
+                                process_overlap_base_scalar(
+                                    kk,
+                                    ov_lo,
+                                    r5_base,
+                                    r3_base,
+                                    sp5,
+                                    chrom_id,
+                                    is_pos_strand,
+                                    is_fwd_orient,
+                                    nd,
+                                    gene_seq,
+                                    &or_5p,
+                                    &or_3p,
+                                    diff,
+                                    min_bq,
+                                    min_overlap_diff_q,
+                                    check_mm,
+                                    frag_hash,
+                                    overlapping_gene_tie,
+                                    &mut ov_run_start,
+                                    acc,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(rs) = ov_run_start {
+                        if let Some(d) = diff {
+                            d.add_interval(rs, ov_hi as usize);
+                        }
+                    }
+                }
+            } else {
+                let mut ov_run_start: Option<usize> = None;
+
+                for k in 0..ov_len {
+                    let csg_pos = (ov_lo as usize) + k;
+                    let (b1, q1) = or_5p.base_and_q(r5_base + k);
+                    let (b2, q2) = or_3p.base_and_q(r3_base + k);
+
+                    let merged: Option<(u8, u8, u32)> = if b1 == b2 {
+                        let q_eff = q1.max(q2);
+                        if q_eff >= min_bq {
+                            let ed = or_5p.end_dist(r5_base + k).max(or_3p.end_dist(r3_base + k));
+                            Some((b1, q_eff, ed))
+                        } else {
+                            None
                         }
                     } else {
-                        None
-                    }
-                };
+                        let q_diff = q1.abs_diff(q2);
+                        if q_diff >= min_overlap_diff_q && q_diff >= min_bq {
+                            if q1 > q2 {
+                                Some((b1, q_diff, or_5p.end_dist(r5_base + k)))
+                            } else {
+                                Some((b2, q_diff, or_3p.end_dist(r3_base + k)))
+                            }
+                        } else {
+                            None
+                        }
+                    };
 
-                let Some((qb, q_eff, end_dist)) = merged else {
-                    if let Some(rs) = ov_run_start.take() {
-                        if let Some(d) = diff {
-                            d.add_interval(rs, csg_pos);
+                    let Some((qb, q_eff, end_dist)) = merged else {
+                        if let Some(rs) = ov_run_start.take() {
+                            if let Some(d) = diff {
+                                d.add_interval(rs, csg_pos);
+                            }
+                        }
+                        continue;
+                    };
+                    if ov_run_start.is_none() {
+                        ov_run_start = Some(csg_pos);
+                    }
+
+                    while ti < tracked_sites.len() && (tracked_sites[ti].csg_off as usize) < csg_pos {
+                        ti += 1;
+                    }
+                    while ti < tracked_sites.len() && (tracked_sites[ti].csg_off as usize) == csg_pos {
+                        let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+                        record_tracked_site(tracked_sites[ti], obs_canon, is_fwd_orient, &mut acc.fp_counts);
+                        ti += 1;
+                    }
+
+                    if check_mm {
+                        let rb = gene_seq[csg_pos];
+                        if qb != rb && qb != b'N' && rb != b'N' {
+                            let node_off = sp5.node_offset + (ov_lo - sp5.csg_start) + (k as u32);
+                            let gpos = csg_to_genomic(nd, node_off, is_pos_strand);
+                            let ref_canon = if is_pos_strand { rb } else { complement_base(rb) };
+                            let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+                            record_obs_at_base(
+                                chrom_id,
+                                gpos,
+                                ref_canon,
+                                obs_canon,
+                                q_eff,
+                                end_dist,
+                                is_fwd_orient,
+                                frag_hash,
+                                overlapping_gene_tie,
+                                &mut acc.allele_obs,
+                            );
                         }
                     }
-                    continue;
-                };
-                if ov_run_start.is_none() {
-                    ov_run_start = Some(csg_pos);
                 }
-
-                while ti < tracked_sites.len() && (tracked_sites[ti].csg_off as usize) < csg_pos {
-                    ti += 1;
-                }
-                while ti < tracked_sites.len() && (tracked_sites[ti].csg_off as usize) == csg_pos {
-                    let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
-                    record_tracked_site(tracked_sites[ti], obs_canon, is_fwd_orient, &mut acc.fp_counts);
-                    ti += 1;
-                }
-
-                if check_mm {
-                    let rb = gene_seq[csg_pos];
-                    if qb != rb && qb != b'N' && rb != b'N' {
-                        let node_off = sp5.node_offset + (ov_lo - sp5.csg_start) + (k as u32);
-                        let gpos = csg_to_genomic(nd, node_off, is_pos_strand);
-                        let ref_canon = if is_pos_strand { rb } else { complement_base(rb) };
-                        let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
-                        record_obs_at_base(
-                            chrom_id,
-                            gpos,
-                            ref_canon,
-                            obs_canon,
-                            q_eff,
-                            end_dist,
-                            is_fwd_orient,
-                            frag_hash,
-                            overlapping_gene_tie,
-                            &mut acc.allele_obs,
-                        );
+                if let Some(rs) = ov_run_start {
+                    if let Some(d) = diff {
+                        d.add_interval(rs, ov_hi as usize);
                     }
-                }
-            }
-            if let Some(rs) = ov_run_start {
-                if let Some(d) = diff {
-                    d.add_interval(rs, ov_hi as usize);
                 }
             }
 
