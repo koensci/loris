@@ -1,4 +1,4 @@
-# Loris (`loris`)
+# Loris
 
 <img src="docs/figures/loris_logo.png" align="right" width="165" alt="Loris logo" />
 
