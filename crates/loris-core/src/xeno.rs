@@ -12,8 +12,9 @@
 //! table rather than indexing the human genome in RAM).
 
 use crate::error::{LorisError, Result};
-use crate::microbial::{for_each_sampled_canonical_kmer, is_informative_kmer, mix64};
 use flate2::read::MultiGzDecoder;
+use genomics_core::bloom::bloom5_mask as bloom_probe_mask;
+use genomics_core::seq::{for_each_sampled_canonical_kmer, is_informative_kmer, mix64};
 use langur_core::index::MmapIndex;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -41,15 +42,6 @@ const BASE_2BIT_LUT: [u8; 256] = {
     t[b't' as usize] = 3;
     t
 };
-
-#[inline]
-const fn bloom_probe_mask(x: u64) -> u64 {
-    (1u64 << ((x >> 20) & 63))
-        | (1u64 << ((x >> 26) & 63))
-        | (1u64 << ((x >> 32) & 63))
-        | (1u64 << ((x >> 38) & 63))
-        | (1u64 << ((x >> 44) & 63))
-}
 
 /// Summary returned by [`build_xeno_file`].
 #[derive(Clone, Debug)]

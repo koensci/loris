@@ -26,8 +26,8 @@ use crate::cnv::{call_cnv_and_amplicons, grch38_centromere, CnvBaseline, CnvConf
 use crate::error::{LorisError, Result};
 use crate::fingerprint::{
     classify_compare_identity, compute_cohort_pairwise_kinship, fingerprint_sample,
-    infer_genetic_sex, FingerprintConfig, SampleFingerprintReport, SampleGenotypeVector,
-    SexQcReport,
+    infer_genetic_sex, rna_seq_fingerprint_config, SampleFingerprintReport, SampleGenotypeVector,
+    SampleGenotypeVectorExt, SexQcReport,
 };
 use crate::indel::IndelKey;
 use crate::lann::format::{canonical_chrom, encode_base_2bit, LannBinding, MmapAnn};
@@ -35,8 +35,8 @@ use crate::microbial::{summarize_microbial, MicrobialQcReport};
 use crate::orf::OrfAnnotator;
 use crate::pileup::{pack_genomic_key, unpack_genomic_key, AlleleObsStore, ProfileResult};
 use crate::variants::{call_variants, VariantCall, VariantCallConfig, VariantSiteSet};
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use langur_core::index::MmapIndex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fs::File;
@@ -376,16 +376,18 @@ pub fn compare_profiles<A: AlleleObsStore>(
     let identity_status =
         classify_compare_identity(shared_snps, hom_both, concordance, opp_hom, opp_hom_rate);
 
-    let fp_cfg = FingerprintConfig::default();
+    let fp_cfg = rna_seq_fingerprint_config();
     let case_fp = ann.map(|a| fingerprint_sample(idx, a, case_prof, &fp_cfg));
     let control_fp = ann.map(|a| fingerprint_sample(idx, a, ctrl_prof, &fp_cfg));
     let case_sex = case_fp
         .as_ref()
-        .map(|f| f.sex_qc.clone())
+        .and_then(|f| f.sex_qc.as_ref())
+        .map(SexQcReport::from)
         .unwrap_or_else(|| infer_genetic_sex(idx, case_prof, ann));
     let control_sex = control_fp
         .as_ref()
-        .map(|f| f.sex_qc.clone())
+        .and_then(|f| f.sex_qc.as_ref())
+        .map(SexQcReport::from)
         .unwrap_or_else(|| infer_genetic_sex(idx, ctrl_prof, ann));
 
     let case_microbial = ann.and_then(|a| {
@@ -968,7 +970,7 @@ pub fn write_compare_variants_tsv_gz(path: &Path, vars: &[PairedVariantCall]) ->
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tType\tCompare_Class\tFilter\tCase_DP\tCase_ALT\tCase_VAF\tControl_DP\tControl_ALT\tControl_VAF\tDelta_VAF\tFisher_P\tQ_Value\tQUAL\tGene\tConsequence\tHGVS_p\tNMD_Status\tHotspot\tgnomAD_AF"
@@ -1004,13 +1006,13 @@ pub fn write_compare_variants_tsv_gz(path: &Path, vars: &[PairedVariantCall]) ->
             c.qual,
             if c.orf.gene_name.is_empty() { "." } else { &c.orf.gene_name },
             c.orf.consequence.as_str(),
-            if c.orf.protein_change.is_empty() { "." } else { &c.orf.protein_change },
+            if c.orf.hgvsp.is_empty() { "." } else { &c.orf.hgvsp },
             nmd_label,
             c.hotspot_label.as_deref().unwrap_or("."),
             c.gnomad_af.map(|x| format!("{x:.5}")).unwrap_or_else(|| ".".to_owned()),
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }
 
@@ -1026,7 +1028,7 @@ pub fn write_compare_variants_vcf_gz(
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(w, "##fileformat=VCFv4.2")?;
     writeln!(w, "##source=LorisCompare")?;
     for c in idx.chroms() {
@@ -1081,10 +1083,10 @@ pub fn write_compare_variants_vcf_gz(
         } else {
             &c.orf.gene_name
         };
-        let hgvsp = if c.orf.protein_change.is_empty() {
+        let hgvsp = if c.orf.hgvsp.is_empty() {
             "."
         } else {
-            &c.orf.protein_change
+            &c.orf.hgvsp
         };
         writeln!(
             w,
@@ -1114,7 +1116,7 @@ pub fn write_compare_variants_vcf_gz(
             v.ctrl_vaf,
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }
 
@@ -1154,7 +1156,7 @@ pub fn write_compare_ase_tsv_gz(path: &Path, snps: &[PairedAseSnp]) -> Result<()
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tGene\tControl_REF\tControl_ALT\tControl_AltFrac\tCase_REF\tCase_ALT\tCase_AltFrac\tDelta_AltFrac\tFisher_P\tQ_Value\tSignificant"
@@ -1180,7 +1182,7 @@ pub fn write_compare_ase_tsv_gz(path: &Path, snps: &[PairedAseSnp]) -> Result<()
             s.significant,
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }
 
@@ -1190,7 +1192,7 @@ pub fn write_compare_deg_tsv_gz(path: &Path, deg: &[PairedDegRow]) -> Result<()>
         path: path.to_path_buf(),
         source,
     })?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Gene_ID\tGene_Name\tChrom\tControl_Counts\tCase_Counts\tControl_TPM\tCase_TPM\tLog2FC"
@@ -1209,6 +1211,6 @@ pub fn write_compare_deg_tsv_gz(path: &Path, deg: &[PairedDegRow]) -> Result<()>
             d.log2_fc,
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }

@@ -417,33 +417,13 @@ pub struct CnvResult {
     pub amplicons: Vec<FocalAmplicon>,
 }
 
-/// Standard GRCh38 autosomal centromere midpoints (1-based).
+/// Standard GRCh38 autosomal centromere midpoints (1-based), backed by `genomics_qc::sex::grch38_centromere`.
 pub(crate) fn grch38_centromere(autosome_num: u32) -> Option<u32> {
-    match autosome_num {
-        1 => Some(123_400_000),
-        2 => Some(93_900_000),
-        3 => Some(90_900_000),
-        4 => Some(50_000_000),
-        5 => Some(48_800_000),
-        6 => Some(59_800_000),
-        7 => Some(60_100_000),
-        8 => Some(45_200_000),
-        9 => Some(43_000_000),
-        10 => Some(39_800_000),
-        11 => Some(53_400_000),
-        12 => Some(35_500_000),
-        13 => Some(17_700_000),
-        14 => Some(17_200_000),
-        15 => Some(19_000_000),
-        16 => Some(36_800_000),
-        17 => Some(25_100_000),
-        18 => Some(18_500_000),
-        19 => Some(26_200_000),
-        20 => Some(28_100_000),
-        21 => Some(12_000_000),
-        22 => Some(15_000_000),
-        _ => None,
+    if !(1..=22).contains(&autosome_num) {
+        return None;
     }
+    let pos = genomics_qc::sex::grch38_centromere(&autosome_num.to_string());
+    (pos > 0).then_some(pos)
 }
 
 /// Built-in GRCh38 biological monoallelic / polymorphic mask label (used even when no `.lann` is provided).

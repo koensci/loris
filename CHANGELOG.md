@@ -4,6 +4,21 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-17
+
+### Added
+- **Full-transcriptome `.xeno` cross-species filter (`loris build-xeno`, `--xeno-filter`)** and **17-cassette PerturbAtlas engineering/selection vector screen** (built-in 64 KiB L1/L2-resident GRCh38-subtracted 21-mer Bloom filter active even without `--db`).
+- **Migrated shared infrastructure to `genomics-rs` `0.1.1` (`genomics-core`, `genomics-qc`, `genomics-anno`) and `langur-core` `1.7.0`:**
+  - Enforced `#![forbid(unsafe_code)]` across `loris-core` and `loris` with zero direct `memmap2` dependencies.
+  - Dropped direct `statrs` dependency (replaced with pure-Rust `genomics_core::stats::{chi2_sf, betabinom_variant_qual_with_params}`) and eliminated transitive `needletail` via `langur-core 1.7.0`.
+  - Deduplicated mapped-read `--filter-xspecies` Bloom/bucket indexing by delegating to `genomics_qc::microbial::MicrobialScreenIndex::lookup_kmer` and switched `summarize_microbial` to zero-allocation metadata-only views (`kmers: &[]`).
+  - Implemented zero-allocation `ExonSeqProvider::exon_covered` on `LidxExonSeqProvider` and removed the nested-Rayon deadlock workaround in `OrfAnnotator::from_gtf` / `from_gtf_for_loci`.
+
+### Changed & Optimized
+- **Hot-loop & end-to-end speedups (`1.79×` faster GM12878 profiling, `−116 MB` dirty RSS):**
+  - 32.0M PE GIAB `GM12878` (`-t 12`, `--filter-xspecies --xeno-filter`): `35.47 s` profile (`36.90 s` total) vs `63.40 s` baseline (`−31.3%` CPU instructions, `1,652 MB` vs `1,768 MB` peak dirty footprint, `3,483 MB` vs `3,818 MB` Max RSS) with 100% exact GIAB NIST v4.2.1 SNV/Indel parity and exact `-t` bitwise determinism.
+  - Anti-diagonal `i8` Suzuki-Kasahara / `i16` banded Gotoh indel realigner, parallel R1/R2 FASTQ queue, SWAR 8-byte pileup mismatch scans, fused `.lann` + `.xeno` 25-mer screening, and SAMv1 BGZF EOF markers across all Loris `.gz` outputs.
+
 ## [0.2.2] - 2026-12-14
 
 ### Fixed & Improved

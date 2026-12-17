@@ -3,7 +3,6 @@
 
 use crate::ase::find_clustered_and_editing_keys;
 use crate::error::{LorisError, Result};
-use crate::fingerprint::ln_betabinom_pmf;
 use crate::lann::format::{
     canonical_chrom, decode_base_2bit, LannBinding, MmapAnn, HOTSPOT_FLAG_CANCER_HOTSPOT,
     HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_TSG_NMD_RESCUE,
@@ -14,8 +13,9 @@ use crate::rescue::{
     bind_lann_splice_flanks, call_splice_flank_mutations, detect_long_itds_from_clips,
 };
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
+use genomics_core::stats::{betabinom_variant_qual_with_params, chi2_sf};
 use langur_core::align::StrandMode;
 use langur_core::index::MmapIndex;
 use rayon::prelude::*;
@@ -250,18 +250,11 @@ impl VariantCall {
     }
 }
 
-/// Beta-Binomial Phred-scaled variant quality score `10 * (ll_alt - ll_null) / ln(10)`.
+/// Beta-Binomial Phred-scaled variant quality score `10 * (ll_alt - ll_null) / ln(10)`
+/// (backed by `genomics_core::stats::betabinom_variant_qual_with_params`).
 #[inline]
 pub fn betabinom_variant_qual(alt: u32, dp: u32, err_rate: f64, rho: f64) -> f64 {
-    if dp == 0 || alt == 0 {
-        return 0.0;
-    }
-    let k = alt.min(dp);
-    let p_hat = ((k as f64) / (dp as f64)).clamp(err_rate, 1.0 - 1e-6);
-    let ll_null = ln_betabinom_pmf(k, dp, err_rate, rho);
-    let ll_alt = ln_betabinom_pmf(k, dp, p_hat, rho);
-    let llr = (ll_alt - ll_null).max(0.0);
-    (10.0 * llr / 10.0_f64.ln()).min(999.0)
+    betabinom_variant_qual_with_params(dp, alt, err_rate, rho)
 }
 
 /// Two-sided exact binomial p-value for strand bias `(alt_fwd vs alt_rev)` on unstranded PE libraries.
@@ -275,10 +268,10 @@ fn unstranded_strand_bias_p(fwd: u32, rev: u32) -> f64 {
     if k == 0 {
         return 2.0_f64.powi(1 - (n as i32));
     }
-    // Normal approximation with continuity correction for k > 0
+    // Normal approximation with continuity correction for k > 0:
+    // erfc(z / sqrt(2)) == P(Chi2(1) >= z^2) for z >= 0.
     let z = ((n as f64 * 0.5 - (k as f64) - 0.5).max(0.0)) / ((n as f64 * 0.25).sqrt());
-    // Two-sided tail erfc(z / sqrt(2))
-    statrs::function::erf::erfc(z / std::f64::consts::SQRT_2)
+    chi2_sf(z * z, 1.0)
 }
 
 /// One raw SNV, indel, ITD, or splice-flank candidate extracted from `ProfileResult`
@@ -692,7 +685,7 @@ pub fn finalize_variant_candidates(
         // Standalone ORF / 50-nt EJC NMD / Lindeboom NMD_Escape annotation
         let orf_ann = orf
             .map(|o| {
-                o.annotate_variant(
+                o.annotate(
                     cand.chrom_id,
                     cand.pos,
                     cand.ref_seq.as_bytes(),
@@ -844,9 +837,12 @@ pub fn finalize_variant_candidates(
             status,
         };
         if let Some(sf_gid) = cand.splice_flank_gene_id {
-            if call.orf.consequence == CodingConsequence::Intergenic
-                || call.orf.consequence == CodingConsequence::NonCoding
-            {
+            if matches!(
+                call.orf.consequence,
+                CodingConsequence::Intergenic
+                    | CodingConsequence::NonCoding
+                    | CodingConsequence::Intronic
+            ) {
                 call.orf.consequence = CodingConsequence::SpliceRegion;
                 let g = &idx.genes()[sf_gid as usize];
                 if call.orf.gene_name == "." {
@@ -958,10 +954,10 @@ pub fn call_variants<A: AlleleObsStore>(
     finalize_variant_candidates(idx, staged, orf, cfg)
 }
 
-/// Write rich annotated TSV (`<prefix>.variants.tsv.gz`).
+/// Write tabix-indexable BGZF annotated TSV (`<prefix>.variants.tsv.gz`).
 pub fn write_variants_tsv_gz(path: &Path, calls: &[VariantCall]) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tType\tDP\tAlt_Count\tVAF\tQUAL\tFilter\tStatus\tGene\tTranscript\tConsequence\tProtein_Change\tNMD_Sensitive\tNMD_Escape\tAlt_Fwd\tAlt_Rev\tMean_BQ\tMean_End_Dist\tUnique_Starts\tHomopolymer_Len\tOverlap_Gene_Tie\tgnomAD_AF\tREDIportal\tHotspot"
@@ -984,7 +980,7 @@ pub fn write_variants_tsv_gz(path: &Path, calls: &[VariantCall]) -> Result<()> {
             c.orf.gene_name,
             c.orf.transcript_id,
             c.orf.consequence.as_str(),
-            c.orf.protein_change,
+            c.orf.hgvsp,
             c.orf.is_nmd_sensitive,
             c.orf.nmd_escape.as_str(),
             c.alt_fwd,
@@ -1001,11 +997,11 @@ pub fn write_variants_tsv_gz(path: &Path, calls: &[VariantCall]) -> Result<()> {
             c.hotspot_label.as_deref().unwrap_or("."),
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }
 
-/// Write standard VCF v4.2 (`<prefix>.variants.vcf.gz`).
+/// Write tabix-indexable BGZF VCF v4.2 (`<prefix>.variants.vcf.gz`).
 pub fn write_variants_vcf_gz(
     path: &Path,
     sample_name: &str,
@@ -1013,7 +1009,7 @@ pub fn write_variants_vcf_gz(
     calls: &[VariantCall],
 ) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(w, "##fileformat=VCFv4.2")?;
     writeln!(w, "##source=Loris")?;
     for c in idx.chroms() {
@@ -1062,7 +1058,7 @@ pub fn write_variants_vcf_gz(
             c.status.as_str(),
             c.orf.gene_name,
             c.orf.consequence.as_str(),
-            c.orf.protein_change,
+            c.orf.hgvsp,
             nmd_esc_vcf,
         );
         if c.status == VariantStatus::LowVafNmdRescue {
@@ -1090,6 +1086,6 @@ pub fn write_variants_vcf_gz(
             c.vaf,
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }

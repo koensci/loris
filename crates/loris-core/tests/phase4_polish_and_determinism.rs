@@ -12,6 +12,7 @@ use loris_core::align_filter::DecoyNodeMask;
 use loris_core::ase::{call_ase, AseConfig};
 use loris_core::cis_splice::{call_cis_splice_variants, CisSpliceConfig};
 use loris_core::cnv::{call_cnv_and_amplicons, CnvConfig};
+use loris_core::fingerprint::SampleGenotypeVectorExt;
 use loris_core::indel::{IndelKey, IndelObs};
 use loris_core::index_preset::{build_variant_index, variant_grade_index_config};
 use loris_core::lann::format::encode_base_2bit;
@@ -275,12 +276,12 @@ chr1\tsim\tCDS\t3001\t3300\t.\t+\t0\tgene_id \"G_COD\"; transcript_id \"T_COD\";
     // - Inside lncRNA intron/exon -> MUST be NonCoding (never SpliceRegion!)
     let nc_ann = orf.annotate_variant(0, 1200, b"A", b"G");
     assert_eq!(nc_ann.consequence, CodingConsequence::NonCoding);
-    // - Coding intron 2 bp past exon 1 end (pos 2402) -> MUST be SpliceRegion!
+    // - Coding intron 2 bp past exon 1 end (pos 2402) -> MUST be SpliceSiteCanonical!
     let sp_ann = orf.annotate_variant(0, 2402, b"G", b"A");
-    assert_eq!(sp_ann.consequence, CodingConsequence::SpliceRegion);
-    // - Coding deep intron 200 bp past exon 1 end (pos 2600) -> MUST be NonCoding (NOT SpliceRegion!)
+    assert_eq!(sp_ann.consequence, CodingConsequence::SpliceSiteCanonical);
+    // - Coding deep intron 200 bp past exon 1 end (pos 2600) -> MUST be Intronic (NOT SpliceRegion!)
     let deep_intron_ann = orf.annotate_variant(0, 2600, b"G", b"A");
-    assert_eq!(deep_intron_ann.consequence, CodingConsequence::NonCoding);
+    assert_eq!(deep_intron_ann.consequence, CodingConsequence::Intronic);
 
     // 2. Construct synthetic ProfileResult with:
     //    - 2 clustered ADAR1 A>G editing sites 60 bp apart (1200 & 1260) -> MUST get `RNA_EDIT_CLUSTER`!
@@ -838,7 +839,7 @@ fn phase4_microbial_mycoplasma_viral_and_cross_species_detection() {
         "expected strong Mycoplasma read & breadth support, got {rep_contam:?}"
     );
     assert!(
-        rep_contam.viral_hits_summary.contains("HPV18:"),
+        rep_contam.viral_hits_summary.contains("HPV18("),
         "expected HPV18 detection, got {}",
         rep_contam.viral_hits_summary
     );
@@ -1375,7 +1376,7 @@ fn phase4_splice_flank_co_mismatch_veto_and_true_intron_dp() {
         canon.filters
     );
     assert_eq!(canon.dp, 7, "intronic DP must reflect true intronic clip coverage, not 1000x exon depth");
-    assert_eq!(canon.orf.consequence, CodingConsequence::SpliceRegion);
+    assert_eq!(canon.orf.consequence, CodingConsequence::SpliceSiteCanonical);
 
     assert!(
         !calls.iter().any(|c| c.pos == 1506),
@@ -1508,12 +1509,15 @@ fn phase4_short_read_75bp_se_split_fusion_and_microbial_rrna_breadth_guard() {
         rep_rrna.mycoplasma_status, "Clean",
         "rRNA pileup at 0.04% species breadth MUST NOT be flagged Contaminated: {rep_rrna:#?}"
     );
-    let lca_row = rep_rrna
-        .all_detected
-        .iter()
-        .find(|r| r.name == "Mycoplasma_spp_conserved")
-        .expect("expected LCA row");
-    assert_eq!(lca_row.status, "Low_Breadth_rRNA");
+    // Note: genomics-qc v0.1.0 suppresses low-breadth Mycoplasma rRNA pileups to Clean without
+    // emitting a synthetic `Mycoplasma_spp_conserved` / `Low_Breadth_rRNA` LCA row.
+    assert!(
+        !rep_rrna
+            .all_detected
+            .iter()
+            .any(|r| r.status == "Contaminated" || r.status == "Detected"),
+        "low-breadth rRNA pileup must not emit Contaminated/Detected rows: {rep_rrna:#?}"
+    );
 
     // Case B: True Mycoplasma infection (high RPM + 0.5% species breadth)
     let mut acc_real = MicrobialAccum::new(1);
@@ -2558,17 +2562,27 @@ fn phase4_builtin_vector_cassette_screen_and_rpm_floor() {
             screen.classify_single(&read, &mut acc);
         }
         let rep = summarize_microbial_with_optional_ann(None, &acc, 100_000);
+        let vector_hits: Vec<_> = rep
+            .all_detected
+            .iter()
+            .filter(|r| {
+                r.category == MicrobialCategory::VectorCassette.as_str() && r.status == "Detected"
+            })
+            .collect();
         assert_eq!(
-            rep.vector_hits.len(),
+            vector_hits.len(),
             1,
             "expected exclusive detection of {target}, got {:?}",
-            rep.vector_hits
+            vector_hits
         );
-        assert_eq!(rep.vector_hits[0].name, target);
-        assert_eq!(rep.vector_hits[0].category, MicrobialCategory::VectorCassette);
-        assert_eq!(rep.vector_hits[0].status, "Detected");
+        assert_eq!(vector_hits[0].name, target);
+        assert_eq!(
+            vector_hits[0].category,
+            MicrobialCategory::VectorCassette.as_str()
+        );
+        assert_eq!(vector_hits[0].status, "Detected");
         assert!(
-            rep.vector_hits_summary.starts_with(&format!("{target}:")),
+            rep.vector_hits_summary.starts_with(&format!("{target}(")),
             "unexpected summary for {target}: {}",
             rep.vector_hits_summary
         );
@@ -2647,7 +2661,14 @@ fn phase4_builtin_vector_cassette_screen_and_rpm_floor() {
     )
     .unwrap();
     let rep = summarize_microbial_with_optional_ann(None, &prof.microbial, prof.total_reads);
-    let det_names: Vec<&str> = rep.vector_hits.iter().map(|r| r.name.as_str()).collect();
+    let det_names: Vec<&str> = rep
+        .all_detected
+        .iter()
+        .filter(|r| {
+            r.category == MicrobialCategory::VectorCassette.as_str() && r.status == "Detected"
+        })
+        .map(|r| r.name.as_str())
+        .collect();
     for expected in ["PuroR_pac", "dCas9_Gilbert", "mAID_IAA17", "3xFLAG_tag"] {
         assert!(
             det_names.contains(&expected),

@@ -9,8 +9,8 @@ use langur_core::align::StrandMode;
 use langur_core::index::MmapIndex;
 use loris_core::align_filter::DecoyNodeMask;
 use loris_core::fingerprint::{
-    compute_cohort_pairwise_kinship, fingerprint_sample, FingerprintConfig, FingerprintStatus,
-    SampleGenotypeVector,
+    compute_cohort_pairwise_kinship, fingerprint_sample, rna_seq_fingerprint_config,
+    FingerprintStatus, SampleGenotypeVector,
 };
 use loris_core::index_preset::{build_variant_index, variant_grade_index_config};
 use loris_core::lann::{
@@ -355,12 +355,12 @@ fn cell_line_fingerprinting_loh_mixture_novel_and_kinship() {
         let (r, a) = simulate_mixture_snp_counts(&mut rng, g, g, 0.0, 50, het_frac, 0.002);
         a549_counts.push(TrackedSiteCounts { ref_fwd: r, alt_fwd: a, ..Default::default() });
     }
-    let rep_pure = fingerprint_sample(&idx, &ann, &make_dummy_profile(a549_counts), &FingerprintConfig::default());
+    let rep_pure = fingerprint_sample(&idx, &ann, &make_dummy_profile(a549_counts), &rna_seq_fingerprint_config());
     assert_eq!(rep_pure.status, FingerprintStatus::ConfirmedMatch);
     assert_eq!(rep_pure.top_matches[0].name, "A549");
     assert!(rep_pure.top_matches[0].lod_score > 30.0);
     assert!(rep_pure.mixture.is_none());
-    assert_eq!(rep_pure.sex_qc.inferred_sex, "XY_Male");
+    assert_eq!(rep_pure.sex_qc.as_ref().unwrap().inferred_sex, "XY_Male");
 
     // Case 2: 90% A549 + 10% HeLa cross-contamination -> MUST detect CrossContaminated with HeLa & alpha ~0.10!
     let mut mix_counts = Vec::with_capacity(n_snps);
@@ -368,7 +368,7 @@ fn cell_line_fingerprinting_loh_mixture_novel_and_kinship() {
         let (r, a) = simulate_mixture_snp_counts(&mut rng, gts[2][si], gts[0][si], 0.10, 120, 0.5, 0.002);
         mix_counts.push(TrackedSiteCounts { ref_fwd: r, alt_fwd: a, ..Default::default() });
     }
-    let rep_mix = fingerprint_sample(&idx, &ann, &make_dummy_profile(mix_counts), &FingerprintConfig::default());
+    let rep_mix = fingerprint_sample(&idx, &ann, &make_dummy_profile(mix_counts), &rna_seq_fingerprint_config());
     assert_eq!(rep_mix.status, FingerprintStatus::CrossContaminated);
     assert_eq!(rep_mix.top_matches[0].name, "A549");
     let mix = rep_mix.mixture.expect("must detect 10% HeLa mixture");
@@ -402,13 +402,13 @@ fn cell_line_fingerprinting_loh_mixture_novel_and_kinship() {
         let (r, a) = simulate_mixture_snp_counts(&mut rng, g, g, 0.0, 50, 0.5, 0.002);
         novel_counts.push(TrackedSiteCounts { ref_fwd: r, alt_fwd: a, ..Default::default() });
     }
-    let rep_novel = fingerprint_sample(&idx, &ann, &make_dummy_profile(novel_counts), &FingerprintConfig::default());
+    let rep_novel = fingerprint_sample(&idx, &ann, &make_dummy_profile(novel_counts), &rna_seq_fingerprint_config());
     assert_eq!(rep_novel.status, FingerprintStatus::NovelOrUnlisted);
 
     // Case 4: Cohort pairwise kinship cleanly separates same-line vs distinct lines
-    let mut gv_a = SampleGenotypeVector { sample_name: "A549_rep1".into(), calls: Default::default() };
-    let mut gv_a2 = SampleGenotypeVector { sample_name: "A549_rep2".into(), calls: Default::default() };
-    let mut gv_b = SampleGenotypeVector { sample_name: "HeLa".into(), calls: Default::default() };
+    let mut gv_a = SampleGenotypeVector { sample_name: "A549_rep1".into(), assay_hint: "RNA-seq".into(), calls: Default::default() };
+    let mut gv_a2 = SampleGenotypeVector { sample_name: "A549_rep2".into(), assay_hint: "RNA-seq".into(), calls: Default::default() };
+    let mut gv_b = SampleGenotypeVector { sample_name: "HeLa".into(), assay_hint: "RNA-seq".into(), calls: Default::default() };
     for si in 0..n_snps {
         let k = pack_genomic_key(0, 1000 + (si as u32) * 100);
         gv_a.calls.insert(k, (gts[2][si], 0.5, 50));

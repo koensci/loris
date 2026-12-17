@@ -12,8 +12,8 @@ pub use build::{build_lann_from_files, BuildDbConfig, BuildDbStats};
 pub use format::{
     bind_lann_to_lidx, canonical_chrom, complement_base, decode_base_2bit, encode_base_2bit,
     pack_microbial_entry, unpack_microbial_kmer, unpack_microbial_taxon, write_lann,
-    AnnChromRecord, AnnHeader, AnnSectionEntry, AnnSectionTag, CellLineGenotype, CellLineRecord,
-    FpSnpRecord, GnomadSnpRecord, HotspotRecord, LannBinding, LannBuffers, MaskedRegionKind,
-    MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord, MmapAnn, RediSiteRecord,
-    SpliceFlankRecord, StrRef, LANN_MAGIC, LANN_VERSION,
+    AnnChromRecord, AnnDbKind, AnnHeader, AnnSectionEntry, AnnSectionTag, AnnSummary,
+    CellLineGenotype, CellLineRecord, FpSnpRecord, GnomadSnpRecord, HotspotRecord, LannBinding,
+    LannBuffers, MaskedRegionKind, MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord,
+    MmapAnn, RediSiteRecord, SpliceFlankRecord, StrRef, LANN_MAGIC, LANN_VERSION,
 };

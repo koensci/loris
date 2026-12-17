@@ -199,7 +199,7 @@ fn orf_nmd_escape_guarded_rescue_normal_pon_and_vcf_output() {
     // 1. Start_Proximal PTC (codon 10: pos 128 C>T)
     let a_start = orf.annotate_variant(0, 128, b"C", b"T");
     assert_eq!(a_start.consequence, CodingConsequence::NonsensePtc);
-    assert_eq!(a_start.protein_change, "p.Q10*");
+    assert_eq!(a_start.hgvsp, "p.Q10*");
     assert!(a_start.is_nmd_sensitive);
     assert_eq!(a_start.nmd_escape, NmdEscape::StartProximal);
     assert!(!a_start.is_nmd_rescue_candidate());
@@ -207,7 +207,7 @@ fn orf_nmd_escape_guarded_rescue_normal_pon_and_vcf_output() {
     // 2. True NMD-sensitive PTC (codon 80: pos 528 C>T)
     let a_nmd = orf.annotate_variant(0, 528, b"C", b"T");
     assert_eq!(a_nmd.consequence, CodingConsequence::NonsensePtc);
-    assert_eq!(a_nmd.protein_change, "p.Q80*");
+    assert_eq!(a_nmd.hgvsp, "p.Q80*");
     assert!(a_nmd.is_nmd_sensitive);
     assert_eq!(a_nmd.nmd_escape, NmdEscape::None);
     assert!(a_nmd.is_nmd_rescue_candidate());
@@ -312,7 +312,7 @@ fn orf_nmd_escape_guarded_rescue_normal_pon_and_vcf_output() {
         c_nmd.vaf
     );
     assert_eq!(c_nmd.status, VariantStatus::LowVafNmdRescue);
-    assert_eq!(c_nmd.orf.protein_change, "p.Q80*");
+    assert_eq!(c_nmd.orf.hgvsp, "p.Q80*");
 
     let c_start = calls.iter().find(|c| c.pos == 218).expect("pos 218 observed");
     assert!(

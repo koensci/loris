@@ -14,13 +14,15 @@ use crate::align_filter::{
 };
 use crate::cnv::builtin_masked_loci_label;
 use crate::error::Result;
-use crate::fingerprint::ln_betabinom_pmf;
 use crate::lann::format::{
     canonical_chrom, complement_base, decode_base_2bit, LannBinding, MmapAnn, GNOMAD_FLAG_COMMON_BAF,
 };
 use crate::pileup::{unpack_genomic_key, AlleleObsStore, ProfileResult};
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
+use genomics_core::stats::{
+    benjamini_hochberg as core_bh, chi2_sf as core_chi2_sf, log_beta_binomial_pmf,
+};
 use langur_core::align::extend::min_valid_score;
 use langur_core::align::{
     align_paired_reads, align_single_read, AlignConfig, AlignScratch, PairedAlignOutcome,
@@ -491,7 +493,7 @@ fn calibrate_sample_ase_null(counts: &[(u32, u32)]) -> (f64, f64) {
     let eval_rho = |rho: f64| -> f64 {
         let mut ll = 0.0f64;
         for &(k, n) in cal_slice.iter().step_by(step) {
-            ll += ln_betabinom_pmf(k, n, p_alt0, rho);
+            ll += log_beta_binomial_pmf(k, n, p_alt0, rho);
         }
         ll
     };
@@ -511,36 +513,19 @@ fn calibrate_sample_ase_null(counts: &[(u32, u32)]) -> (f64, f64) {
     (p_alt0, rho_hat)
 }
 
-/// Upper-tail chi-square p-value for `df` degrees of freedom (`df >= 1`).
+/// Upper-tail chi-square p-value for `df` degrees of freedom (`df >= 1`), backed by `genomics-core`.
+#[inline]
 pub fn chi2_sf(stat: f64, df: usize) -> f64 {
     if !stat.is_finite() || stat <= 0.0 || df == 0 {
         return 1.0;
     }
-    use statrs::distribution::{ChiSquared, ContinuousCDF};
-    match ChiSquared::new(df as f64) {
-        Ok(dist) => dist.sf(stat).clamp(1e-300, 1.0),
-        Err(_) => 1.0,
-    }
+    core_chi2_sf(stat, df as f64).clamp(1e-300, 1.0)
 }
 
-/// Benjamini-Hochberg FDR adjustment preserving original index order.
+/// Benjamini-Hochberg FDR adjustment preserving original index order (backed by `genomics-core`).
+#[inline]
 pub fn benjamini_hochberg(pvals: &[f64]) -> Vec<f64> {
-    let m = pvals.len();
-    if m == 0 {
-        return Vec::new();
-    }
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&a, &b| pvals[a].total_cmp(&pvals[b]));
-    let mut fdr = vec![1.0f64; m];
-    let mut running_min = 1.0f64;
-    for rank_rev in (0..m).rev() {
-        let idx = order[rank_rev];
-        let rank = (rank_rev + 1) as f64;
-        let q = (pvals[idx] * (m as f64) / rank).min(1.0);
-        running_min = running_min.min(q);
-        fdr[idx] = running_min;
-    }
-    fdr
+    core_bh(pvals)
 }
 
 /// Run empirical Beta-Binomial SNP-level and gene-level ASE calling from a `ProfileResult`.
@@ -675,8 +660,8 @@ pub fn call_ase<A: AlleleObsStore>(
 
     for h in raw_hets {
         let p_hat = ((h.alt_count as f64) / (h.dp as f64)).clamp(1e-6, 1.0 - 1e-6);
-        let ll0 = ln_betabinom_pmf(h.alt_count, h.dp, null_alt_frac, rho_hat);
-        let ll1 = ln_betabinom_pmf(h.alt_count, h.dp, p_hat, rho_hat);
+        let ll0 = log_beta_binomial_pmf(h.alt_count, h.dp, null_alt_frac, rho_hat);
+        let ll1 = log_beta_binomial_pmf(h.alt_count, h.dp, p_hat, rho_hat);
         let lrt = (2.0 * (ll1 - ll0)).max(0.0);
         let pval = chi2_sf(lrt, 1);
         snp_pvals.push(pval);
@@ -771,10 +756,10 @@ pub fn call_ase<A: AlleleObsStore>(
     }
 }
 
-/// Write SNP-level ASE table (`<prefix>.ase.snps.tsv.gz`).
+/// Write tabix-indexable BGZF SNP-level ASE table (`<prefix>.ase.snps.tsv.gz`).
 pub fn write_ase_snps_tsv_gz(path: &Path, res: &AseResult) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tGene_ID\tGene_Name\tRef_Count\tAlt_Count\tDP\tAlt_Frac\tLog2_Alt_Ref\tLRT\tPvalue\tFDR\tMasked_Region"
@@ -800,14 +785,14 @@ pub fn write_ase_snps_tsv_gz(path: &Path, res: &AseResult) -> Result<()> {
             s.masked_region.as_deref().unwrap_or("."),
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }
 
-/// Write gene-level ASE summary table (`<prefix>.ase.genes.tsv.gz`).
+/// Write tabix-indexable BGZF gene-level ASE summary table (`<prefix>.ase.genes.tsv.gz`).
 pub fn write_ase_genes_tsv_gz(path: &Path, res: &AseResult) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Chrom\tGene_ID\tGene_Name\tNum_SNPs\tTotal_DP\tMean_Abs_Dev\tMax_Abs_Dev\tCombined_LRT\tPvalue\tFDR\tSignificant"
@@ -829,6 +814,6 @@ pub fn write_ase_genes_tsv_gz(path: &Path, res: &AseResult) -> Result<()> {
             g.significant,
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }

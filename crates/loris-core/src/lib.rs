@@ -1,7 +1,7 @@
 //! Loris core library: single-pass zero-BAM genomic profiling directly from bulk RNA-seq FASTQs
 //! on top of Langur `.lidx v2` splice graphs and `.lann v1` companion annotation databases.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod align_filter;
 pub mod ase;

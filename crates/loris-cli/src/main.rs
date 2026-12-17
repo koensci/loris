@@ -1,10 +1,9 @@
 //! Loris CLI: single-pass zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
 use flate2::read::MultiGzDecoder;
-use flate2::write::GzEncoder;
 use flate2::Compression;
 use langur_core::align::StrandMode;
 use langur_core::discover::DiscoverConfig;
@@ -28,9 +27,10 @@ use loris_core::compare::{
 };
 use loris_core::fingerprint::{
     compute_cohort_pairwise_kinship, fingerprint_sample, infer_genetic_sex, read_fp_sites_tsv_gz,
-    write_fp_sites_tsv_gz, FingerprintConfig, PairwiseKinshipRow, SampleFingerprintReport,
-    SampleGenotypeVector, SexQcReport,
+    rna_seq_fingerprint_config, write_fingerprint_tsv, write_fp_sites_tsv_gz, PairwiseKinshipRow,
+    SampleFingerprintReport, SampleGenotypeVector, SampleGenotypeVectorExt, SexQcReport,
 };
+use loris_core::io::BgzfWriter;
 use loris_core::fusion::{
     extract_fusion_candidates, finalize_fusion_candidates, write_fusions_tsv, FusionConfig,
     StagedFusionCandidates,
@@ -582,7 +582,7 @@ fn write_gene_tpm_tsv_gz(
     profile: &ProfileResult<CompactAlleleObsMap>,
 ) -> Result<()> {
     let f = File::create(tpm_path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(f, Compression::fast());
     writeln!(w, "Gene_ID\tGene_Name\tChrom\tStrand\tCounts\tTPM")?;
     let chroms = idx.chroms();
     for (gid, g) in idx.genes().iter().enumerate() {
@@ -599,7 +599,7 @@ fn write_gene_tpm_tsv_gz(
             profile.vbem.gene_tpm[gid]
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }
 
@@ -711,7 +711,7 @@ fn run_non_orf_tail_outputs(
     let run_fp = || -> Result<(VariantCallConfig, Option<SampleFingerprintReport>, Option<SexQcReport>)> {
         let mut eff_var_cfg = var_cfg.clone();
         let (fp_rep_opt, sex_opt) = if let Some(a) = ann {
-            let fp = fingerprint_sample(idx, a, profile, &FingerprintConfig::default());
+            let fp = fingerprint_sample(idx, a, profile, &rna_seq_fingerprint_config());
             eff_var_cfg.sample_contam_alpha = fp.ref_free_contam.estimated_alpha;
             (Some(fp), None)
         } else {
@@ -1094,6 +1094,12 @@ fn finish_orf_profile_outputs(
         };
 
         if let Some(fp_rep) = fp_rep_opt {
+            let fp_sex = SexQcReport::from(
+                fp_rep
+                    .sex_qc
+                    .as_ref()
+                    .expect("fingerprint_sample always populates sex_qc"),
+            );
             let top_name = fp_rep
                 .top_matches
                 .first()
@@ -1183,12 +1189,12 @@ fn finish_orf_profile_outputs(
                 cnv_arms_len,
                 focal_amps,
                 top_amplicon,
-                fp_rep.sex_qc.inferred_sex,
-                fp_rep.sex_qc.chry_tpm_sum,
-                fp_rep.sex_qc.xist_tpm,
-                fp_rep.sex_qc.chrx_het_rate,
-                fp_rep.sex_qc.chrx_het_snps,
-                fp_rep.sex_qc.chrx_covered_snps,
+                fp_sex.inferred_sex,
+                fp_sex.chry_tpm_sum,
+                fp_sex.xist_tpm,
+                fp_sex.chrx_het_rate,
+                fp_sex.chrx_het_snps,
+                fp_sex.chrx_covered_snps,
                 fp_rep.status.as_str(),
                 fp_rep.sites_covered,
                 fp_rep.total_fp_snps,
@@ -1208,30 +1214,7 @@ fn finish_orf_profile_outputs(
             )?;
 
             let fp_path = PathBuf::from(format!("{}.fingerprint.tsv", out_prefix.display()));
-            let mut fw = BufWriter::new(File::create(&fp_path)?);
-            writeln!(
-                fw,
-                "Rank\tModel_ID\tCell_Line\tPatient_ID\tLineage\tSynonyms\tLOD\tConcordance\tOpp_Hom\tOpp_Hom_Rate\tSites_Compared\tStatus"
-            )?;
-            for (rank, m) in fp_rep.top_matches.iter().enumerate() {
-                writeln!(
-                    fw,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.4}\t{}\t{:.4}\t{}\t{}",
-                    rank + 1,
-                    m.model_id,
-                    m.name,
-                    m.patient_id,
-                    m.lineage,
-                    m.synonyms,
-                    m.lod_score,
-                    m.concordance,
-                    m.opp_hom_count,
-                    m.opp_hom_rate,
-                    m.sites_compared,
-                    fp_rep.status.as_str(),
-                )?;
-            }
-            fw.flush()?;
+            write_fingerprint_tsv(&fp_path, sample_name, &fp_rep)?;
 
             summary_row = CohortSampleSummary {
                 sample: sample_name.to_owned(),
@@ -1239,7 +1222,7 @@ fn finish_orf_profile_outputs(
                 mapped_pct,
                 variant_pass_pct: pass_pct,
                 strand: metrics.resolved_strand_mode.short_code().to_owned(),
-                inferred_sex: fp_rep.sex_qc.inferred_sex.to_owned(),
+                inferred_sex: fp_sex.inferred_sex.to_owned(),
                 fp_status: fp_rep.status.as_str().to_owned(),
                 fp_top_match: top_name.to_owned(),
                 fp_top_lod: top_lod.clone(),
@@ -1275,7 +1258,7 @@ fn finish_orf_profile_outputs(
             };
             summary_line = format!(
                 "sex={} fp={} ({} LOD={}) mix={}{} pass_snvs={} pass_indels={} fusions={} ase_genes={} cis_asts={} cnv_arms={} amps={}",
-                fp_rep.sex_qc.inferred_sex,
+                fp_sex.inferred_sex,
                 fp_rep.status.as_str(),
                 top_name,
                 top_lod,
@@ -1835,21 +1818,21 @@ fn run(cli: Cli) -> Result<()> {
 
         Commands::InspectDb { db, lidx } => {
             let ann = MmapAnn::open(&db)?;
-            let h = ann.header();
+            let s = ann.summary();
             println!(
-                "Loris .lann v{} ({:.2} MB) | chroms={} gnomad={} redi={} hotspots={} fp_snps={} cell_lines={} masks={} flanks={} microbial_taxa={} microbial_kmers={} (k={} stride={})",
-                h.format_version,
+                "{} ({:.2} MB) | chroms={} gnomad={} redi={} hotspots={} fp_snps={} cell_lines={} masks={} flanks={} microbial_taxa={} microbial_kmers={} (k={} stride={})",
+                s.kind.as_str(),
                 (ann.file_size_bytes() as f64) / (1024.0 * 1024.0),
-                h.num_chroms,
-                h.num_gnomad_snps,
-                h.num_redi_sites,
-                h.num_hotspots,
-                h.num_fp_snps,
-                h.num_cell_lines,
-                h.num_masked_regions,
-                h.num_splice_flanks,
-                h.num_microbial_taxa,
-                h.num_microbial_kmers,
+                s.num_chroms,
+                s.num_gnomad_snps,
+                s.num_redi_sites,
+                s.num_hotspots,
+                s.num_fp_snps,
+                s.num_cell_lines,
+                s.num_masked_regions,
+                s.num_splice_flanks,
+                s.num_microbial_taxa,
+                s.num_microbial_kmers,
                 ann.microbial_k(),
                 1u32 << ann.microbial_stride_shift().min(12),
             );
@@ -1871,7 +1854,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!(
                     "Index binding OK: matched_chroms={}/{} | ref_sites_checked={} ref_mismatches={}",
                     matched_chroms,
-                    h.num_chroms,
+                    s.num_chroms,
                     binding.ref_sites_checked,
                     binding.ref_sites_mismatched,
                 );

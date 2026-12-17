@@ -92,17 +92,11 @@ impl<T> BoundedWorkQueue<T> {
     }
 }
 
-/// Default records per chunk (4,096 pairs × ~300 B × 2 mates ≈ 2.45 MB/chunk pair).
-pub const DEFAULT_CHUNK_SIZE: usize = 4_096;
+/// Default records per chunk (re-exported from [`genomics_core::io::fastq`]).
+pub use genomics_core::io::fastq::{recommended_pool_capacity, DEFAULT_CHUNK_SIZE};
 
 /// Single-layer 2 MB streaming buffer size.
 const STREAM_BUF_BYTES: usize = 2 * 1024 * 1024;
-
-/// Recommended bounded chunk pool capacity (`n_threads + 6`) to keep FASTQ RSS under ~50–70 MB.
-#[inline]
-pub fn recommended_pool_capacity(n_threads: usize) -> usize {
-    n_threads.max(1) + 6
-}
 
 /// Flat-buffer FASTQ chunk storing ONLY sequences and Phred qualities (zero read-ID allocations),
 /// sharing a single `offsets` vector because `seq.len() == qual.len()` for every record.

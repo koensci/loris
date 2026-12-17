@@ -9,17 +9,16 @@ use crate::lann::format::{
     canonical_chrom, complement_base, encode_base_2bit, pack_microbial_entry, write_lann,
     AnnChromRecord, CellLineGenotype, CellLineRecord, FpSnpRecord, GnomadSnpRecord, HotspotRecord,
     LannBuffers, MaskedRegionKind, MaskedRegionRecord, MicrobialCategory, MicrobialTaxonRecord,
-    RediSiteRecord, SpliceFlankRecord, StrRef, CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_UNKNOWN,
-    CELLLINE_SEX_XX, CELLLINE_SEX_XY, FLAG_HAS_MICROBIAL, FLAG_HAS_SPLICE_FLANKS,
-    FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX, GNOMAD_FLAG_COMMON_BAF, GNOMAD_FLAG_POP_BALANCED,
-    HOTSPOT_FLAG_CANCER_HOTSPOT, HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_CLINVAR_PATH,
-    HOTSPOT_FLAG_CUSTOM, HOTSPOT_FLAG_INDEL, HOTSPOT_FLAG_TSG_NMD_RESCUE,
+    RediSiteRecord, SpliceFlankRecord, CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_UNKNOWN,
+    CELLLINE_SEX_XX, CELLLINE_SEX_XY, FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX, GNOMAD_FLAG_COMMON_BAF,
+    GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT, HOTSPOT_FLAG_CIVIC,
+    HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_CUSTOM, HOTSPOT_FLAG_INDEL,
+    HOTSPOT_FLAG_TSG_NMD_RESCUE, LANN_FLAG_HAS_MICROBIAL, LANN_FLAG_HAS_SPLICE_FLANKS,
 };
-use crate::microbial::{
-    for_each_sampled_canonical_kmer, is_informative_kmer, mix64, DEFAULT_MICROBIAL_K,
-    DEFAULT_MICROBIAL_STRIDE_SHIFT,
-};
+use crate::microbial::{DEFAULT_MICROBIAL_K, DEFAULT_MICROBIAL_STRIDE_SHIFT};
 use flate2::read::MultiGzDecoder;
+use genomics_core::container::StringPoolBuilder;
+use genomics_core::seq::{for_each_sampled_canonical_kmer, is_informative_kmer, mix64};
 use langur_core::index::MmapIndex;
 use langur_core::io::fasta::StreamingFastaReader;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -143,34 +142,6 @@ fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>> {
         )))
     } else {
         Ok(Box::new(BufReader::with_capacity(256 * 1024, f2)))
-    }
-}
-
-struct StringPoolBuilder {
-    bytes: Vec<u8>,
-    cache: FxHashMap<String, StrRef>,
-}
-
-impl StringPoolBuilder {
-    fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            cache: FxHashMap::default(),
-        }
-    }
-
-    fn intern(&mut self, s: &str) -> StrRef {
-        if let Some(&r) = self.cache.get(s) {
-            return r;
-        }
-        let off = self.bytes.len() as u32;
-        self.bytes.extend_from_slice(s.as_bytes());
-        let r = StrRef {
-            offset: off,
-            len: s.len() as u32,
-        };
-        self.cache.insert(s.to_owned(), r);
-        r
     }
 }
 
@@ -1059,7 +1030,7 @@ fn builtin_grch38_masked_regions(chroms: &mut ChromRegistry) -> Vec<RawMaskedReg
             chrom_id: chroms.get_or_insert(ch),
             start: s,
             end: e,
-            kind: kind as u32,
+            kind: kind.to_lann_u32(),
             label: lbl.to_owned(),
         })
         .collect()
@@ -1102,11 +1073,11 @@ fn ingest_masked_regions(
             .to_ascii_lowercase()
             .as_str()
         {
-            s if s.contains("imprint") => MaskedRegionKind::Imprinted as u32,
-            s if s.contains("hla") || s.contains("mhc") => MaskedRegionKind::Hla as u32,
-            s if s.contains("ig") || s.contains("tcr") => MaskedRegionKind::IgTcr as u32,
-            s if s.contains("chrx") => MaskedRegionKind::ChrXClonal as u32,
-            _ => MaskedRegionKind::LowMappability as u32,
+            s if s.contains("imprint") => MaskedRegionKind::Imprinted.to_lann_u32(),
+            s if s.contains("hla") || s.contains("mhc") => MaskedRegionKind::Hla.to_lann_u32(),
+            s if s.contains("ig") || s.contains("tcr") => MaskedRegionKind::IgTcr.to_lann_u32(),
+            s if s.contains("chrx") => MaskedRegionKind::ChrXClonal.to_lann_u32(),
+            _ => MaskedRegionKind::LowMappability.to_lann_u32(),
         };
         out.push(RawMaskedRegion {
             chrom_id: chroms.get_or_insert(cols[0]),
@@ -1388,10 +1359,10 @@ pub fn build_lann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
         .map(|h| HotspotRecord {
             chrom_id: h.chrom_id,
             pos: h.pos,
-            ref_seq: pool.intern(&h.ref_seq),
-            alt_seq: pool.intern(&h.alt_seq),
-            gene_name: pool.intern(&h.gene_name),
-            label: pool.intern(&h.label),
+            ref_seq: pool.push(&h.ref_seq),
+            alt_seq: pool.push(&h.alt_seq),
+            gene_name: pool.push(&h.gene_name),
+            label: pool.push(&h.label),
             flags: h.flags,
             _pad: 0,
         })
@@ -1404,7 +1375,7 @@ pub fn build_lann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
             start: m.start,
             end: m.end,
             kind: m.kind,
-            label: pool.intern(&m.label),
+            label: pool.push(&m.label),
         })
         .collect();
 
@@ -1435,15 +1406,15 @@ pub fn build_lann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
         }
         cell_line_genotypes.extend_from_slice(&packed);
 
-        cell_lines.push(CellLineRecord {
-            model_id: pool.intern(&meta.model_id),
-            name: pool.intern(&meta.name),
-            patient_id: pool.intern(&meta.patient_id),
-            lineage: pool.intern(&meta.lineage),
-            synonyms: pool.intern(&meta.synonyms),
+        cell_lines.push(CellLineRecord::new_lann(
+            pool.push(&meta.model_id),
+            pool.push(&meta.name),
+            pool.push(&meta.patient_id),
+            pool.push(&meta.lineage),
+            pool.push(&meta.synonyms),
             gt_byte_offset,
-            flags: meta.flags,
-        });
+            meta.flags,
+        ));
     }
 
     // Build per-chrom index slices.
@@ -1461,8 +1432,8 @@ pub fn build_lann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
         let (fl_off, fl_cnt) = chrom_range(&splice_flanks, cid, |r| r.chrom_id);
 
         chrom_recs.push(AnnChromRecord {
-            name: pool.intern(raw_name),
-            canonical_name: pool.intern(canon_name),
+            name: pool.push(raw_name),
+            canonical_name: pool.push(canon_name),
             gnomad_offset: g_off,
             gnomad_count: g_cnt,
             redi_offset: r_off,
@@ -1496,17 +1467,17 @@ pub fn build_lann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
         };
 
     let mut flags = if !splice_flanks.is_empty() {
-        FLAG_HAS_SPLICE_FLANKS
+        LANN_FLAG_HAS_SPLICE_FLANKS
     } else {
         0
     };
     if !microbial_taxa.is_empty() && !microbial_kmers.is_empty() {
-        flags |= FLAG_HAS_MICROBIAL;
+        flags |= LANN_FLAG_HAS_MICROBIAL;
     }
     let bufs = LannBuffers {
         flags,
         gt_stride_bytes,
-        string_pool: pool.bytes,
+        string_pool: pool.into_bytes(),
         chroms: chrom_recs,
         gnomad_snps,
         redi_sites,
@@ -1784,8 +1755,8 @@ fn build_microbial_section(
         .iter()
         .enumerate()
         .map(|(i, e)| MicrobialTaxonRecord {
-            name: pool.intern(&e.name),
-            accession: pool.intern(&e.accession),
+            name: pool.push(&e.name),
+            accession: pool.push(&e.accession),
             category: e.category as u32,
             indexed_kmers: per_taxon_counts[i],
         })

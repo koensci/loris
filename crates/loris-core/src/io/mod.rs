@@ -7,3 +7,4 @@ pub use fastq::{
     recommended_pool_capacity, PairedQualFastqReader, QualFastqChunk, QualFastqReader,
     DEFAULT_CHUNK_SIZE,
 };
+pub use genomics_core::io::bgzf::BgzfWriter;

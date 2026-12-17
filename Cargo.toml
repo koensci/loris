@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
@@ -19,13 +19,14 @@ bytemuck = { version = "1.21", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.4"
 flate2 = { version = "1.0", default-features = false, features = ["zlib-ng"] }
-langur-core = "1.6.2"
+genomics-anno = "0.1.1"
+genomics-core = "0.1.1"
+genomics-qc = "0.1.1"
+langur-core = "1.7.0"
 memchr = "2.8"
-memmap2 = "0.9"
 rayon = "1.10"
 rustc-hash = "2.1"
 smallvec = "1.13"
-statrs = "0.18"
 thiserror = "2.0"
 
 # Dev dependencies

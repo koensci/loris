@@ -12,11 +12,10 @@ use crate::cnv::builtin_masked_loci_label;
 use crate::error::Result;
 use crate::lann::format::{canonical_chrom, decode_base_2bit};
 use crate::pileup::{unpack_genomic_key, AlleleObsStore, ProfileResult, UniqueStartTracker};
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use genomics_core::io::bgzf::BgzfWriter;
 use langur_core::index::MmapIndex;
 use rustc_hash::FxHashMap;
-use statrs::function::gamma::ln_gamma;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Write};
@@ -697,36 +696,11 @@ pub struct CisSpliceCall {
     pub significant: bool,
 }
 
+/// Exact two-sided Fisher's exact test p-value for a 2×2 contingency table `[[a, b], [c, d]]`
+/// (backed by `genomics_core::stats::fisher_exact_2x2`).
 #[inline]
-fn ln_choose(n: u32, k: u32) -> f64 {
-    if k > n {
-        return f64::NEG_INFINITY;
-    }
-    ln_gamma((n + 1) as f64) - ln_gamma((k + 1) as f64) - ln_gamma((n - k + 1) as f64)
-}
-
-/// Exact two-sided Fisher's exact test p-value for a 2×2 contingency table `[[a, b], [c, d]]`.
 pub fn fisher_exact_2x2(a: u32, b: u32, c: u32, d: u32) -> f64 {
-    let r1 = a + b;
-    let r2 = c + d;
-    let c1 = a + c;
-    let n = r1 + r2;
-    if n == 0 || r1 == 0 || r2 == 0 || c1 == 0 || (b + d) == 0 {
-        return 1.0;
-    }
-    let lo = c1.saturating_sub(r2);
-    let hi = r1.min(c1);
-    let denom = ln_choose(n, c1);
-    let ln_p_obs = ln_choose(r1, a) + ln_choose(r2, c1 - a) - denom;
-
-    let mut p_sum = 0.0f64;
-    for x in lo..=hi {
-        let ln_p = ln_choose(r1, x) + ln_choose(r2, c1 - x) - denom;
-        if ln_p <= ln_p_obs + 1e-12 {
-            p_sum += ln_p.exp();
-        }
-    }
-    p_sum.clamp(1e-300, 1.0)
+    genomics_core::stats::fisher_exact_2x2(a, b, c, d).clamp(1e-300, 1.0)
 }
 
 fn format_jnc_genomic(idx: &MmapIndex, jnc: SpliceJncKey) -> String {
@@ -1029,10 +1003,10 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
     calls
 }
 
-/// Write cis-linked splice-altering variant table (`<prefix>.cis_splice.tsv.gz`).
+/// Write tabix-indexable BGZF cis-linked splice-altering variant table (`<prefix>.cis_splice.tsv.gz`).
 pub fn write_cis_splice_tsv_gz(path: &Path, calls: &[CisSpliceCall]) -> Result<()> {
     let f = File::create(path)?;
-    let mut w = BufWriter::new(GzEncoder::new(f, Compression::fast()));
+    let mut w = BgzfWriter::new(BufWriter::new(f), Compression::fast());
     writeln!(
         w,
         "Chrom\tPos\tRef\tAlt\tGene_ID\tGene_Name\tAnchor_Kind\tJnc1\tJnc2\tRef_J1\tAlt_J1\tRef_J2\tAlt_J2\tPSI_Ref\tPSI_Alt\tDeltaPsi_Cis\tPvalue\tFDR\tSignificant"
@@ -1062,6 +1036,6 @@ pub fn write_cis_splice_tsv_gz(path: &Path, calls: &[CisSpliceCall]) -> Result<(
             c.significant,
         )?;
     }
-    w.flush()?;
+    w.finish()?;
     Ok(())
 }

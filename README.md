@@ -1,10 +1,10 @@
-# Loris (`loris`)
+# Loris
 
 <img src="docs/figures/loris_logo.png" align="right" width="165" alt="Loris logo" />
 
 **Single-pass, zero-BAM genomic profiling directly from bulk RNA-seq FASTQs.**
 
-Built in safe pure Rust (`#![deny(unsafe_code)]`) on top of [Langur](https://github.com/koensci/langur)'s zero-copy memory-mapped Contiguous Splice Graph (`.lidx v2`) engine (`langur-core = "1.6.1"`), **Loris** consolidates multi-tool `STAR` + BAM + `GATK` + `Arriba` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines into a single streaming FASTQ pass (**~18 s per 10M 2×150 bp PE pairs joint with full Langur `quant` + `--xeno-filter` at `-t 16`**, `~1.36–1.69 GB` dirty footprint / `3.5–4.2 GB` RSS including mmap'd indexes, **0 GB intermediate BAMs**), and supports direct zero-disk piping from `sracha` (`--interleaved -1 -` / `-1 -`).
+Built in safe pure Rust (`#![forbid(unsafe_code)]`, zero direct `memmap2`) on top of [Langur](https://github.com/koensci/langur)'s zero-copy memory-mapped Contiguous Splice Graph (`.lidx v2`) engine (`langur-core = "1.7.0"`) and [`genomics-rs`](https://github.com/koensci/genomics-rs) (`0.1.1`), **Loris** consolidates multi-tool `STAR` + BAM + `GATK` + `Arriba` + `STAR-WASP` + `RNAseqCNV` + `Somalier` pipelines into a single streaming FASTQ pass (**`35.47 s` profile on 32.0M `2×150 bp` PE `GM12878` pairs at `-t 12` (`1.79×` faster, `−116 MB` dirty RSS)**; **~14–18 s per 10M PE pairs joint with full Langur `quant` + `--xeno-filter` at `-t 16`**, `~1.34–1.65 GB` dirty footprint / `2.9–3.5 GB` RSS including mmap'd indexes, **0 GB intermediate BAMs**), and supports direct zero-disk piping from `sracha` (`--interleaved -1 -` / `-1 -`).
 
 <br clear="right" />
 
@@ -65,8 +65,8 @@ Evaluated on native Apple Silicon (`arm64`, 16 CPUs, 64 GB RAM, `-t 16`) against
 
 | Caller | Mode | SNV Prec (Non-A>G/T>C) | SNV Rec | SNV F1 | Indel Prec | Indel Rec | Indel F1 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Loris `v0.3.0-dev` + `.xeno`** | Germline-matched (`VAF >= 20%`) | **`95.90%`** (`97.15%`) | `96.31%` | **`96.10%`** | `86.92%` | `87.38%` | **`87.15%`** |
-| **Loris `v0.3.0-dev` + `.xeno`** | Default somatic (`VAF >= 5%`) | `84.82%` (`88.09%`) | **`97.13%`** | `90.56%` | `75.33%` | `88.31%` | `81.31%` |
+| **Loris `v0.3.0` + `.xeno`** | Germline-matched (`VAF >= 20%`) | **`95.90%`** (`97.15%`) | `96.31%` | **`96.10%`** | `86.92%` | `87.38%` | **`87.15%`** |
+| **Loris `v0.3.0` + `.xeno`** | Default somatic (`VAF >= 5%`) | `84.82%` (`88.09%`) | **`97.13%`** | `90.56%` | `75.33%` | `88.31%` | `81.31%` |
 | **`STAR 2.7.11b + GATK HC`** | Diploid germline (`175.9 min`) | `88.45%` (`96.10%`) | `95.83%` | `91.99%` | `56.52%` | **`96.17%`** | `71.20%` |
 | **`STAR 2.7.11b + bcftools`** | Diploid germline (`45.2 min`) | `84.57%` (`96.11%`) | `97.36%` | `90.52%` | **`89.99%`** | `79.83%` | `84.61%` |
 
@@ -78,7 +78,7 @@ Measured at `-t 16` across `HCC827`, `H1975`, `H2228`, `H146`, `H69`, and `SHP77
 
 | Task / Metric | **Loris (single-pass, zero-BAM)** | Multi-tool BAM Competitors |
 | :--- | :--- | :--- |
-| **Total wall-clock (all 6 lines, all modules)** | **`5.9 min`** (`~58.7 s`/line, `v0.2.3`; `1.19–1.24×` faster in `v0.3.0-dev`) | `56.4 min` (`STAR` alone) / `66.2 min` (`STAR+Arriba`) / `359 min` (`STAR+GATK`) |
+| **Total wall-clock (all 6 lines, all modules)** | **`5.9 min`** (`~58.7 s`/line, `v0.2.3`; `1.79×` faster GM12878 profiling in `v0.3.0`) | `56.4 min` (`STAR` alone) / `66.2 min` (`STAR+Arriba`) / `359 min` (`STAR+GATK`) |
 | **Peak RAM / Intermediate BAM disk** | **`1.62 GB` dirty (`4.22 GB` RSS incl. mmap) / `0.0 GB` BAMs** | `38–59 GB` RSS / `92.6 GB` BAMs |
 | **Callable DNA somatic SNV recall (`DP >= 10`, `n=660`)** | **`96.1%`** (`634/660`, `223.2k` SNVs, `Ti/Tv 2.28`, `33.1%` A>G+T>C) | `STAR+GATK`: `90.5%` (`p = 3.76e-5`, `546.6k` SNVs) · `STAR+bcftools`: `81.4%` (`1.61M` SNVs) |
 | **DepMap strong fusions (`J+S >= 20`, `n=34`)** | **`26/34` (`76.5%`)**, `213` PASS total (`EML4::ALK` High In_Frame, `0` blacklist) | `STAR+Arriba v2.4.0`: `25/34` (`73.5%`, `p = 1.0`), `744` PASS (`3.49×` higher burden, 55 MB blacklist) |
@@ -232,4 +232,4 @@ loris compare -t 8 \
 
 ## License
 
-MIT License — see [LICENSE](https://github.com/koensci/loris/blob/main/LICENSE). Built on top of [`langur-core`](https://github.com/koensci/langur) (MIT).
+MIT License — see [LICENSE](https://github.com/koensci/loris/blob/main/LICENSE). Built on top of [`langur-core`](https://github.com/koensci/langur) and [`genomics-rs`](https://github.com/koensci/genomics-rs) (MIT).
