@@ -15,6 +15,10 @@ pub use genomics_qc::cohort::{
     discover_cohort_samples, parse_qc_tsv, run_cohort_qc, CohortKinshipRow, CohortQcConfig,
     CohortQcStats, CohortSampleInput, CANONICAL_QC_COLUMNS,
 };
+pub use genomics_qc::fastq_qc::{
+    scan_fastq_qc, write_fastq_qc_outputs, FastqQcConfig, FastqQcExternalPanels, FastqQcInput,
+    FastqQcOutputPaths, FastqQcReport, QcAssayMode,
+};
 pub use genomics_qc::fingerprint::{
     authenticate_sample, builtin_depmap_panel, classify_cohort_relationship,
     compute_cohort_pairwise_kinship, write_fingerprint_tsv, write_kinship_tsv, AssayProfile,
@@ -57,6 +61,12 @@ impl FingerprintPanel for MmapAnn {
             .map(String::as_str)
             .unwrap_or(".");
         (cname, fp.pos)
+    }
+
+    #[inline]
+    fn snp_ref_alt_bases(&self, snp_idx: usize) -> Option<(u8, u8)> {
+        let fp = &self.fp_snps()[snp_idx];
+        Some((fp.ref_base(), fp.alt_base()))
     }
 
     #[inline]

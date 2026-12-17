@@ -1178,3 +1178,255 @@ fn cli_profile_builtin_qc_default_determinism_and_no_qc_opt_out() {
     assert_eq!(ncol("Mycoplasma_Status"), "NA");
     assert_eq!(ncol("Vector_Hits"), "NA");
 }
+
+#[test]
+fn cli_index_sj_and_pas_supplementation_preserves_variant_decoys() {
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1218);
+    let mut chr1 = rng.random_dna(8000);
+
+    // Annotated Gene 1 (+ strand): E1 [501..800], E2 [2001..2400]
+    // Cryptic exon in intron 1: [1101..1200] (GT/AG introns 801..1100 and 1201..2000)
+    // Orphan intronic spliced-IPA acceptor at 1501 bounded by PAS at 1620
+    chr1[800..802].copy_from_slice(b"GT");
+    chr1[1098..1100].copy_from_slice(b"AG");
+    chr1[1200..1202].copy_from_slice(b"GT");
+    chr1[1498..1500].copy_from_slice(b"AG");
+    chr1[1998..2000].copy_from_slice(b"AG");
+
+    // Processed pseudogene decoy copy of Gene 1 spliced sequence placed at [5001..5700] with 1 PSV
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&chr1[500..800]);
+    pseudo.extend_from_slice(&chr1[2000..2400]);
+    pseudo[150] = if pseudo[150] == b'A' { b'G' } else { b'A' };
+    chr1[5000..5700].copy_from_slice(&pseudo);
+
+    let fa_p = dir.path().join("genome.fa");
+    let gtf_p = dir.path().join("genes.gtf");
+    std::fs::write(
+        &fa_p,
+        format!(">chr1\n{}\n", std::str::from_utf8(&chr1).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        &gtf_p,
+        "chr1\tsim\texon\t501\t800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n\
+         chr1\tsim\texon\t2001\t2400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+
+    // Novel splice-junction table (`loris --emit-novel-sj` / `langur discover` TSV format):
+    // 1. Cryptic exon cassette junctions (801..1100 and 1201..2000)
+    // 2. Orphan intronic spliced-IPA junction (801..1500) to be bounded by `--pas` BED
+    let sj_p = dir.path().join("novel.sj.tsv");
+    std::fs::write(
+        &sj_p,
+        "Chrom\tIntron_Start\tIntron_End\tStrand\tReads\n\
+         chr1\t801\t1100\t+\t12\n\
+         chr1\t1201\t2000\t+\t11\n\
+         chr1\t801\t1500\t+\t9\n",
+    )
+    .unwrap();
+    let pas_p = dir.path().join("novel.pas.bed");
+    std::fs::write(&pas_p, "chr1\t1615\t1625\tIPA_PAS\t10.0\t+\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_loris");
+    let base_lidx = dir.path().join("base.lidx");
+    let aug_lidx = dir.path().join("aug.lidx");
+
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "index",
+            "--fasta",
+            fa_p.to_str().unwrap(),
+            "--gtf",
+            gtf_p.to_str().unwrap(),
+            "--k",
+            "13",
+            "--w",
+            "5",
+            "-o",
+            base_lidx.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "index",
+            "--fasta",
+            fa_p.to_str().unwrap(),
+            "--gtf",
+            gtf_p.to_str().unwrap(),
+            "--k",
+            "13",
+            "--w",
+            "5",
+            "--sj",
+            sj_p.to_str().unwrap(),
+            "--sj-min-reads",
+            "5",
+            "--sj-min-frac",
+            "0.0",
+            "--sj-format",
+            "auto",
+            "--pas",
+            pas_p.to_str().unwrap(),
+            "--pas-min-score",
+            "1.0",
+            "-o",
+            aug_lidx.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    // Inspect both with `--verify-crc` and open via `langur_core::index::MmapIndex`
+    let inspect_aug = Command::new(bin)
+        .args(["inspect-index", "-x", aug_lidx.to_str().unwrap(), "--verify-crc"])
+        .output()
+        .unwrap();
+    assert!(inspect_aug.status.success(), "inspect-index --verify-crc failed on aug.lidx");
+    let inspect_out = String::from_utf8_lossy(&inspect_aug.stdout);
+    assert!(inspect_out.contains("crc32=OK"), "unexpected inspect-index output: {inspect_out}");
+
+    let base_idx = langur_core::index::MmapIndex::open(&base_lidx).unwrap();
+    let aug_idx = langur_core::index::MmapIndex::open(&aug_lidx).unwrap();
+    assert_eq!(base_idx.nodes().len(), 2, "base index should have 2 annotated exon nodes");
+    assert_eq!(
+        aug_idx.nodes().len(),
+        4,
+        "expected --sj + --pas augmented index to add cryptic exon + PAS-bounded IPA terminal exon (4 nodes vs {})",
+        base_idx.nodes().len()
+    );
+    let aug_coords: Vec<(u32, u32)> = aug_idx
+        .gene_nodes(0)
+        .iter()
+        .map(|n| (n.genomic_coord, n.genomic_coord + n.len - 1))
+        .collect();
+    assert!(
+        aug_coords.contains(&(1101, 1200)),
+        "expected cryptic exon [1101..1200] in augmented CSG nodes, got {aug_coords:?}"
+    );
+    assert!(
+        aug_coords.iter().any(|&(s, e)| s == 1501 && (1615..=1625).contains(&e)),
+        "expected PAS-bounded spliced-IPA terminal exon starting at 1501 ending near 1620, got {aug_coords:?}"
+    );
+    assert!(
+        !aug_idx.decoys().is_empty(),
+        "variant-grade decoy capture must be preserved when supplementing with --sj / --pas"
+    );
+}
+
+#[test]
+fn cli_qc_zero_index_emits_all_outputs_and_is_thread_deterministic() {
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1219);
+    let (cassette_name, _, cassette_seq) = loris_core::microbial::BUILTIN_VECTOR_CASSETTES[0];
+
+    let mut r1 = Vec::with_capacity(80);
+    let mut r2 = Vec::with_capacity(80);
+    for i in 0..40 {
+        let s1 = rng.random_dna(100);
+        let s2 = rng.random_dna(100);
+        r1.push((s1, vec![b'I'; 100]));
+        r2.push((s2, vec![b'I'; 100]));
+        let off1 = (i * 17) % (cassette_seq.len() - 100);
+        let off2 = (off1 + 29) % (cassette_seq.len() - 100);
+        r1.push((cassette_seq[off1..off1 + 100].to_vec(), vec![b'I'; 100]));
+        r2.push((cassette_seq[off2..off2 + 100].to_vec(), vec![b'I'; 100]));
+    }
+
+    let r1_p = dir.path().join("qc_R1.fq");
+    let r2_p = dir.path().join("qc_R2.fq");
+    write_fastq(&r1_p, &r1, "q").unwrap();
+    write_fastq(&r2_p, &r2, "q").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_loris");
+    let out_t1 = dir.path().join("qc_t1");
+    let out_t4 = dir.path().join("qc_t4");
+
+    // Verify both `loris qc -t 1 ...` and `loris -t 4 qc ...` work cleanly without clap conflict!
+    assert!(Command::new(bin)
+        .args([
+            "qc",
+            "-t",
+            "1",
+            "-1",
+            r1_p.to_str().unwrap(),
+            "-2",
+            r2_p.to_str().unwrap(),
+            "--sample-name",
+            "ZERO_IDX_QC",
+            "--max-reads",
+            "5000",
+            "--assay",
+            "auto",
+            "--min-bq",
+            "20",
+            "-o",
+            out_t1.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "4",
+            "qc",
+            "-1",
+            r1_p.to_str().unwrap(),
+            "-2",
+            r2_p.to_str().unwrap(),
+            "--sample-name",
+            "ZERO_IDX_QC",
+            "--max-reads",
+            "5000",
+            "--assay",
+            "auto",
+            "--min-bq",
+            "20",
+            "-o",
+            out_t4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    for ext in ["qc.tsv", "fp_sites.tsv.gz", "fingerprint.tsv", "microbial.tsv"] {
+        let p1 = dir.path().join(format!("qc_t1.{ext}"));
+        let p4 = dir.path().join(format!("qc_t4.{ext}"));
+        assert!(p1.exists(), "missing loris qc output {}", p1.display());
+        assert!(p4.exists(), "missing loris qc output {}", p4.display());
+        assert_eq!(
+            std::fs::read(&p1).unwrap(),
+            std::fs::read(&p4).unwrap(),
+            "-t 1 vs -t 4 mismatch on loris qc .{ext}"
+        );
+    }
+
+    let qc_txt = std::fs::read_to_string(dir.path().join("qc_t1.qc.tsv")).unwrap();
+    let lines: Vec<&str> = qc_txt.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2-line horizontal .qc.tsv:\n{qc_txt}");
+    assert!(
+        lines[0].starts_with(
+            "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status"
+        ),
+        "unexpected loris qc header: {}",
+        lines[0]
+    );
+    assert!(lines[1].starts_with("ZERO_IDX_QC\t80\t"));
+
+    let micro_txt = std::fs::read_to_string(dir.path().join("qc_t1.microbial.tsv")).unwrap();
+    assert!(
+        micro_txt.contains(cassette_name),
+        "expected {cassette_name} in loris qc .microbial.tsv:\n{micro_txt}"
+    );
+}

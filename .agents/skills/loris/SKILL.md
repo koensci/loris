@@ -4,7 +4,7 @@ description: >-
   Use this skill when running single-pass, zero-BAM genomic profiling directly from
   bulk short-read RNA-seq FASTQs with Loris (`loris index`, `loris inspect-index`,
   `loris build-db`, `loris inspect-db`, `loris build-xeno`, `loris profile`,
-  `loris cohort-qc`, `loris compare`): calling expressed SNVs, indels, canonical
+  `loris qc`, `loris cohort-qc`, `loris compare`): calling expressed SNVs, indels, canonical
   ±20 bp splice-flank mutations, and 24–180 bp long ITDs (e.g., FLT3-ITD) with
   ORF/HGVS and 50-nt EJC NMD/NMD_Escape annotation, detecting exon-boundary gene
   fusions (e.g., EML4–ALK), quantifying WASP-verified allele-specific expression
@@ -19,9 +19,9 @@ description: >-
 
 # Loris Zero-BAM RNA-seq Genomic Profiling Workflow
 
-**Loris** (`v0.3.3`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/koensci/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/koensci/genomics-rs). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling, gene fusions, WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC, optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and paired Case-vs-Control `compare` across 8 subcommands:
+**Loris** (`v0.3.4`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/koensci/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/koensci/genomics-rs). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling, gene fusions, WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and paired Case-vs-Control `compare` across 9 subcommands:
 
-`index` · `inspect-index` · `build-db` · `inspect-db` · `build-xeno` · `profile` · `cohort-qc` · `compare`
+`index` · `inspect-index` · `build-db` · `inspect-db` · `build-xeno` · `profile` · `qc` · `cohort-qc` · `compare`
 
 ## Scope & Tool Selection
 
@@ -45,7 +45,17 @@ loris index -t 16 \
 loris inspect-index -x grch38_v50_variant.lidx --verify-crc
 ```
 
-- Key flags: `--k 17` (odd `13..=31`), `--w 8`, `--decoy-pad 250`, `--decoy-min-hits 2`, `--decoy-max-csg-occ 128`, `--max-decoy-occ 64`.
+- **Novel-junction & PAS-bounded spliced-IPA supplementation (Seed Pass → Production Index):** After running a seed pass (`loris profile --emit-novel-sj ... --emit-novel-pas ... --genome-fasta ...` or `langur discover`), rebuild a single variant-grade `.lidx v2` incorporating novel cryptic exons and PAS-bounded `AL` terminal exons while preserving tightened decoys:
+  ```bash
+  loris index -t 16 \
+    --fasta GRCh38.primary_assembly.genome.fa.gz \
+    --gtf gencode.v50.basic.annotation.gtf.gz \
+    --sj novel.sj.tsv \
+    --sj-min-reads 5 --sj-min-frac 0.01 \
+    --pas novel.pas.bed \
+    -o grch38_v50_variant_sj.lidx
+  ```
+- Key flags: `--k 17` (odd `13..=31`), `--w 8`, `--decoy-pad 250`, `--decoy-min-hits 2`, `--decoy-max-csg-occ 128`, `--max-decoy-occ 64`, `--sj <PATH>` (repeatable/comma-separated; `loris --emit-novel-sj` / `langur discover` TSV, STAR `SJ.out.tab`, regtools BED12, `.jnc.gz`, BED6), `--sj-min-reads 1`, `--sj-min-frac 0.0`, `--sj-both-novel`, `--sj-format auto` (`auto|star|bed12|bed|jnc|tsv`), `--pas <BED>`, `--pas-min-score 0.0`.
 - Ensure chromosome naming matches between FASTA and GTF (both `chr1` or both `1`).
 
 ---
@@ -147,7 +157,24 @@ loris profile -t 16 \
 
 ---
 
-## 4. Cross-Assay Cohort QC & Sample-Swap Kinship (`cohort-qc`)
+## 4. Alignment-Free, Zero-Index Forensic QC (`qc`)
+
+Screen raw FASTQ/FASTA or stdin streams (`sracha get ... -Z --split interleaved`) with **zero index required** (~2.4 s / ~28 MB RSS on 5M PE reads; `-t 1 == -t 4 == -t 8` bitwise deterministic). Uses built-in DepMap + *Mycoplasma*/viral/17-cassette PerturbAtlas vector panels by default, or optional `-d <.gann>` override:
+
+```bash
+loris qc -t 4 \
+  -1 sample_R1.fastq.gz \
+  -2 sample_R2.fastq.gz \
+  --sample-name SAMPLE1 \
+  -o results/sample1_qc
+```
+
+- Flags: `-1`/`--r1` (`-` for stdin), `-2`/`--r2`, `--interleaved`, `-d`/`--db`, `-o`/`--out`, `--sample-name`, `--max-reads 5000000` (`0` = unlimited), `--assay auto` (`auto|rna|dna`), `--min-bq 20`, `-t`/`--threads`.
+- Emits `.qc.tsv`, `.fp_sites.tsv.gz`, `.fingerprint.tsv`, and `.microbial.tsv` (directly consumable by `cohort-qc`).
+
+---
+
+## 5. Cross-Assay Cohort QC & Sample-Swap Kinship (`cohort-qc`)
 
 ### Post-Hoc Cross-Assay Merge (Recommended)
 
@@ -180,7 +207,7 @@ In batch mode `-o` is an output directory writing per-sample `<out>/<sample>.*`,
 
 ---
 
-## 5. Paired Case vs. Control Comparison (`compare`)
+## 6. Paired Case vs. Control Comparison (`compare`)
 
 Use for drug-resistant vs. parental cell lines, tumor vs. matched normal, or relapse vs. primary pairs:
 

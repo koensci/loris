@@ -4,6 +4,15 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-17
+
+### Added
+- **Zero-index, alignment-free forensic QC (`loris qc`):** Backed by `genomics-qc 0.1.3` (`scan_fastq_qc` / `write_fastq_qc_outputs`), runs DepMap/CCLE cell-line authentication, VerifyBamID contamination, sex QC, and *Mycoplasma*/viral/17-cassette PerturbAtlas vector screening directly on raw FASTQ/FASTA/stdin streams (`-1`/`-2`/`--interleaved`, optional `-d <.gann>`, `--max-reads`, `--assay`, `--min-bq`) in ~2.4 s / ~28 MB RSS on 5M PE reads while emitting cohort-compatible `.qc.tsv`, `.fp_sites.tsv.gz`, `.fingerprint.tsv`, and `.microbial.tsv`.
+- **Novel splice-junction & PAS-bounded spliced-IPA supplementation in `loris index`:** Added `--sj` (repeatable/comma-separated), `--sj-min-reads`, `--sj-min-frac`, `--sj-both-novel`, `--sj-format`, `--pas`, and `--pas-min-score` (matching `langur index`) via `LorisIndexConfig` while preserving Loris's tightened variant-grade decoy defaults (`250 / 2 / 150 / 128 / 64`).
+
+### Changed
+- Upgraded to `genomics-core` / `genomics-qc` / `genomics-anno` `0.1.3` and `langur-core` `1.7.3` (`default-features = false`).
+
 ## [0.3.3] - 2026-12-17
 
 ### Changed & Fixed

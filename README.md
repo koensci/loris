@@ -85,6 +85,7 @@ loris index \
 
 loris inspect-index -x grch38_v50_variant.lidx --verify-crc
 ```
+*(Optional: rebuild with novel cryptic junctions and PAS-bounded spliced-IPA terminal exons from a seed `loris profile --emit-novel-sj ... --emit-novel-pas ...` or `langur discover` pass via `loris index --sj novel.sj.tsv --sj-min-reads 5 --pas novel.pas.bed ...` while keeping variant-grade decoys.)*
 
 ### 2. Profile a Bulk RNA-seq Sample
 Built-in DepMap cell-line authentication, contamination, sex, *Mycoplasma*/viral, and vector QC run automatically with no external DB (`--no-qc` disables built-in QC):
@@ -170,8 +171,17 @@ loris build-xeno \
   -o mus_musculus_grcm39.xeno
 ```
 
-### 4. Unified Cross-Assay Cohort QC (`cohort-qc`)
-Merge distributed outputs (directories, prefixes, `.qc.tsv`, `.fp_sites.tsv.gz`, or manifests) across any mix of `loris`, `spurfowl`, and `drongo`, or batch-profile a FASTQ sample sheet (`-s` + `-x`):
+### 4. Instant Zero-Index Forensic QC (`qc`)
+Screen raw FASTQ/FASTA/stdin streams with **no `.lidx` index** (~2.4 s / ~28 MB RSS on 5M PE pairs; uses built-in DepMap + *Mycoplasma*/viral/17-vector panels by default or optional `-d <.gann>`):
+```bash
+loris qc -t 4 \
+  -1 sample_R1.fastq.gz \
+  -2 sample_R2.fastq.gz \
+  -o results/sample1_qc
+```
+
+### 5. Unified Cross-Assay Cohort QC (`cohort-qc`)
+Merge distributed outputs (directories, prefixes, `.qc.tsv`, `.fp_sites.tsv.gz`, or manifests) across any mix of `loris`, `langur`, `spurfowl`, and `drongo`, or batch-profile a FASTQ sample sheet (`-s` + `-x`):
 ```bash
 # Post-hoc cross-assay merge -> `<out>.cohort_{qc,kinship,swaps}.tsv` (+ optional median TPM baseline):
 loris cohort-qc \
@@ -187,7 +197,7 @@ loris cohort-qc -t 8 \
   -o results/cohort_out
 ```
 
-### 5. Compare Case vs. Control (`compare`)
+### 6. Compare Case vs. Control (`compare`)
 ```bash
 loris compare -t 8 \
   -x grch38_v50_variant.lidx \

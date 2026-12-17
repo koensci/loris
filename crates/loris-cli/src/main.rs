@@ -28,16 +28,17 @@ use loris_core::compare::{
 use loris_core::fingerprint::{
     builtin_depmap_panel, compute_cohort_pairwise_kinship, discover_cohort_samples,
     fingerprint_sample, fingerprint_sample_builtin, infer_genetic_sex, rna_seq_fingerprint_config,
-    run_cohort_qc, write_fingerprint_tsv, write_fp_sites_tsv_gz, write_fp_sites_tsv_gz_with_panel,
-    write_kinship_tsv, CohortQcConfig, SampleFingerprintReport, SampleGenotypeVector,
-    SampleGenotypeVectorExt, SexQcReport,
+    run_cohort_qc, scan_fastq_qc, write_fastq_qc_outputs, write_fingerprint_tsv,
+    write_fp_sites_tsv_gz, write_fp_sites_tsv_gz_with_panel, write_kinship_tsv, CohortQcConfig,
+    FastqQcConfig, FastqQcExternalPanels, FastqQcInput, FingerprintPanel, QcAssayMode,
+    SampleFingerprintReport, SampleGenotypeVector, SampleGenotypeVectorExt, SexQcReport,
 };
 use loris_core::io::BgzfWriter;
 use loris_core::fusion::{
     extract_fusion_candidates, finalize_fusion_candidates, write_fusions_tsv, FusionConfig,
     StagedFusionCandidates,
 };
-use loris_core::index_preset::{build_variant_index, variant_grade_index_config};
+use loris_core::index_preset::{build_variant_index, LorisIndexConfig, SjFormat};
 use loris_core::joint::{
     run_single_pass_joint_compact_deferred, JointDiscoverOptions, JointOptions,
 };
@@ -85,7 +86,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Build a variant-grade `.lidx v2` splice-graph index (100% Langur-compatible with tightened decoys).
+    /// Build a variant-grade `.lidx v2` splice-graph index (100% Langur-compatible with tightened decoys and optional `--sj` / `--pas` novel splice-junction supplementation).
     Index {
         /// Reference genome FASTA (plain or `.fa.gz`).
         #[arg(long = "fasta")]
@@ -114,6 +115,30 @@ enum Commands {
         /// Maximum decoy postings per minimizer (variant-grade default: 64).
         #[arg(long = "max-decoy-occ", default_value_t = 64)]
         max_decoy_occ: usize,
+        /// Splice-junction table(s) for novel/cryptic splice-site supplementation
+        /// (supports `loris --emit-novel-sj` / `langur discover` TSV, STAR `SJ.out.tab`,
+        /// regtools BED12, `.jnc.gz`, or BED6; repeatable or comma-separated).
+        #[arg(long = "sj", value_delimiter = ',')]
+        sj: Vec<PathBuf>,
+        /// Minimum aggregated spliced read support required to incorporate a novel `--sj` splice site (default 1).
+        #[arg(long = "sj-min-reads", default_value_t = 1)]
+        sj_min_reads: usize,
+        /// Minimum depth-invariant anchor junction fraction required to incorporate a novel `--sj` junction (default 0.0 = off).
+        #[arg(long = "sj-min-frac", default_value_t = 0.0)]
+        sj_min_frac: f64,
+        /// Allow `--sj` splice junctions where neither donor nor acceptor is annotated.
+        #[arg(long = "sj-both-novel", default_value_t = false)]
+        sj_both_novel: bool,
+        /// Format of `--sj` input file(s): `auto` (default), `star`, `bed12`, `bed`, `jnc`, or `tsv`.
+        #[arg(long = "sj-format", default_value = "auto")]
+        sj_format: String,
+        /// Optional PAS cleavage-site BED file (PolyASite 2.0 / PolyA_DB / `--emit-novel-pas` / `discover --pas-out`; plain or `.gz`)
+        /// used alongside `--sj` to bound orphan intronic spliced-IPA acceptors into exact `AL` terminal exons.
+        #[arg(long = "pas")]
+        pas: Option<PathBuf>,
+        /// Minimum BED col-5 score floor for `--pas` sites when bounding orphan intronic spliced IPA (default 0.0).
+        #[arg(long = "pas-min-score", default_value_t = 0.0)]
+        pas_min_score: f64,
     },
 
     /// Inspect a `.lidx v2` splice-graph index (chroms, genes, nodes, decoys, minimizers, optional full CRC32 check).
@@ -333,6 +358,38 @@ enum Commands {
         /// Minimum supporting reads per discovered novel junction/PAS (default 3).
         #[arg(long = "discover-min-reads", default_value_t = 3)]
         discover_min_reads: u32,
+    },
+
+    /// Fast, alignment-free, zero-index forensic QC on raw FASTQ/FASTA streams (cell-line auth,
+    /// contamination, Mycoplasma/viral/vector screen, sex QC, and cohort-qc `.fp_sites.tsv.gz`).
+    Qc {
+        /// Input R1 (or single-end / interleaved) FASTQ/FASTA file (`.gz`/BGZF or `-` for stdin).
+        #[arg(short = '1', long = "r1")]
+        r1: PathBuf,
+        /// Optional input R2 FASTQ/FASTA file for paired-end libraries.
+        #[arg(short = '2', long = "r2", conflicts_with = "interleaved")]
+        r2: Option<PathBuf>,
+        /// Treat `-1`/`--r1` as an interleaved paired-end stream (e.g. from `sracha get ... -Z --split interleaved`).
+        #[arg(long = "interleaved", default_value_t = false)]
+        interleaved: bool,
+        /// Optional `.gann` / `.lann` companion DB (built-in DepMap + Mycoplasma/viral/vector panels used automatically when omitted).
+        #[arg(short = 'd', long = "db")]
+        db: Option<PathBuf>,
+        /// Output file prefix (writes `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`, `<out>.microbial.tsv`).
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+        /// Sample name emitted in output tables (defaults to basename of `-o`/`--out`).
+        #[arg(long = "sample-name")]
+        sample_name: Option<String>,
+        /// Maximum reads (SE) or read pairs (PE/interleaved) to scan (`0` = unlimited, default 5000000).
+        #[arg(long = "max-reads", default_value_t = 5_000_000)]
+        max_reads: usize,
+        /// Assay classification mode (`auto`, `rna`, or `dna`; default `auto`).
+        #[arg(long = "assay", default_value = "auto")]
+        assay: String,
+        /// Minimum Phred base quality at the SNP base position (ignored for FASTA; default 20).
+        #[arg(long = "min-bq", default_value_t = 20)]
+        min_bq: u8,
     },
 
     /// Unified cross-assay cohort QC & pairwise sample-swap kinship: merge outputs from any of
@@ -1513,7 +1570,8 @@ fn read_gene_tpm_file(path: &Path) -> Result<Vec<(String, String, f64)>> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    if let Some(t) = cli.threads {
+    let cli_threads = cli.threads;
+    if let Some(t) = cli_threads {
         if t > 0 {
             let _ = rayon::ThreadPoolBuilder::new()
                 .num_threads(t)
@@ -1532,33 +1590,58 @@ fn run(cli: Cli) -> Result<()> {
             decoy_min_hits,
             decoy_max_csg_occ,
             max_decoy_occ,
+            sj,
+            sj_min_reads,
+            sj_min_frac,
+            sj_both_novel,
+            sj_format,
+            pas,
+            pas_min_score,
         } => {
-            if !(13..=31).contains(&k) || k % 2 == 0 {
-                return Err(LorisError::InvalidParam(format!(
-                    "invalid --k value {k} (expected odd integer in 13..=31)"
-                )));
+            let parsed_sj_format = SjFormat::parse_flag(&sj_format)?;
+            if let Some(ref pas_path) = pas {
+                if sj.is_empty() && pas_path.is_file() {
+                    eprintln!(
+                        "loris index: WARNING — --pas '{}' is only used alongside --sj to bound orphan intronic spliced-IPA acceptors; ignoring --pas because no --sj files were provided.",
+                        pas_path.display()
+                    );
+                }
             }
-            if w == 0 || w > 64 {
-                return Err(LorisError::InvalidParam(format!(
-                    "invalid --w value {w} (expected integer in 1..=64)"
-                )));
-            }
-            let mut cfg = variant_grade_index_config();
-            cfg.minimizer_k = k;
-            cfg.minimizer_w = w;
-            cfg.decoy_window_pad = decoy_pad;
-            cfg.decoy_min_cluster_hits = decoy_min_hits;
-            cfg.decoy_max_csg_occ = decoy_max_csg_occ;
-            cfg.max_decoy_occ = max_decoy_occ;
+            let lcfg = LorisIndexConfig {
+                minimizer_k: k,
+                minimizer_w: w,
+                decoy_window_pad: decoy_pad,
+                decoy_min_cluster_hits: decoy_min_hits,
+                decoy_max_csg_occ,
+                max_decoy_occ,
+                sj_paths: sj.clone(),
+                sj_min_reads,
+                sj_min_frac,
+                sj_both_novel,
+                sj_format: parsed_sj_format,
+                pas_bed: pas,
+                pas_min_score,
+            };
+            let cfg = lcfg.to_index_build_config()?;
 
             let stats = build_variant_index(&fasta, &gtf, &out, &cfg)?;
+            if stats.sj_junctions_loaded > 0 || !sj.is_empty() {
+                eprintln!(
+                    "  --sj supplementation: {} novel splice sites added from {} unique junctions ({} file(s), min_reads={})",
+                    stats.sj_novel_ss,
+                    stats.sj_junctions_loaded,
+                    sj.len(),
+                    sj_min_reads,
+                );
+            }
             println!(
-                "Built variant-grade .lidx v2: {} ({:.2} MB) | chroms={} genes={} nodes={} decoys={} keys={}",
+                "Built variant-grade .lidx v2: {} ({:.2} MB) | chroms={} genes={} nodes={} anno_jncs={} decoys={} keys={}",
                 out.display(),
                 (stats.file_size_bytes as f64) / (1024.0 * 1024.0),
                 stats.num_chroms,
                 stats.num_genes,
                 stats.num_nodes,
+                stats.num_anno_junctions,
                 stats.num_decoys,
                 stats.num_min_keys,
             );
@@ -2149,6 +2232,92 @@ fn run(cli: Cli) -> Result<()> {
                     dsum.pass2_secs,
                 );
             }
+        }
+
+        Commands::Qc {
+            r1,
+            r2,
+            interleaved,
+            db,
+            out,
+            sample_name,
+            max_reads,
+            assay,
+            min_bq,
+        } => {
+            let t0 = Instant::now();
+            let parsed_assay = QcAssayMode::parse(&assay).ok_or_else(|| {
+                LorisError::InvalidParam(format!(
+                    "invalid --assay '{assay}' (expected auto, rna, or dna)"
+                ))
+            })?;
+            let resolved_name = sample_name.unwrap_or_else(|| {
+                out.file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("SAMPLE")
+                    .to_owned()
+            });
+            let input = if interleaved {
+                FastqQcInput::Interleaved(r1)
+            } else if let Some(r2_path) = r2 {
+                FastqQcInput::PairedEnd { r1, r2: r2_path }
+            } else {
+                FastqQcInput::SingleEnd(r1)
+            };
+            let cfg = FastqQcConfig {
+                sample_name: resolved_name,
+                max_reads,
+                threads: cli_threads.unwrap_or(4).max(1),
+                min_bq,
+                assay: parsed_assay,
+                ..FastqQcConfig::default()
+            };
+
+            let ann = match &db {
+                Some(path) => Some(MmapAnn::open(path)?),
+                None => None,
+            };
+            let fp_panel_ref: Option<&dyn FingerprintPanel> = ann
+                .as_ref()
+                .filter(|a| !a.cell_lines().is_empty() && !a.fp_snps().is_empty())
+                .map(|a| a as &dyn FingerprintPanel);
+            let ext_micro = ann
+                .as_ref()
+                .filter(|a| !a.microbial_taxa().is_empty() && !a.microbial_kmers().is_empty())
+                .map(|a| MicrobialScreenIndex::from_ann(Some(a)));
+            let panels = FastqQcExternalPanels {
+                fp_panel: fp_panel_ref,
+                microbial_index: ext_micro.as_ref().and_then(MicrobialScreenIndex::inner),
+            };
+
+            let report = scan_fastq_qc(&input, &cfg, panels)?;
+            let paths = write_fastq_qc_outputs(&out, &report, fp_panel_ref)?;
+
+            let top_match = report
+                .fingerprint
+                .top_matches
+                .first()
+                .map(|m| format!("{} (LOD={:.1})", m.name, m.lod_score))
+                .unwrap_or_else(|| "None".to_owned());
+            eprintln!(
+                "[loris qc] sample={} assay={} scanned={} fp_snps={} (mean_dp={:.1}) fp={} top={} contam={:.4}({}) sex={} myco={} vec={} micro={} elapsed={:.2}s -> {}",
+                report.sample_name,
+                report.assay_inferred.as_str(),
+                report.reads_scanned,
+                report.fp_covered_snps,
+                report.fp_mean_dp,
+                report.fingerprint.status.as_str(),
+                top_match,
+                report.fingerprint.ref_free_contam.estimated_alpha,
+                report.contam_status,
+                report.sex.inferred_sex,
+                report.microbial.mycoplasma_status,
+                report.vector_top_hit,
+                report.microbial_top_hit,
+                t0.elapsed().as_secs_f64(),
+                paths.qc_tsv.display(),
+            );
         }
 
         Commands::CohortQc {
