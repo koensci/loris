@@ -258,7 +258,7 @@ enum Commands {
         /// Optional R2 paired-end FASTQ file(s): plain, `.fastq.gz`, or comma-separated multi-lane paths.
         #[arg(short = '2', long = "r2")]
         r2: Option<PathBuf>,
-        /// Treat `-1` as an interleaved paired-end FASTQ stream (`R1, R2, R1, R2, ...`; e.g., piped from `sracha fastq --split interleaved -Z --no-gzip`).
+        /// Treat `-1` as an interleaved paired-end FASTQ stream (`R1, R2, R1, R2, ...`; e.g., piped from `sracha fastq --split interleaved -Z` or `sracha get <ACC> -Z --split interleaved`).
         #[arg(long = "interleaved", conflicts_with = "r2")]
         interleaved: bool,
         /// Output file prefix (emits `.qc.tsv`, `.fp_sites.tsv.gz`, `.gene.tpm.tsv.gz`, `.variants.{tsv,vcf}.gz`, etc.).
@@ -302,17 +302,22 @@ enum Commands {
         /// Optional compact full-transcriptome `.xeno v1` cross-species read filter (built via `loris build-xeno`).
         #[arg(long = "xeno-filter")]
         xeno_filter: Option<PathBuf>,
-        /// Optional Langur `quant` output prefix to emit splicing PSI, gene/isoform TPM, junctions,
-        /// and library QC (`.psi.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.jnc.gz`, `.map.gz`, plus
-        /// `.apa.gz` with `--apa-bed`) in the exact same single alignment pass.
+        /// Optional Langur `quant` output prefix to emit splicing PSI, 3'-UTR APA (ON by default),
+        /// gene/isoform TPM, junctions, and library QC (`.psi.gz`, `.apa.gz`, `.gene.tpm.gz`,
+        /// `.isoform.tpm.gz`, `.jnc.gz`, `.map.gz`) with 5'-hexamer + GC bias correction ON by
+        /// default in the exact same single alignment pass (matching standalone `langur quant`).
         #[arg(long = "emit-langur-quant")]
         emit_langur_quant: Option<PathBuf>,
-        /// Optional 3'-UTR PAS BED/TSV file for Langur APA quantification (requires `--emit-langur-quant`).
-        #[arg(long = "apa-bed")]
+        /// Optional external 3'-UTR PAS BED/TSV file (e.g., PolyASite 2.0) overriding the default
+        /// GTF-derived `.lidx` PAS sites for Langur APA quantification (requires `--emit-langur-quant`).
+        #[arg(long = "apa-bed", alias = "pas", conflicts_with = "no_apa")]
         apa_bed: Option<PathBuf>,
-        /// Enable Langur 5'-hexamer + GC bias correction when `--emit-langur-quant` is set.
-        #[arg(long = "bias-correct", default_value_t = false)]
-        bias_correct: bool,
+        /// Disable Langur 3'-UTR APA quantification (`.apa.gz`) when `--emit-langur-quant` is set.
+        #[arg(long = "no-apa", default_value_t = false)]
+        no_apa: bool,
+        /// Disable Langur 5'-hexamer + GC bias correction when `--emit-langur-quant` is set.
+        #[arg(long = "no-biascorrect", visible_alias = "no-bias-correct", default_value_t = false)]
+        no_biascorrect: bool,
         /// Number of complex-event Gibbs posterior draws for Langur PSI (default 100; 0 disables Gibbs).
         #[arg(long = "gibbs-samples", default_value_t = 100)]
         gibbs_samples: usize,
@@ -1762,7 +1767,8 @@ fn run(cli: Cli) -> Result<()> {
             xeno_filter,
             emit_langur_quant,
             apa_bed,
-            bias_correct,
+            no_apa,
+            no_biascorrect,
             gibbs_samples,
             emit_novel_sj,
             emit_novel_pas,
@@ -1898,20 +1904,18 @@ fn run(cli: Cli) -> Result<()> {
                         .and_then(|s| s.to_str())
                         .unwrap_or("graph.lidx")
                         .to_owned(),
-                    bias_correct,
+                    bias_correct: !no_biascorrect,
                     chunk_size: 16_384,
                     chunks_per_wave: n_threads.clamp(4, 16),
                     ..QuantConfig::default()
                 };
                 qcfg.align.strand_mode = strand_mode;
                 qcfg.events.gibbs_samples = gibbs_samples;
-                if let Some(ref pas_path) = apa_bed {
-                    qcfg.apa = ApaConfig {
-                        enabled: true,
-                        pas_bed: Some(pas_path.clone()),
-                        ..ApaConfig::default()
-                    };
-                }
+                qcfg.apa = ApaConfig {
+                    enabled: !no_apa,
+                    pas_bed: apa_bed.clone(),
+                    ..ApaConfig::default()
+                };
                 qcfg
             });
             let joint_discover = if emit_novel_sj.is_some() || emit_novel_pas.is_some() {

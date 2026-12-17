@@ -19,7 +19,7 @@ description: >-
 
 # Loris Zero-BAM RNA-seq Genomic Profiling Workflow
 
-**Loris** (`v0.3.2`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/koensci/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/koensci/genomics-rs). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling, gene fusions, WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC, optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and paired Case-vs-Control `compare` across 8 subcommands:
+**Loris** (`v0.3.3`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/koensci/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/koensci/genomics-rs). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling, gene fusions, WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC, optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and paired Case-vs-Control `compare` across 8 subcommands:
 
 `index` · `inspect-index` · `build-db` · `inspect-db` · `build-xeno` · `profile` · `cohort-qc` · `compare`
 
@@ -27,7 +27,7 @@ description: >-
 
 - **Use `loris` for:** Expressed SNVs/indels/long-ITDs (`FLT3-ITD`) & `±20 bp` splice-flank calling, zero-BAM gene fusions (`EML4–ALK`), WASP-verified Beta-Binomial ASE, single-pass cis-phased splice-altering variants (ASTS), 7-state arm-level CNV + `cnLOH` + focal oncogene amplicons, zero-setup DepMap/CCLE cell-line auth + 2-line mixture + VerifyBamID contamination + genetic sex + *Mycoplasma*/viral/PDX/17-cassette vector QC, cross-assay `cohort-qc`, and paired Case-vs-Control `compare`.
 - **Use `langur` for:** Standalone bulk RNA-seq alternative splicing (`PSI`), 3'-UTR APA, circular RNA (`--circ`), cohort-wide novel junction/PAS discovery (`langur discover`), covariate-aware differential splicing/APA/DGE (`langur delta`), splicing NMD annotation (`langur annotate`), and interactive Marimo reports (`langur report`).
-- **Joint single-pass (`loris` → `langur delta`):** Pass `--emit-langur-quant <PREFIX>` (plus optional `--apa-bed`, `--bias-correct`, `--gibbs-samples`) to `loris profile` to emit byte-identical Langur `.psi.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.jnc.gz`, `.map.gz`, and `.apa.gz` from the same alignment pass, then feed those outputs directly into `langur delta`. Both tools share `.lidx v2` binary indexes and emit compatible `.qc.tsv` + `.fp_sites.tsv.gz`.
+- **Joint single-pass (`loris` → `langur delta`):** Pass `--emit-langur-quant <PREFIX>` to `loris profile` to emit byte-identical Langur `.psi.gz`, `.apa.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.jnc.gz`, and `.map.gz` from the same alignment pass (matching standalone `langur quant` defaults: 3'-UTR APA and 5'-hexamer + GC bias correction ON by default; pass `--apa-bed`/`--pas` for curated PAS sites, or `--no-apa` / `--no-biascorrect` to disable), then feed those outputs directly into `langur delta`. Both tools share `.lidx v2` binary indexes and emit compatible `.qc.tsv` + `.fp_sites.tsv.gz`.
 - **Out of scope:** Unexpressed genes, deep intronic/intergenic mutations outside `±20 bp` splice flanks, purely intronic/intergenic fusions, single-cell RNA-seq, and long-read (HiFi/ONT) calling.
 
 ---
@@ -130,20 +130,19 @@ loris profile -t 16 \
   -o results/sample1 \
   --emit-langur-quant results/sample1_langur \
   --apa-bed polyasite_grch38.bed.gz \
-  --bias-correct \
   --emit-novel-sj results/sample1.novel_sj.tsv \
   --emit-novel-pas results/sample1.novel_pas.bed \
   --genome-fasta GRCh38.primary_assembly.genome.fa
 ```
 
-- **Inputs & streaming:** Omit `-2` for single-end; supports comma-separated multi-lane paths (`-1 L1_R1.fq.gz,L2_R1.fq.gz`), `--interleaved -1 -` (PE stdin), and `-1 -` (SE stdin). When piping from `sracha`, use `-Z` alone (do **not** combine `--no-gzip` with `-Z`):
+- **Inputs & streaming:** Omit `-2` for single-end; supports comma-separated multi-lane paths (`-1 L1_R1.fq.gz,L2_R1.fq.gz`), `--interleaved -1 -` (PE stdin), and `-1 -` (SE stdin). When piping from `sracha`, pass `-Z` (streams uncompressed FASTQ to stdout; never combine `-Z` with `--no-gzip`):
   ```bash
   sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progress \
     | loris -t 8 profile -x grch38_v50_variant.lidx -d genomics_grch38.gann \
         --gtf gencode.v50.basic.annotation.gtf --interleaved -1 - --sample-name RUN \
         -o results/RUN --emit-langur-quant results/RUN_langur
   ```
-- **Double-QC guarantee:** `--emit-langur-quant` uses `langur-core`'s low-level `QuantShard` hooks (`enable_builtin_qc == false`), so forensic QC runs strictly once inside Loris.
+- **Joint Langur defaults & double-QC guarantee:** `--emit-langur-quant` enables GTF-derived `.lidx` 3'-UTR APA (override with `--apa-bed`/`--pas`, disable with `--no-apa`) and 5'-hexamer + GC bias correction (disable with `--no-biascorrect`) by default, matching standalone `langur quant`. It uses `langur-core`'s low-level `QuantShard` hooks (`enable_builtin_qc == false`), so forensic QC runs strictly once inside Loris.
 - **Key flags & defaults:** `--stranded auto` (`auto|fr|rf|unstranded`), `--min-bq 20`, `--min-dp 10`, `--min-alt 3`, `--min-vaf 0.05` (guarded `LOW_VAF_NMD_RESCUE` reaches `0.03`), `--germline-gnomad-af 0.001`, `--paralog-margin 6`, `--decoy-margin 6`, `--umi-mode none`, `--force-db` (warn instead of abort on REF mismatch), `--gibbs-samples 100`, `--discover-min-reads 3`.
 
 ---

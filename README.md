@@ -116,7 +116,7 @@ loris profile -t 8 \
 
 #### Zero-Disk Streaming Pipe from `sracha`
 ```bash
-# Paired-end (`-Z` disables gzip; do not pass `--no-gzip` with `-Z`):
+# Paired-end (`-Z` streams uncompressed FASTQ to stdout):
 sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progress \
   | loris -t 8 profile \
       -x grch38_v50_variant.lidx \
@@ -138,6 +138,7 @@ sracha fastq RUN.sra --split split-spot --qual-defline '+' -t 2 -Z --no-progress
       -o results/RUN \
       --emit-langur-quant results/RUN_langur
 ```
+*(When `--emit-langur-quant` is set, 3'-UTR APA and 5'-hexamer/GC bias correction run ON by default matching `langur quant`; pass `--apa-bed <BED>` for curated PAS sites, or `--no-apa` / `--no-biascorrect` to disable.)*
 
 ### 3. Build an Optional `.gann v1` DB or `.xeno v1` Filter
 `build-db` compiles open-license plain or `.gz` tracks into a canonical `.gann v1` (`GENANN01`) database shared across `loris`, `spurfowl`, and `drongo` (legacy `.lann`/`.sann` DBs remain readable via `-d` and `inspect-db`):

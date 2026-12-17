@@ -263,7 +263,7 @@ pub fn run_single_pass_joint_compact_deferred(
 
     let mut active_quant = joint.quant.clone();
     let apa_idx: Option<ApaIndex> = if let Some(ref qcfg) = active_quant {
-        if qcfg.apa.enabled && qcfg.apa.pas_bed.is_some() {
+        if qcfg.apa.enabled {
             Some(build_apa_index(idx, &qcfg.apa)?)
         } else {
             None

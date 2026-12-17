@@ -446,4 +446,45 @@ chr1\tT\texon\t1401\t2200\t.\t+\t.\tgene_id \"G_SE\"; transcript_id \"T_EXC\";
             "SE joint {suf} must match standalone quantify_sample_with_apa byte-for-byte"
         );
     }
+
+    // Verify default GTF-derived APA (enabled: true, pas_bed: None) matches standalone Langur byte-for-byte
+    let gtf_apa_cfg = ApaConfig {
+        enabled: true,
+        pas_bed: None,
+        ..ApaConfig::default()
+    };
+    let gtf_apa_idx = build_apa_index(&idx, &gtf_apa_cfg).unwrap();
+    let standalone_gtf_prefix = dir.path().join("standalone_gtf_apa/sample");
+    let mut qcfg_gtf_base = qcfg_standalone.clone();
+    qcfg_gtf_base.out_prefix = standalone_gtf_prefix.clone();
+    qcfg_gtf_base.apa = gtf_apa_cfg.clone();
+    quantify_sample_with_apa(&idx, &qcfg_gtf_base, Some(&gtf_apa_idx)).unwrap();
+
+    let joint_gtf_prefix = dir.path().join("joint_gtf_apa/sample");
+    let mut qcfg_gtf_joint = qcfg_gtf_base.clone();
+    qcfg_gtf_joint.out_prefix = joint_gtf_prefix.clone();
+    let (_, _, mut pending_gtf) = run_single_pass_joint_compact_deferred(
+        &idx,
+        &decoy_mask,
+        &tracked,
+        None,
+        &pcfg,
+        &JointOptions {
+            quant: Some(qcfg_gtf_joint),
+            discover: None,
+        },
+    )
+    .unwrap();
+    pending_gtf.finish_quant(&idx).unwrap().unwrap();
+    assert_eq!(
+        read_gz_bytes(&std::path::PathBuf::from(format!(
+            "{}.apa.gz",
+            standalone_gtf_prefix.display()
+        ))),
+        read_gz_bytes(&std::path::PathBuf::from(format!(
+            "{}.apa.gz",
+            joint_gtf_prefix.display()
+        ))),
+        "GTF-derived joint .apa.gz (pas_bed: None) must match standalone Langur byte-for-byte"
+    );
 }

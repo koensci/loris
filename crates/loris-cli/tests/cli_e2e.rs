@@ -894,7 +894,6 @@ fn cli_joint_emit_langur_quant_and_novel_sj_pe_and_se_stdin() {
             pe_quant.to_str().unwrap(),
             "--apa-bed",
             pas_bed.to_str().unwrap(),
-            "--bias-correct",
             "--emit-novel-sj",
             pe_sj.to_str().unwrap(),
             "--emit-novel-pas",
@@ -917,7 +916,8 @@ fn cli_joint_emit_langur_quant_and_novel_sj_pe_and_se_stdin() {
     let pas_txt = std::fs::read_to_string(&pe_pas).unwrap();
     assert!(pas_txt.contains("chr1\t"), "expected de novo PAS in {pas_txt}");
 
-    // 2. SE stdin (`sracha --split split-spot` style) -> Loris + Langur quant + APA
+    // 2. SE stdin (`sracha --split split-spot` style) with default `--emit-langur-quant`
+    //    (NO `--apa-bed`, APA + 5'-hexamer/GC bias correction ON by default, matching `langur quant`!)
     let se_loris = dir.path().join("se_loris");
     let se_quant = dir.path().join("se_quant/sample");
     let mut child_se = Command::new(bin)
@@ -935,9 +935,6 @@ fn cli_joint_emit_langur_quant_and_novel_sj_pe_and_se_stdin() {
             se_loris.to_str().unwrap(),
             "--emit-langur-quant",
             se_quant.to_str().unwrap(),
-            "--apa-bed",
-            pas_bed.to_str().unwrap(),
-            "--bias-correct",
         ])
         .stdin(Stdio::piped())
         .spawn()
@@ -947,9 +944,47 @@ fn cli_joint_emit_langur_quant_and_novel_sj_pe_and_se_stdin() {
 
     for suf in [".psi.gz", ".apa.gz", ".gene.tpm.gz", ".isoform.tpm.gz", ".jnc.gz", ".map.gz"] {
         let p = std::path::PathBuf::from(format!("{}{suf}", se_quant.display()));
-        assert!(p.exists(), "missing joint SE quant output {p:?}");
+        assert!(p.exists(), "missing default joint SE quant output {p:?}");
     }
     assert!(dir.path().join("se_loris.qc.tsv").exists());
+
+    // 3. `--no-apa --no-biascorrect` suppresses `.apa.gz` and disables bias correction cleanly
+    let se_noapa_loris = dir.path().join("se_noapa_loris");
+    let se_noapa_quant = dir.path().join("se_noapa_quant/sample");
+    let mut child_noapa = Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "profile",
+            "-x",
+            lidx_p.to_str().unwrap(),
+            "-1",
+            "-",
+            "--sample-name",
+            "SRA_SE_NOAPA",
+            "-o",
+            se_noapa_loris.to_str().unwrap(),
+            "--emit-langur-quant",
+            se_noapa_quant.to_str().unwrap(),
+            "--no-apa",
+            "--no-biascorrect",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child_noapa.stdin.take().unwrap().write_all(&se_stream).unwrap();
+    assert!(
+        child_noapa.wait().unwrap().success(),
+        "SE joint stdin profile with --no-apa --no-biascorrect failed"
+    );
+    assert!(
+        !std::path::PathBuf::from(format!("{}.apa.gz", se_noapa_quant.display())).exists(),
+        "--no-apa must suppress .apa.gz"
+    );
+    for suf in [".psi.gz", ".gene.tpm.gz", ".isoform.tpm.gz", ".jnc.gz", ".map.gz"] {
+        let p = std::path::PathBuf::from(format!("{}{suf}", se_noapa_quant.display()));
+        assert!(p.exists(), "missing joint SE --no-apa output {p:?}");
+    }
 }
 
 #[test]
