@@ -29,10 +29,10 @@ pub enum LorisError {
     #[error("genomics-anno error: {0}")]
     Anno(#[from] genomics_anno::AnnoError),
 
-    #[error("invalid .lann database: {0}")]
+    #[error("invalid companion annotation database (.gann/.lann/.sann): {0}")]
     InvalidAnn(String),
 
-    #[error("reference genome mismatch between .lann and .lidx: {0}")]
+    #[error("reference genome mismatch between companion DB and .lidx: {0}")]
     RefMismatch(String),
 
     #[error("parse error: {0}")]

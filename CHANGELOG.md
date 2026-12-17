@@ -4,6 +4,21 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-17
+
+### Added
+- **Zero-setup built-in forensic QC by default in `loris profile` (`genomics-qc 0.1.2`):**
+  - Automatically runs GRCh38 DepMap/CCLE cell-line authentication (`180` SNPs × `1,042` cell lines, 2-line mixture deconvolution, VerifyBamID contamination, SAMv1 BGZF `.fp_sites.tsv.gz`, `.fingerprint.tsv`) and unmapped-read screening for `8` lab *Mycoplasma* species + `6` oncogenic/lab viruses + `17` PerturbAtlas vector cassettes (`.microbial.tsv`) with zero external DB required (`--no-qc` opts out; `-d`/`--db <.gann>` overrides with full gnomAD/ClinVar/REDIportal/splice-flank/PDX tracks).
+- **Canonical `.gann v1` (`GENANN01`) DBs & `genomics_anno::build`:**
+  - `loris build-db` now emits canonical `.gann v1` databases shared across `loris`, `spurfowl`, and `drongo` (retaining transparent `.lann`/`.sann` backwards-compatibility in `--db` and `inspect-db`, adding `--pon` and `--force-db`, and removing ~1,480 LOC of duplicated DB parsers).
+- **Unified suite CLI & cross-assay `cohort-qc` (`genomics_qc::cohort`):**
+  - Added `loris inspect-index` (`--verify-crc`) and `loris inspect-db --verify-crc`.
+  - Consolidated `cohort-qc` + `cohort-merge` into a single `loris cohort-qc` delegating post-hoc cross-assay merging to `genomics_qc::cohort::run_cohort_qc` (emitting `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, `<out>.cohort_swaps.tsv`, and optional `<out>.cohort_median_baseline.tsv` across `loris`, `spurfowl`, and `drongo`), while preserving `-s`/`--samples` + `-x`/`--index` batch mode.
+  - Standardized `<prefix>.qc.tsv` to a deterministic 2-line horizontal TSV with the 10 suite-wide leading columns (omitting wall-clock `Elapsed_Secs`).
+
+### Changed
+- Upgraded to `genomics-core` / `genomics-qc` / `genomics-anno` `0.1.2` and `langur-core` `1.7.1` (`default-features = false`), completely eliminating `statrs`, `noodles`, and `needletail` from `Cargo.lock` (net **−1,500 LOC** across the workspace).
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

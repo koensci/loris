@@ -11,11 +11,16 @@ use crate::pileup::{
 use flate2::Compression;
 use genomics_core::io::bgzf::BgzfWriter;
 pub use genomics_core::stats::log_beta_binomial_pmf as ln_betabinom_pmf;
+pub use genomics_qc::cohort::{
+    discover_cohort_samples, parse_qc_tsv, run_cohort_qc, CohortKinshipRow, CohortQcConfig,
+    CohortQcStats, CohortSampleInput, CANONICAL_QC_COLUMNS,
+};
 pub use genomics_qc::fingerprint::{
-    authenticate_sample, classify_cohort_relationship, compute_cohort_pairwise_kinship,
-    write_fingerprint_tsv, AssayProfile, CellLineInfo, CellLineMatch, FingerprintConfig,
-    FingerprintPanel, FingerprintStatus, MixtureCall, PairwiseKinshipRow, RefFreeContamReport,
-    SampleFingerprintReport, SampleGenotypeVector, SiteCounts,
+    authenticate_sample, builtin_depmap_panel, classify_cohort_relationship,
+    compute_cohort_pairwise_kinship, write_fingerprint_tsv, write_kinship_tsv, AssayProfile,
+    CellLineInfo, CellLineMatch, FingerprintConfig, FingerprintPanel, FingerprintStatus,
+    MixtureCall, OwnedFpPanel, PairwiseKinshipRow, RefFreeContamReport, SampleFingerprintReport,
+    SampleGenotypeVector, SiteCounts,
 };
 pub use genomics_qc::sex::{
     classify_dna_sex, classify_rna_sex, grch38_centromere, is_grch38_chrx_non_par_pos1,
@@ -47,7 +52,7 @@ impl FingerprintPanel for MmapAnn {
     fn snp_chrom_pos(&self, snp_idx: usize) -> (&str, u32) {
         let fp = &self.fp_snps()[snp_idx];
         let cname = self
-            .chrom_names()
+            .chrom_canonical_names()
             .get(fp.chrom_id as usize)
             .map(String::as_str)
             .unwrap_or(".");
@@ -125,7 +130,7 @@ impl From<&DnaSexQcReport> for SexQcReport {
 fn build_rna_sex_input<A: AlleleObsStore>(
     idx: &MmapIndex,
     profile: &ProfileResult<A>,
-    ann: Option<&MmapAnn>,
+    panel: Option<&dyn FingerprintPanel>,
 ) -> DnaSexInput {
     let mut chry_tpm_sum = 0.0f64;
     let mut xist_tpm = 0.0f64;
@@ -143,9 +148,11 @@ fn build_rna_sex_input<A: AlleleObsStore>(
     }
 
     let (mut chrx_het, mut chrx_cov) = (0usize, 0usize);
-    if let Some(a) = ann {
-        for (c, fp) in profile.fp_counts.iter().zip(a.fp_snps().iter()) {
-            if !fp.is_chrx() || c.depth() < 15 || !is_grch38_chrx_non_par_pos1(fp.pos) {
+    if let Some(p) = panel {
+        let n = profile.fp_counts.len().min(p.num_snps());
+        for (fi, c) in profile.fp_counts[..n].iter().enumerate() {
+            let (_, pos) = p.snp_chrom_pos(fi);
+            if !p.snp_is_chrx(fi) || c.depth() < 15 || !is_grch38_chrx_non_par_pos1(pos) {
                 continue;
             }
             chrx_cov += 1;
@@ -223,12 +230,32 @@ pub fn infer_genetic_sex<A: AlleleObsStore>(
     profile: &ProfileResult<A>,
     ann: Option<&MmapAnn>,
 ) -> SexQcReport {
-    let input = build_rna_sex_input(idx, profile, ann);
+    let panel: Option<&dyn FingerprintPanel> = ann.map(|a| a as &dyn FingerprintPanel);
+    let input = build_rna_sex_input(idx, profile, panel);
     let rep = classify_dna_sex(&input);
     SexQcReport::from(&rep)
 }
 
-/// Authenticate a sample against a `.lann`/`.sann` cell-line database via
+/// Authenticate a sample against any [`FingerprintPanel`] (`.gann`/`.lann`/`.sann` or the
+/// built-in GRCh38 DepMap/CCLE [`OwnedFpPanel`]) via
+/// [`genomics_qc::fingerprint::authenticate_sample`].
+pub fn fingerprint_sample_with_panel<A: AlleleObsStore, P: FingerprintPanel>(
+    idx: &MmapIndex,
+    panel: &P,
+    profile: &ProfileResult<A>,
+    cfg: &FingerprintConfig,
+) -> SampleFingerprintReport {
+    let sex_input = build_rna_sex_input(idx, profile, Some(panel));
+    let site_counts = to_site_counts(&profile.fp_counts);
+    authenticate_sample(
+        panel,
+        &site_counts,
+        cfg,
+        Some(classify_dna_sex(&sex_input)),
+    )
+}
+
+/// Authenticate a sample against a `.gann`/`.lann`/`.sann` cell-line database via
 /// [`genomics_qc::fingerprint::authenticate_sample`] (`AssayProfile::RnaSeq`, Beta-Binomial LOD +
 /// 2-line BIC mixture deconvolution + truncation-conditioned VerifyBamID `Contam_Alpha` + RNA sex QC).
 pub fn fingerprint_sample<A: AlleleObsStore>(
@@ -237,9 +264,17 @@ pub fn fingerprint_sample<A: AlleleObsStore>(
     profile: &ProfileResult<A>,
     cfg: &FingerprintConfig,
 ) -> SampleFingerprintReport {
-    let sex_input = build_rna_sex_input(idx, profile, Some(ann));
-    let site_counts = to_site_counts(&profile.fp_counts);
-    authenticate_sample(ann, &site_counts, cfg, Some(classify_dna_sex(&sex_input)))
+    fingerprint_sample_with_panel(idx, ann, profile, cfg)
+}
+
+/// Authenticate a sample against the lazy-loaded built-in GRCh38 DepMap/CCLE panel
+/// (`180` SNPs × `1,042` cell lines).
+pub fn fingerprint_sample_builtin<A: AlleleObsStore>(
+    idx: &MmapIndex,
+    profile: &ProfileResult<A>,
+    cfg: &FingerprintConfig,
+) -> SampleFingerprintReport {
+    fingerprint_sample_with_panel(idx, builtin_depmap_panel(), profile, cfg)
 }
 
 /// Shared monotonic paired-sample donor-identity classifier for `loris compare`.
@@ -373,24 +408,24 @@ impl SampleGenotypeVectorExt for SampleGenotypeVector {
     }
 }
 
-/// Emit a compact gzipped per-sample genotype table (`<prefix>.fp_sites.tsv.gz`) for
-/// post-hoc scatter/gather cross-assay cohort kinship merging (`loris cohort-merge`).
+/// Emit a compact SAMv1 BGZF per-sample genotype table (`<prefix>.fp_sites.tsv.gz`) for
+/// post-hoc scatter/gather cross-assay cohort kinship merging (`loris cohort-qc`).
 ///
-/// Delegates to [`genomics_qc::fingerprint::write_fp_sites_tsv_gz`] when a companion DB with
-/// fingerprint SNPs is loaded, and falls back to BGZF-compressed panel-free expressed SNPs
-/// otherwise.
-pub fn write_fp_sites_tsv_gz<A: AlleleObsStore>(
+/// Delegates to [`genomics_qc::fingerprint::write_fp_sites_tsv_gz`] when a [`FingerprintPanel`]
+/// with SNPs is supplied (external `.gann`/`.lann`/`.sann` OR built-in DepMap panel), and falls
+/// back to BGZF-compressed panel-free expressed SNPs otherwise.
+pub fn write_fp_sites_tsv_gz_with_panel<A: AlleleObsStore, P: FingerprintPanel>(
     path: &Path,
     idx: &MmapIndex,
-    ann: Option<&MmapAnn>,
+    panel: Option<&P>,
     profile: &ProfileResult<A>,
     min_dp: u32,
 ) -> Result<usize> {
-    if let Some(a) = ann.filter(|a| !a.fp_snps().is_empty()) {
+    if let Some(p) = panel.filter(|p| p.num_snps() > 0) {
         let site_counts = to_site_counts(&profile.fp_counts);
         return Ok(genomics_qc::fingerprint::write_fp_sites_tsv_gz(
             path,
-            a,
+            p,
             &site_counts,
             min_dp,
         )?);
@@ -422,7 +457,7 @@ pub fn write_fp_sites_tsv_gz<A: AlleleObsStore>(
             CellLineGenotype::HomAlt => 2,
             CellLineGenotype::Missing => continue,
         };
-        let cname = idx.get_str(chroms[cid as usize].name);
+        let cname = canonical_chrom(idx.get_str(chroms[cid as usize].name));
         writeln!(w, "{cname}\t{pos}\t{gt_code}\t{vaf:.4}\t{dp}")?;
         written += 1;
     }
@@ -431,19 +466,13 @@ pub fn write_fp_sites_tsv_gz<A: AlleleObsStore>(
     Ok(written)
 }
 
-/// Load a per-sample `.fp_sites.tsv.gz` (or plain TSV) via
-/// [`genomics_qc::fingerprint::read_fp_sites_tsv_gz`].
-pub fn read_fp_sites_tsv_gz(
+/// Emit `<prefix>.fp_sites.tsv.gz` using an optional [`MmapAnn`] companion DB (or panel-free fallback).
+pub fn write_fp_sites_tsv_gz<A: AlleleObsStore>(
     path: &Path,
-    sample_name: impl Into<String>,
-    chrom_intern: &mut FxHashMap<String, u32>,
+    idx: &MmapIndex,
+    ann: Option<&MmapAnn>,
+    profile: &ProfileResult<A>,
     min_dp: u32,
-) -> Result<SampleGenotypeVector> {
-    Ok(genomics_qc::fingerprint::read_fp_sites_tsv_gz(
-        path,
-        sample_name,
-        "RNA-seq",
-        chrom_intern,
-        min_dp,
-    )?)
+) -> Result<usize> {
+    write_fp_sites_tsv_gz_with_panel(path, idx, ann, profile, min_dp)
 }

@@ -14,8 +14,9 @@ use loris_core::io::{
     DEFAULT_CHUNK_SIZE,
 };
 use loris_core::lann::{
-    bind_lann_to_lidx, build_lann_from_files, canonical_chrom, BuildDbConfig, CellLineGenotype,
-    MmapAnn,
+    bind_lann_to_lidx, bind_lann_to_lidx_with_force, build_gann_from_files, build_lann_from_files,
+    canonical_chrom, write_lann, AnnChromRecord, AnnFormat, BuildDbConfig, CellLineGenotype,
+    FpSnpRecord, LannBuffers, MmapAnn, LANN_MAGIC,
 };
 use loris_core::sim::{
     apply_deletion, apply_insertion, apply_snv, simulate_mixture_snp_counts, simulate_pe_reads,
@@ -98,7 +99,7 @@ fn lann_build_open_lookup_and_crc32_corruption_guards() {
     )
     .unwrap();
 
-    let out_lann = dir.path().join("test.lann");
+    let out_gann = dir.path().join("test.gann");
     let cfg = BuildDbConfig {
         gnomad_path: Some(gnomad_vcf),
         rediportal_path: Some(redi_tsv),
@@ -112,7 +113,7 @@ fn lann_build_open_lookup_and_crc32_corruption_guards() {
         ..BuildDbConfig::default()
     };
 
-    let stats = build_lann_from_files(&out_lann, &cfg).unwrap();
+    let stats = build_gann_from_files(&out_gann, &cfg).unwrap();
     assert_eq!(stats.num_gnomad_snps, 2); // chr1:200 below min_af, chr1:300 LowQual
     assert_eq!(stats.num_common_baf_snps, 2);
     assert_eq!(stats.num_redi_sites, 2);
@@ -122,21 +123,23 @@ fn lann_build_open_lookup_and_crc32_corruption_guards() {
     assert_eq!(stats.num_cell_lines, 3);
     assert!(stats.num_masked_regions >= 10);
 
-    let ann = MmapAnn::open(&out_lann).unwrap();
+    let ann = MmapAnn::open(&out_gann).unwrap();
+    assert_eq!(ann.format(), AnnFormat::GannV1);
+    assert_eq!(ann.format().as_str(), "genomics-rs .gann v1");
     assert_eq!(ann.fp_snps().len(), 2);
     assert_eq!(ann.cell_lines().len(), 3);
 
     // Verify packed 2-bit genotypes across all 3 cell lines
     // Sorted chrom canonical order: "1" comes before "X"
     let chr1_id = ann
-        .chroms()
+        .chrom_canonical_names()
         .iter()
-        .position(|c| ann.get_str(c.canonical_name) == "1")
+        .position(|c| c == "1")
         .unwrap() as u32;
     let chrx_id = ann
-        .chroms()
+        .chrom_canonical_names()
         .iter()
-        .position(|c| ann.get_str(c.canonical_name) == "X")
+        .position(|c| c == "X")
         .unwrap() as u32;
     assert_eq!(ann.lookup_gnomad(chr1_id, 100, b'G').unwrap().af_popmax, 0.25);
     assert!(ann.lookup_redi(chr1_id, 150, b'G').unwrap().is_alu());
@@ -158,23 +161,79 @@ fn lann_build_open_lookup_and_crc32_corruption_guards() {
 
     // Verify built-in HLA mask works
     let chr6_id = ann
-        .chroms()
+        .chrom_canonical_names()
         .iter()
-        .position(|c| ann.get_str(c.canonical_name) == "6")
+        .position(|c| c == "6")
         .unwrap() as u32;
     let hla = ann.lookup_masked_region(chr6_id, 30_000_000).unwrap();
     assert_eq!(ann.get_str(hla.label), "HLA_6p21");
 
     // Corrupt a single byte in the middle of the file -> must fail CRC32 check!
-    let mut raw = std::fs::read(&out_lann).unwrap();
+    let mut raw = std::fs::read(&out_gann).unwrap();
     let mid = raw.len() / 2;
     raw[mid] ^= 0x01;
-    let corrupt_path = dir.path().join("corrupt.lann");
+    let corrupt_path = dir.path().join("corrupt.gann");
     std::fs::write(&corrupt_path, &raw).unwrap();
     assert!(matches!(
         MmapAnn::open(&corrupt_path),
         Err(LorisError::InvalidAnn(_))
     ));
+
+    // Legacy `.lann v1` (`LORISAN1`) & `.sann v1` (`SPURAN01`) backwards-compatibility roundtrip
+    let mut pool = genomics_core::container::StringPoolBuilder::new();
+    let c_raw = pool.push("chr1");
+    let c_can = pool.push("1");
+    let legacy_lann = dir.path().join("legacy.lann");
+    write_lann(
+        &legacy_lann,
+        &LannBuffers {
+            string_pool: pool.into_bytes(),
+            chroms: vec![AnnChromRecord {
+                name: c_raw,
+                canonical_name: c_can,
+                gnomad_offset: 0,
+                gnomad_count: 0,
+                redi_offset: 0,
+                redi_count: 0,
+                hotspot_offset: 0,
+                hotspot_count: 0,
+                fp_offset: 0,
+                fp_count: 1,
+                mask_offset: 0,
+                mask_count: 0,
+                flank_offset: 0,
+                flank_count: 0,
+            }],
+            fp_snps: vec![FpSnpRecord::new(0, 100, 0.35, 0, 2, 0)],
+            microbial_k: 25,
+            microbial_stride_shift: 3,
+            ..LannBuffers::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(&std::fs::read(&legacy_lann).unwrap()[..8], &LANN_MAGIC);
+    let opened_lann = MmapAnn::open(&legacy_lann).unwrap();
+    assert_eq!(opened_lann.format(), AnnFormat::LannV1);
+    assert_eq!(opened_lann.chrom_fp_snps(0).len(), 1);
+
+    let mut spool = genomics_core::container::StringPoolBuilder::new();
+    let sc_raw = spool.push("chr1");
+    let legacy_sann = dir.path().join("legacy.sann");
+    genomics_anno::ann::write_sann(
+        &legacy_sann,
+        &genomics_anno::ann::SannBuffers {
+            string_pool: spool.into_bytes(),
+            chroms: vec![genomics_anno::ann::SannChromRecord { name: sc_raw }],
+            fp_snps: vec![FpSnpRecord::new(0, 100, 0.35, 0, 2, 0)],
+            microbial_k: 25,
+            microbial_stride_shift: 3,
+            ..genomics_anno::ann::SannBuffers::default()
+        },
+    )
+    .unwrap();
+    let opened_sann = MmapAnn::open(&legacy_sann).unwrap();
+    assert_eq!(opened_sann.format(), AnnFormat::SannV1);
+    assert_eq!(opened_sann.chrom_fp_snps(0).len(), 1);
 }
 
 #[test]
@@ -227,8 +286,9 @@ fn variant_index_preset_and_lann_ref_validation_plus_minus_strands() {
         let r = chrom[(p - 1) as usize] as char;
         let alt = if r == 'A' { 'G' } else { 'A' };
         let wrong_r = if r == 'A' { 'C' } else { 'A' };
+        let wrong_alt = if wrong_r == 'A' { 'G' } else { 'T' };
         good_fp.push_str(&format!("1\t{p}\t{r}\t{alt}\t0.40\n"));
-        bad_fp.push_str(&format!("1\t{p}\t{wrong_r}\t{alt}\t0.40\n"));
+        bad_fp.push_str(&format!("1\t{p}\t{wrong_r}\t{wrong_alt}\t0.40\n"));
     }
 
     let good_fp_path = dir.path().join("good_fp.tsv");
@@ -270,6 +330,9 @@ fn variant_index_preset_and_lann_ref_validation_plus_minus_strands() {
         bind_lann_to_lidx(&ann_bad, &idx),
         Err(LorisError::RefMismatch(_))
     ));
+    let forced = bind_lann_to_lidx_with_force(&ann_bad, &idx, true).unwrap();
+    assert_eq!(forced.ref_sites_checked, 10);
+    assert_eq!(forced.ref_sites_mismatched, 10);
 }
 
 #[test]

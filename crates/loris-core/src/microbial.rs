@@ -10,8 +10,9 @@ use crate::lann::format::{
 pub use crate::vector_cassettes::BUILTIN_VECTOR_CASSETTES;
 pub use genomics_core::seq::{for_each_sampled_canonical_kmer, is_informative_kmer, mix64};
 pub use genomics_qc::microbial::{
-    write_microbial_tsv, MicrobialAccum, MicrobialPanelView, MicrobialQcReport, MicrobialTaxonInfo,
-    MicrobialTaxonSummary, SpikeInSpecies,
+    builtin_microbial_panel, builtin_microbial_screen, write_microbial_tsv, MicrobialAccum,
+    MicrobialPanelView, MicrobialQcReport, MicrobialTaxonInfo, MicrobialTaxonSummary,
+    OwnedMicrobialPanel, SpikeInSpecies,
 };
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
@@ -98,10 +99,25 @@ fn meta_panel_view_from_ann(ann: &MmapAnn) -> Option<MicrobialPanelView<'static>
     })
 }
 
+enum ScreenBackend<'a> {
+    Owned(genomics_qc::microbial::MicrobialScreenIndex<'a>),
+    Static(&'static genomics_qc::microbial::MicrobialScreenIndex<'static>),
+}
+
+impl<'a> ScreenBackend<'a> {
+    #[inline]
+    fn as_ref(&self) -> &genomics_qc::microbial::MicrobialScreenIndex<'_> {
+        match self {
+            ScreenBackend::Owned(qc) => qc,
+            ScreenBackend::Static(qc) => qc,
+        }
+    }
+}
+
 /// Fast runtime contamination screen wrapping [`genomics_qc::microbial::MicrobialScreenIndex`]
 /// plus Loris's mapped-read `--filter-xspecies` / fused `.lann` + `.xeno` cross-species filter.
 pub struct MicrobialScreenIndex<'a> {
-    inner: Option<genomics_qc::microbial::MicrobialScreenIndex<'a>>,
+    inner: Option<ScreenBackend<'a>>,
     k: usize,
     stride_shift: u32,
     stride_mask: u64,
@@ -110,7 +126,7 @@ pub struct MicrobialScreenIndex<'a> {
 }
 
 impl<'a> MicrobialScreenIndex<'a> {
-    /// Disabled empty screen (neither built-in vector cassettes nor `.lann` panel active).
+    /// Disabled empty screen (neither built-in vector cassettes nor microbial/viral panel active).
     pub fn empty() -> Self {
         Self {
             inner: None,
@@ -119,6 +135,21 @@ impl<'a> MicrobialScreenIndex<'a> {
             stride_mask: (1u64 << DEFAULT_MICROBIAL_STRIDE_SHIFT) - 1,
             has_kmers: false,
             taxa_categories: Vec::new(),
+        }
+    }
+
+    /// Zero-copy runtime screen backed by the lazy-loaded built-in GRCh38 microbial + viral +
+    /// 17-cassette PerturbAtlas vector panel ([`builtin_microbial_screen`]).
+    pub fn from_builtin() -> Self {
+        let panel = builtin_microbial_panel();
+        let stride_shift = (panel.stride_shift.min(12)) as u32;
+        Self {
+            inner: Some(ScreenBackend::Static(builtin_microbial_screen())),
+            k: panel.k.clamp(15, 25),
+            stride_shift,
+            stride_mask: (1u64 << stride_shift) - 1,
+            has_kmers: !panel.kmers.is_empty(),
+            taxa_categories: panel.taxa.iter().map(|t| t.category).collect(),
         }
     }
 
@@ -145,9 +176,8 @@ impl<'a> MicrobialScreenIndex<'a> {
                 )
             };
 
-        let inner = Some(genomics_qc::microbial::MicrobialScreenIndex::new(
-            panel,
-            |_, _| None,
+        let inner = Some(ScreenBackend::Owned(
+            genomics_qc::microbial::MicrobialScreenIndex::new(panel, |_, _| None),
         ));
 
         Self {
@@ -161,8 +191,8 @@ impl<'a> MicrobialScreenIndex<'a> {
     }
 
     #[inline]
-    pub fn inner(&self) -> Option<&genomics_qc::microbial::MicrobialScreenIndex<'a>> {
-        self.inner.as_ref()
+    pub fn inner(&self) -> Option<&genomics_qc::microbial::MicrobialScreenIndex<'_>> {
+        self.inner.as_ref().map(ScreenBackend::as_ref)
     }
 
     #[inline]
@@ -208,7 +238,7 @@ impl<'a> MicrobialScreenIndex<'a> {
     /// Screen an unmapped paired-end fragment `(s1, s2)` via [`genomics_qc::microbial`].
     #[inline]
     pub fn classify_pair(&self, s1: &[u8], s2: &[u8], acc: &mut MicrobialAccum) {
-        if let Some(ref qc) = self.inner {
+        if let Some(qc) = self.inner() {
             qc.screen_unmapped_pair(s1, s2, acc);
         }
     }
@@ -216,7 +246,7 @@ impl<'a> MicrobialScreenIndex<'a> {
     /// Screen an unmapped single-end read `s` via [`genomics_qc::microbial`].
     #[inline]
     pub fn classify_single(&self, s: &[u8], acc: &mut MicrobialAccum) {
-        if let Some(ref qc) = self.inner {
+        if let Some(qc) = self.inner() {
             qc.screen_unmapped_pair(s, &[], acc);
         }
     }
@@ -272,7 +302,7 @@ impl<'a> MicrobialScreenIndex<'a> {
         s2: &[u8],
         acc: &mut MicrobialAccum,
     ) -> bool {
-        let Some(ref qc) = self.inner else {
+        let Some(qc) = self.inner() else {
             return false;
         };
         if !self.has_kmers {
@@ -317,7 +347,7 @@ impl<'a> MicrobialScreenIndex<'a> {
         buf: &[(u64, u64, u32)],
         acc: &mut MicrobialAccum,
     ) -> bool {
-        let Some(ref qc) = self.inner else {
+        let Some(qc) = self.inner() else {
             return false;
         };
         if !self.has_kmers || buf.is_empty() {
@@ -477,12 +507,19 @@ pub(crate) fn collect_sampled_k25_with_pos(
 /// Return the number of uniquely indexed, GRCh38-subtracted canonical 21-mers per built-in
 /// engineering/selection cassette in [`BUILTIN_VECTOR_CASSETTES`] order.
 pub fn builtin_vector_indexed_kmers() -> Vec<u32> {
-    let screen = MicrobialScreenIndex::from_ann(None);
-    screen
-        .inner
-        .as_ref()
-        .map(|qc| qc.vector_indexed_kmers().to_vec())
-        .unwrap_or_default()
+    builtin_microbial_screen().vector_indexed_kmers().to_vec()
+}
+
+/// Summarize [`MicrobialAccum`] against the built-in GRCh38 microbial + viral + 17-cassette
+/// PerturbAtlas vector panel ([`builtin_microbial_screen`]).
+pub fn summarize_microbial_builtin(acc: &MicrobialAccum, total_reads: u64) -> MicrobialQcReport {
+    genomics_qc::microbial::summarize_microbial(
+        builtin_microbial_screen(),
+        acc,
+        total_reads,
+        SpikeInSpecies::None,
+        u64::MAX,
+    )
 }
 
 /// Summarize [`MicrobialAccum`] into a [`MicrobialQcReport`] via

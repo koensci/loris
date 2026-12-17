@@ -1047,66 +1047,26 @@ impl TrackedSiteIndex {
         }
     }
 
-    /// Map every `.lann` `FpSnp` onto all covering `.lidx` genes' CSG coordinates.
+    /// Map every `.gann`/`.lann`/`.sann` `FpSnp` onto all covering `.lidx` genes' CSG coordinates.
     pub fn build(idx: &MmapIndex, ann: &MmapAnn, binding: &LannBinding) -> Self {
         let n_genes = idx.genes().len();
         let mut per_gene: Vec<Vec<GeneTrackedSite>> = vec![Vec::new(); n_genes];
         let fp_snps = ann.fp_snps();
-        let genes = idx.genes();
-        let pmax = idx.gene_prefix_max_end();
         let mut mapped_count = 0usize;
 
         for (fp_idx, fp) in fp_snps.iter().enumerate() {
             let Some(lidx_cid) = binding.ann_to_lidx_chrom[fp.chrom_id as usize] else {
                 continue;
             };
-            let chrom = &idx.chroms()[lidx_cid as usize];
-            let g_start = chrom.first_gene as usize;
-            let g_end = g_start + chrom.num_genes as usize;
-
-            let mut lo = g_start;
-            let mut hi = g_end;
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if pmax[mid] < fp.pos {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-
-            let mut hit_any = false;
-            for (gid, g) in genes.iter().enumerate().take(g_end).skip(lo) {
-                if g.genomic_start > fp.pos {
-                    break;
-                }
-                if g.genomic_end < fp.pos {
-                    continue;
-                }
-                let is_pos = g.is_pos_strand();
-                for nd in idx.gene_nodes(gid as u32) {
-                    if nd.len == 0 {
-                        continue;
-                    }
-                    let nd_end = nd.genomic_coord + nd.len - 1;
-                    if fp.pos >= nd.genomic_coord && fp.pos <= nd_end {
-                        let off = if is_pos {
-                            fp.pos - nd.genomic_coord
-                        } else {
-                            nd_end - fp.pos
-                        };
-                        per_gene[gid].push(GeneTrackedSite {
-                            csg_off: nd.gene_seq_offset + off,
-                            fp_idx: fp_idx as u32,
-                            ref_base: fp.ref_base(),
-                            alt_base: fp.alt_base(),
-                        });
-                        hit_any = true;
-                        break;
-                    }
-                }
-            }
-            if hit_any {
+            if Self::map_site_into_per_gene(
+                idx,
+                lidx_cid,
+                fp.pos,
+                fp_idx as u32,
+                fp.ref_base(),
+                fp.alt_base(),
+                &mut per_gene,
+            ) {
                 mapped_count += 1;
             }
         }
@@ -1120,6 +1080,121 @@ impl TrackedSiteIndex {
             num_fp_snps: fp_snps.len(),
             num_mapped_fp_snps: mapped_count,
         }
+    }
+
+    /// Map every SNP in an owned `.fpdb` panel (such as
+    /// [`genomics_qc::fingerprint::builtin_depmap_panel`]) onto all covering `.lidx` genes' CSG
+    /// coordinates. Cleanly produces 0 mapped sites on non-human or synthetic genomes whose
+    /// chromosomes/coordinates do not overlap the panel.
+    pub fn build_from_owned_panel(
+        idx: &MmapIndex,
+        panel: &genomics_qc::fingerprint::OwnedFpPanel,
+    ) -> Self {
+        let mut lidx_by_canon: FxHashMap<String, u32> = FxHashMap::default();
+        for (cid, c) in idx.chroms().iter().enumerate() {
+            lidx_by_canon.insert(
+                crate::lann::format::canonical_chrom(idx.get_str(c.name)),
+                cid as u32,
+            );
+        }
+
+        let n_genes = idx.genes().len();
+        let mut per_gene: Vec<Vec<GeneTrackedSite>> = vec![Vec::new(); n_genes];
+        let fp_snps = panel.fp_snps();
+        let mut mapped_count = 0usize;
+
+        for (fp_idx, fp) in fp_snps.iter().enumerate() {
+            let canon = panel.chrom_canonical_name(fp.chrom_id);
+            let Some(&lidx_cid) = lidx_by_canon.get(canon) else {
+                continue;
+            };
+            if Self::map_site_into_per_gene(
+                idx,
+                lidx_cid,
+                fp.pos,
+                fp_idx as u32,
+                fp.ref_base(),
+                fp.alt_base(),
+                &mut per_gene,
+            ) {
+                mapped_count += 1;
+            }
+        }
+
+        for list in &mut per_gene {
+            list.sort_unstable_by_key(|s| (s.csg_off, s.fp_idx));
+        }
+
+        Self {
+            per_gene,
+            num_fp_snps: fp_snps.len(),
+            num_mapped_fp_snps: mapped_count,
+        }
+    }
+
+    /// Map the lazy-loaded built-in GRCh38 DepMap/CCLE 180-SNP panel onto `.lidx` CSG coordinates.
+    pub fn build_from_builtin_depmap(idx: &MmapIndex) -> Self {
+        Self::build_from_owned_panel(idx, genomics_qc::fingerprint::builtin_depmap_panel())
+    }
+
+    fn map_site_into_per_gene(
+        idx: &MmapIndex,
+        lidx_cid: u32,
+        pos: u32,
+        fp_idx: u32,
+        ref_base: u8,
+        alt_base: u8,
+        per_gene: &mut [Vec<GeneTrackedSite>],
+    ) -> bool {
+        let genes = idx.genes();
+        let pmax = idx.gene_prefix_max_end();
+        let chrom = &idx.chroms()[lidx_cid as usize];
+        let g_start = chrom.first_gene as usize;
+        let g_end = g_start + chrom.num_genes as usize;
+
+        let mut lo = g_start;
+        let mut hi = g_end;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pmax[mid] < pos {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        let mut hit_any = false;
+        for (gid, g) in genes.iter().enumerate().take(g_end).skip(lo) {
+            if g.genomic_start > pos {
+                break;
+            }
+            if g.genomic_end < pos {
+                continue;
+            }
+            let is_pos = g.is_pos_strand();
+            for nd in idx.gene_nodes(gid as u32) {
+                if nd.len == 0 {
+                    continue;
+                }
+                let nd_end = nd.genomic_coord + nd.len - 1;
+                if pos >= nd.genomic_coord && pos <= nd_end {
+                    let off = if is_pos {
+                        pos - nd.genomic_coord
+                    } else {
+                        nd_end - pos
+                    };
+                    per_gene[gid].push(GeneTrackedSite {
+                        csg_off: nd.gene_seq_offset + off,
+                        fp_idx,
+                        ref_base,
+                        alt_base,
+                    });
+                    hit_any = true;
+                    break;
+                }
+            }
+        }
+        hit_any
     }
 
     #[inline]

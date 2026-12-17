@@ -1,19 +1,22 @@
-//! `.lann v1` / `.sann v1` companion annotation database wrapper backed by
-//! [`genomics_anno::ann`] and [`genomics_core`] (`#![forbid(unsafe_code)]`).
+//! `.gann v1` (`GENANN01`) + backwards-compatible `.lann v1` (`LORISAN1`) / `.sann v1`
+//! (`SPURAN01`) companion annotation database wrapper backed by [`genomics_anno::ann`] and
+//! [`genomics_core`] (`#![forbid(unsafe_code)]`).
 //!
-//! Preserves 100% binary compatibility with Loris `.lann v1` (`LORISAN1`) while also supporting
-//! Spurfowl `.sann v1` (`SPURAN01`) companion databases seamlessly, enforcing full per-section
-//! CRC32 verification on [`MmapAnn::open`], and providing `.lidx v2` binding + REF validation.
+//! Enforces full per-section CRC32 verification on [`MmapAnn::open`], delegates O(1) / O(log N)
+//! per-chromosome lookups across all three formats to `genomics-anno`, and provides `.lidx v2`
+//! binding + REF validation.
 
 use crate::error::{LorisError, Result};
 pub use genomics_anno::ann::{
-    write_lann, AnnDbKind, AnnSectionEntry, AnnSummary, CellLineRecord, FpSnpRecord,
-    GnomadSnpRecord, HotspotRecord, LannBuffers, LannChromRecord as AnnChromRecord,
-    LannHeader as AnnHeader, LannSectionTag as AnnSectionTag, MaskedRegionKind, MaskedRegionRecord,
-    MicrobialTaxonRecord, PonSiteRecord, RediSiteRecord, SannChromRecord, SpliceFlankRecord,
-    StrRef, ANN_VERSION as LANN_VERSION, CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_MASK,
-    CELLLINE_SEX_UNKNOWN, CELLLINE_SEX_XX, CELLLINE_SEX_XY, FLAG_HAS_CELL_LINES,
-    FLAG_HAS_SECTION_CRC32, FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX, GNOMAD_FLAG_COMMON_BAF,
+    write_gann, write_lann, AnnDbKind, AnnFormat, AnnSectionEntry, AnnSummary, CellLineRecord,
+    FpSnpRecord, GannBuffers, GannChromRecord, GannHeader, GannSectionTag, GnomadSnpRecord,
+    HotspotRecord, LannBuffers, LannChromRecord as AnnChromRecord, LannHeader as AnnHeader,
+    LannSectionTag as AnnSectionTag, MaskedRegionKind, MaskedRegionRecord, MicrobialTaxonRecord,
+    PonSiteRecord, RediSiteRecord, SannChromRecord, SpliceFlankRecord, StrRef,
+    ANN_VERSION as LANN_VERSION, CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_MASK, CELLLINE_SEX_UNKNOWN,
+    CELLLINE_SEX_XX, CELLLINE_SEX_XY, FLAG_HAS_CELL_LINES, FLAG_HAS_SECTION_CRC32,
+    FP_FLAG_3P_ENRICHED, FP_FLAG_CHRX, GANN_FLAG_HAS_MICROBIAL, GANN_FLAG_HAS_PON,
+    GANN_FLAG_HAS_REDI_SITES, GANN_FLAG_HAS_SPLICE_FLANKS, GANN_MAGIC, GNOMAD_FLAG_COMMON_BAF,
     GNOMAD_FLAG_INDEL_ANCHOR, GNOMAD_FLAG_POP_BALANCED, HOTSPOT_FLAG_CANCER_HOTSPOT,
     HOTSPOT_FLAG_CIVIC, HOTSPOT_FLAG_CLINVAR_PATH, HOTSPOT_FLAG_CUSTOM, HOTSPOT_FLAG_INDEL,
     HOTSPOT_FLAG_TSG_NMD_RESCUE, LANN_FLAG_HAS_MICROBIAL, LANN_FLAG_HAS_SPLICE_FLANKS, LANN_MAGIC,
@@ -52,9 +55,18 @@ pub struct MmapAnn {
 }
 
 impl MmapAnn {
-    /// Open and validate a `.lann v1` (`LORISAN1`) or `.sann v1` (`SPURAN01`) companion database,
+    /// Open and validate a `.gann v1`, `.lann v1`, or `.sann v1` companion database,
     /// verifying both header CRC32 and all per-section CRC32 checksums.
     pub fn open(path: &Path) -> Result<Self> {
+        let ann = Self::open_header_only(path)?;
+        ann.verify_section_crcs()?;
+        Ok(ann)
+    }
+
+    /// Open a `.gann v1`, `.lann v1`, or `.sann v1` companion database, verifying the header CRC32
+    /// and section table layout without hashing every section payload (call
+    /// [`Self::verify_section_crcs`] to run full parallel CRC32 verification).
+    pub fn open_header_only(path: &Path) -> Result<Self> {
         let map_err = |e: genomics_anno::AnnoError| match e {
             genomics_anno::AnnoError::Io(source) => LorisError::IoPath {
                 path: path.to_path_buf(),
@@ -63,13 +75,25 @@ impl MmapAnn {
             other => LorisError::InvalidAnn(other.to_string()),
         };
         let inner = genomics_anno::ann::MmapAnn::open(path).map_err(map_err)?;
-        inner.verify_section_crcs().map_err(map_err)?;
         Ok(Self { inner })
+    }
+
+    /// Verify per-section CRC32 checksums in parallel across all sections.
+    pub fn verify_section_crcs(&self) -> Result<()> {
+        self.inner
+            .verify_section_crcs()
+            .map_err(|e| LorisError::InvalidAnn(e.to_string()))
     }
 
     #[inline]
     pub fn inner(&self) -> &genomics_anno::ann::MmapAnn {
         &self.inner
+    }
+
+    /// Exact on-disk companion DB format (`.gann v1`, `.lann v1`, or `.sann v1`).
+    #[inline]
+    pub fn format(&self) -> AnnFormat {
+        self.inner.format()
     }
 
     #[inline]
@@ -102,7 +126,13 @@ impl MmapAnn {
         self.inner.chrom_canonical_names()
     }
 
-    /// `.lann v1` per-chromosome directory slice (`&[]` when opened from a `.sann v1` file).
+    /// Canonical `.gann v1` per-chromosome directory slice (`&[]` on legacy `.lann`/`.sann`).
+    #[inline]
+    pub fn gann_chroms(&self) -> &[GannChromRecord] {
+        self.inner.gann_chroms()
+    }
+
+    /// Legacy `.lann v1` per-chromosome directory slice (`&[]` on `.gann`/`.sann`).
     #[inline]
     pub fn chroms(&self) -> &[AnnChromRecord] {
         self.inner.lann_chroms()
@@ -183,25 +213,10 @@ impl MmapAnn {
         self.inner.masked_region_kind(rec)
     }
 
-    /// Return the packed 2-bit genotype slice for `cell_line_idx` (works for both `.lann` and `.sann`).
+    /// Return the packed 2-bit genotype slice for `cell_line_idx` (works across `.gann`/`.lann`/`.sann`).
     #[inline]
     pub fn cell_line_gt_slice(&self, cell_line_idx: usize) -> &[u8] {
-        let stride = self.inner.gt_stride_bytes();
-        let gts = self.inner.cell_line_genotypes();
-        let off = match self.inner.kind() {
-            AnnDbKind::LannV1 => self
-                .inner
-                .cell_lines()
-                .get(cell_line_idx)
-                .map_or(gts.len(), |cl| cl.lann_gt_byte_offset() as usize),
-            AnnDbKind::SannV1 => cell_line_idx.saturating_mul(stride),
-        };
-        let end = off.saturating_add(stride).min(gts.len());
-        if off <= end {
-            &gts[off..end]
-        } else {
-            &[]
-        }
+        self.inner.cell_line_gt_slice(cell_line_idx)
     }
 
     /// Decode one cell line's genotype at fingerprint SNP index `fp_idx`.
@@ -212,80 +227,37 @@ impl MmapAnn {
 
     #[inline]
     pub fn chrom_gnomad_snps(&self, ann_chrom_id: u32) -> &[GnomadSnpRecord] {
-        let lann_chroms = self.inner.lann_chroms();
-        if let Some(c) = lann_chroms.get(ann_chrom_id as usize) {
-            let s = c.gnomad_offset as usize;
-            return &self.gnomad_snps()[s..s + c.gnomad_count as usize];
-        }
-        let all = self.gnomad_snps();
-        let lo = all.partition_point(|r| r.chrom_id < ann_chrom_id);
-        let hi = lo + all[lo..].partition_point(|r| r.chrom_id == ann_chrom_id);
-        &all[lo..hi]
+        self.inner.chrom_gnomad_snps(ann_chrom_id)
     }
 
     #[inline]
     pub fn chrom_redi_sites(&self, ann_chrom_id: u32) -> &[RediSiteRecord] {
-        let lann_chroms = self.inner.lann_chroms();
-        if let Some(c) = lann_chroms.get(ann_chrom_id as usize) {
-            let s = c.redi_offset as usize;
-            return &self.redi_sites()[s..s + c.redi_count as usize];
-        }
-        let all = self.redi_sites();
-        let lo = all.partition_point(|r| r.chrom_id < ann_chrom_id);
-        let hi = lo + all[lo..].partition_point(|r| r.chrom_id == ann_chrom_id);
-        &all[lo..hi]
+        self.inner.chrom_redi_sites(ann_chrom_id)
     }
 
     #[inline]
     pub fn chrom_hotspots(&self, ann_chrom_id: u32) -> &[HotspotRecord] {
-        let lann_chroms = self.inner.lann_chroms();
-        if let Some(c) = lann_chroms.get(ann_chrom_id as usize) {
-            let s = c.hotspot_offset as usize;
-            return &self.hotspots()[s..s + c.hotspot_count as usize];
-        }
-        let all = self.hotspots();
-        let lo = all.partition_point(|r| r.chrom_id < ann_chrom_id);
-        let hi = lo + all[lo..].partition_point(|r| r.chrom_id == ann_chrom_id);
-        &all[lo..hi]
+        self.inner.chrom_hotspots(ann_chrom_id)
+    }
+
+    #[inline]
+    pub fn chrom_pon_sites(&self, ann_chrom_id: u32) -> &[PonSiteRecord] {
+        self.inner.chrom_pon_sites(ann_chrom_id)
     }
 
     #[inline]
     pub fn chrom_fp_snps(&self, ann_chrom_id: u32) -> &[FpSnpRecord] {
-        let lann_chroms = self.inner.lann_chroms();
-        if let Some(c) = lann_chroms.get(ann_chrom_id as usize) {
-            let s = c.fp_offset as usize;
-            return &self.fp_snps()[s..s + c.fp_count as usize];
-        }
-        let all = self.fp_snps();
-        let lo = all.partition_point(|r| r.chrom_id < ann_chrom_id);
-        let hi = lo + all[lo..].partition_point(|r| r.chrom_id == ann_chrom_id);
-        &all[lo..hi]
+        self.inner.chrom_fp_snps(ann_chrom_id)
     }
 
     #[inline]
     pub fn chrom_splice_flanks(&self, ann_chrom_id: u32) -> &[SpliceFlankRecord] {
-        let lann_chroms = self.inner.lann_chroms();
-        if let Some(c) = lann_chroms.get(ann_chrom_id as usize) {
-            let s = c.flank_offset as usize;
-            return &self.splice_flanks()[s..s + c.flank_count as usize];
-        }
-        let all = self.splice_flanks();
-        let lo = all.partition_point(|r| r.chrom_id < ann_chrom_id);
-        let hi = lo + all[lo..].partition_point(|r| r.chrom_id == ann_chrom_id);
-        &all[lo..hi]
+        self.inner.chrom_splice_flanks(ann_chrom_id)
     }
 
     #[inline]
     pub fn chrom_masked_regions(&self, ann_chrom_id: u32) -> &[MaskedRegionRecord] {
-        let lann_chroms = self.inner.lann_chroms();
-        if let Some(c) = lann_chroms.get(ann_chrom_id as usize) {
-            let s = c.mask_offset as usize;
-            return &self.masked_regions()[s..s + c.mask_count as usize];
-        }
-        let all = self.masked_regions();
-        let lo = all.partition_point(|r| r.chrom_id < ann_chrom_id);
-        let hi = lo + all[lo..].partition_point(|r| r.chrom_id == ann_chrom_id);
-        &all[lo..hi]
+        self.inner.chrom_masked_regions(ann_chrom_id)
     }
 
     /// Binary-search for a gnomAD SNP at `(ann_chrom_id, pos, alt_base)`.
@@ -412,10 +384,20 @@ fn lookup_lidx_ref_base(idx: &MmapIndex, lidx_chrom_id: u32, pos: u32) -> Option
     None
 }
 
-/// Bind a `.lann v1` or `.sann v1` database to a `.lidx v2` index via bare canonical chromosome
-/// names and validate REF alleles directly against `idx.csg_seq()` (catching GRCh37/GRCh38
-/// genome build mismatches at startup).
+/// Bind a `.gann v1`, `.lann v1`, or `.sann v1` database to a `.lidx v2` index via bare canonical
+/// chromosome names and validate REF alleles directly against `idx.csg_seq()` (catching
+/// GRCh37/GRCh38 genome build mismatches at startup).
 pub fn bind_lann_to_lidx(ann: &MmapAnn, idx: &MmapIndex) -> Result<LannBinding> {
+    bind_lann_to_lidx_with_force(ann, idx, false)
+}
+
+/// Bind a companion database to a `.lidx v2` index, optionally allowing REF mismatches when
+/// `force_db` is `true` (logs a warning to stderr instead of failing).
+pub fn bind_lann_to_lidx_with_force(
+    ann: &MmapAnn,
+    idx: &MmapIndex,
+    force_db: bool,
+) -> Result<LannBinding> {
     let mut ann_by_canon: FxHashMap<&str, u32> = FxHashMap::default();
     for (aid, canon) in ann.chrom_canonical_names().iter().enumerate() {
         ann_by_canon.insert(canon.as_str(), aid as u32);
@@ -484,10 +466,15 @@ pub fn bind_lann_to_lidx(ann: &MmapAnn, idx: &MmapIndex) -> Result<LannBinding> 
     if (checked >= 20 && mismatched * 100 > checked)
         || ((5..20).contains(&checked) && mismatched * 5 > checked)
     {
-        return Err(LorisError::RefMismatch(format!(
+        let msg = format!(
             "{mismatched}/{checked} ({:.1}%) companion DB REF bases disagree with .lidx CsgSeq (check genome build, e.g. GRCh38 vs GRCh37)",
             100.0 * (mismatched as f64) / (checked as f64)
-        )));
+        );
+        if force_db {
+            eprintln!("warning (--force-db): {msg}");
+        } else {
+            return Err(LorisError::RefMismatch(msg));
+        }
     }
 
     Ok(LannBinding {

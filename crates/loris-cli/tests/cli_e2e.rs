@@ -54,7 +54,19 @@ fn cli_end_to_end_index_build_db_inspect_profile_and_cohort_qc() {
         .unwrap();
     assert!(st.success(), "loris index failed");
 
-    // 2. `loris build-db` (with `--fasta` splice flanks + minimal DepMap cell-line table)
+    // 1b. `loris inspect-index` (with `--verify-crc`)
+    let inspect_idx = Command::new(bin)
+        .args(["inspect-index", "-x", lidx_p.to_str().unwrap(), "--verify-crc"])
+        .output()
+        .unwrap();
+    assert!(inspect_idx.status.success(), "loris inspect-index failed");
+    let inspect_idx_out = String::from_utf8_lossy(&inspect_idx.stdout);
+    assert!(
+        inspect_idx_out.contains("chroms=1") && inspect_idx_out.contains("crc32=OK"),
+        "unexpected inspect-index output: {inspect_idx_out}"
+    );
+
+    // 2. `loris build-db` (emits canonical `.gann v1` with `--fasta` splice flanks + DepMap cell lines)
     let gt_p = dir.path().join("gt.tsv");
     std::fs::write(&gt_p, "chrom\tpos\tref\talt\tACH-0001\tACH-0002\nchr1\t700\tA\tG\t2\t0\n").unwrap();
     let meta_p = dir.path().join("Model.csv");
@@ -63,11 +75,11 @@ fn cli_end_to_end_index_build_db_inspect_profile_and_cohort_qc() {
         "ModelID,PatientID,CellLineName,OncotreeLineage,Sex\nACH-0001,PT-1,LINE_A,Lung,Female\nACH-0002,PT-2,LINE_B,Lung,Male\n",
     )
     .unwrap();
-    let lann_p = dir.path().join("test.lann");
+    let gann_p = dir.path().join("test.gann");
     let st = Command::new(bin)
         .args([
             "build-db",
-            "--index",
+            "-x",
             lidx_p.to_str().unwrap(),
             "--fasta",
             fa_p.to_str().unwrap(),
@@ -77,24 +89,30 @@ fn cli_end_to_end_index_build_db_inspect_profile_and_cohort_qc() {
             gt_p.to_str().unwrap(),
             "--no-builtin-masks",
             "-o",
-            lann_p.to_str().unwrap(),
+            gann_p.to_str().unwrap(),
         ])
         .status()
         .unwrap();
     assert!(st.success(), "loris build-db failed");
 
-    // 3. `loris inspect-db`
-    let st = Command::new(bin)
+    // 3. `loris inspect-db --verify-crc`
+    let inspect_db = Command::new(bin)
         .args([
             "inspect-db",
-            "--db",
-            lann_p.to_str().unwrap(),
-            "--index",
+            "-d",
+            gann_p.to_str().unwrap(),
+            "-x",
             lidx_p.to_str().unwrap(),
+            "--verify-crc",
         ])
-        .status()
+        .output()
         .unwrap();
-    assert!(st.success(), "loris inspect-db failed");
+    assert!(inspect_db.status.success(), "loris inspect-db failed");
+    let inspect_db_out = String::from_utf8_lossy(&inspect_db.stdout);
+    assert!(
+        inspect_db_out.contains("genomics-rs .gann v1") && inspect_db_out.contains("CRC32 OK"),
+        "expected canonical .gann v1 format label + CRC32 OK, got: {inspect_db_out}"
+    );
 
     // Generate 3 synthetic samples for `profile` + `cohort-qc`
     let mut tx_ref = Vec::new();
@@ -130,7 +148,7 @@ fn cli_end_to_end_index_build_db_inspect_profile_and_cohort_qc() {
             "-x",
             lidx_p.to_str().unwrap(),
             "-d",
-            lann_p.to_str().unwrap(),
+            gann_p.to_str().unwrap(),
             "--gtf",
             gtf_p.to_str().unwrap(),
             "--stranded",
@@ -148,6 +166,7 @@ fn cli_end_to_end_index_build_db_inspect_profile_and_cohort_qc() {
     for ext in [
         "qc.tsv",
         "fingerprint.tsv",
+        "fp_sites.tsv.gz",
         "gene.tpm.tsv.gz",
         "variants.tsv.gz",
         "variants.vcf.gz",
@@ -162,7 +181,29 @@ fn cli_end_to_end_index_build_db_inspect_profile_and_cohort_qc() {
         assert!(f.exists(), "missing expected profile output: {}", f.display());
     }
 
-    // 5. `loris cohort-qc`
+    // Verify unified 2-line horizontal `.qc.tsv` schema with exact 10 leading columns & zero Elapsed_Secs
+    let qc_txt = std::fs::read_to_string(dir.path().join("single_s0.qc.tsv")).unwrap();
+    let qc_lines: Vec<&str> = qc_txt.lines().collect();
+    assert_eq!(qc_lines.len(), 2, "expected 2-line horizontal .qc.tsv, got:\n{qc_txt}");
+    assert!(
+        qc_lines[0].starts_with(
+            "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\t"
+        ),
+        "unexpected .qc.tsv leading columns: {}",
+        qc_lines[0]
+    );
+    assert!(!qc_txt.contains("Elapsed_Secs"), ".qc.tsv must omit wall-clock Elapsed_Secs");
+    let qc_cols: Vec<&str> = qc_lines[1].split('\t').collect();
+    assert_eq!(qc_cols[0], "single_s0");
+    assert_eq!(qc_cols[3], "NA"); // Duplicate_Pct = NA for RNA-seq
+
+    // Verify `.fp_sites.tsv.gz` uses bare canonical chrom names
+    let mut fp_dec = MultiGzDecoder::new(std::fs::File::open(dir.path().join("single_s0.fp_sites.tsv.gz")).unwrap());
+    let mut fp_txt = String::new();
+    fp_dec.read_to_string(&mut fp_txt).unwrap();
+    assert!(fp_txt.contains("\n1\t700\t2\t"), "expected bare chrom '1' in fp_sites.tsv.gz, got:\n{fp_txt}");
+
+    // 5. `loris cohort-qc` (batch FASTQ sample-sheet mode)
     let cohort_dir = dir.path().join("cohort");
     let st = Command::new(bin)
         .args([
@@ -172,7 +213,7 @@ fn cli_end_to_end_index_build_db_inspect_profile_and_cohort_qc() {
             "-x",
             lidx_p.to_str().unwrap(),
             "-d",
-            lann_p.to_str().unwrap(),
+            gann_p.to_str().unwrap(),
             "--gtf",
             gtf_p.to_str().unwrap(),
             "--stranded",
@@ -629,41 +670,117 @@ fn cli_multi_lane_sample_name_bq_floor_and_cohort_merge() {
             .success());
     }
 
-    // Run `loris cohort-merge` directly on `scattered/` (NO `.lidx` and NO `.lann`!)
-    let merged_dir = dir.path().join("merged");
+    // Add a synthetic cross-assay (Spurfowl/Drongo-style horizontal `.qc.tsv` + `.fp_sites.tsv.gz`)
+    // AND a legacy vertical `Metric\tValue` `.qc.tsv` to confirm unified 3-way `cohort-qc` merging!
+    std::fs::write(
+        scattered_dir.join("drongo_atac.qc.tsv"),
+        "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\tTSS_Enrichment\n\
+         DRONGO_ATAC_1\t50000\t98.50\t4.20\tXX\t0.0010\tClean\tConfirmed_Match\tLINE_A\tClean\t12.4\n",
+    )
+    .unwrap();
+    {
+        let mut enc = GzEncoder::new(
+            std::fs::File::create(scattered_dir.join("drongo_atac.fp_sites.tsv.gz")).unwrap(),
+            Compression::fast(),
+        );
+        enc.write_all(b"Chrom\tPos\tGT\tVAF\tDP\nchr1\t700\t2\t0.9900\t40\n")
+            .unwrap();
+        enc.finish().unwrap();
+    }
+    std::fs::write(
+        scattered_dir.join("legacy_rna.qc.tsv"),
+        "Metric\tValue\nSample_Name\tLEGACY_RNA_1\nTotal_Reads\t1000\nMapped_Pct\t95.00\nInferred_Sex\tXX_Female\nFP_Status\tConfirmed_Match\nFP_Top_Match\tLINE_A\nRefFree_Contam_Alpha\t0.0020\nMycoplasma_Status\tClean\nResolved_Strand\tRF\n",
+    )
+    .unwrap();
+
+    // Run unified `loris cohort-qc` directly on `scattered/` (delegated to `genomics_qc::cohort::run_cohort_qc`)
+    let merged_prefix = dir.path().join("merged");
     assert!(Command::new(bin)
         .args([
             "-t",
             "2",
-            "cohort-merge",
-            "--inputs",
+            "cohort-qc",
+            "-i",
             scattered_dir.to_str().unwrap(),
             "-o",
-            merged_dir.to_str().unwrap(),
+            merged_prefix.to_str().unwrap(),
         ])
         .status()
         .unwrap()
         .success());
 
-    let summary_txt = std::fs::read_to_string(merged_dir.join("cohort_summary.tsv")).unwrap();
-    assert_eq!(summary_txt.lines().count(), 4, "header + 3 merged samples");
-    assert!(summary_txt.contains("CCLE_ALT_1\t"));
-    assert!(summary_txt.contains("CCLE_REF_1\t"));
-    assert!(summary_txt.contains("CCLE_ALT_2\t"));
-
-    let base_txt = std::fs::read_to_string(merged_dir.join("cohort_median_baseline.tsv")).unwrap();
-    assert!(base_txt.contains("G1\t"), "expected G1 in cohort_median_baseline.tsv");
-
-    let kin_txt = std::fs::read_to_string(merged_dir.join("cohort_pairwise_kinship.tsv")).unwrap();
-    assert_eq!(kin_txt.lines().count(), 4, "header + 3 pairs");
-    // CCLE_ALT_1 vs CCLE_REF_1 must have Opp_Hom = 1; CCLE_ALT_1 vs CCLE_ALT_2 must have Concordant = 1, Opp_Hom = 0
-    assert!(
-        kin_txt.contains("CCLE_ALT_1\tCCLE_REF_1\t1\t0\t0.0000\t1\t1.0000"),
-        "expected HomAlt vs HomRef opp_hom=1, got:\n{kin_txt}"
+    let qc_txt =
+        std::fs::read_to_string(dir.path().join("merged.cohort_qc.tsv")).unwrap();
+    assert_eq!(
+        qc_txt.lines().count(),
+        6,
+        "header + 5 merged samples (3 loris + 1 drongo + 1 legacy)"
     );
     assert!(
-        kin_txt.contains("CCLE_ALT_1\tCCLE_ALT_2\t1\t1\t1.0000\t0\t0.0000"),
-        "expected HomAlt vs HomAlt concordant=1, got:\n{kin_txt}"
+        qc_txt.starts_with(
+            "Sample\tTotal_Fragments\tMapped_Pct\tDuplicate_Pct\tInferred_Sex\tContam_Alpha\tContam_Status\tFP_Status\tFP_TopMatch\tMycoplasma_Status\tAssay\tFP_Sites_Loaded\n"
+        ),
+        "unexpected merged.cohort_qc.tsv header:\n{qc_txt}"
+    );
+    assert!(qc_txt.contains("CCLE_ALT_1\t"));
+    assert!(qc_txt.contains("CCLE_REF_1\t"));
+    assert!(qc_txt.contains("CCLE_ALT_2\t"));
+    assert!(
+        qc_txt.contains(
+            "DRONGO_ATAC_1\t50000\t98.50\t4.20\tXX\t0.0010\tClean\tConfirmed_Match\tLINE_A\tClean\tChromatin\t1"
+        ),
+        "expected DRONGO_ATAC_1 row in merged.cohort_qc.tsv:\n{qc_txt}"
+    );
+    assert!(
+        qc_txt.contains(
+            "LEGACY_RNA_1\t1000\t95.00\tNA\tXX_Female\t0.0020\tNA\tConfirmed_Match\tLINE_A\tClean\tRNA-seq\t0"
+        ),
+        "expected LEGACY_RNA_1 row in merged.cohort_qc.tsv:\n{qc_txt}"
+    );
+
+    let base_txt =
+        std::fs::read_to_string(dir.path().join("merged.cohort_median_baseline.tsv")).unwrap();
+    assert!(
+        base_txt.contains("G1\t"),
+        "expected G1 in merged.cohort_median_baseline.tsv"
+    );
+
+    let kin_txt =
+        std::fs::read_to_string(dir.path().join("merged.cohort_kinship.tsv")).unwrap();
+    assert_eq!(
+        kin_txt.lines().count(),
+        7,
+        "header + 6 pairs (4 samples with fp_sites)"
+    );
+    assert!(
+        kin_txt.starts_with(
+            "Sample_A\tSample_B\tShared_Sites\tDiscordant_Hom\tConcordant_Sites\tIBS_Rate\tKinship_Phi\tRelationship\n"
+        ),
+        "unexpected merged.cohort_kinship.tsv header:\n{kin_txt}"
+    );
+    assert!(
+        kin_txt.contains("CCLE_ALT_1\tCCLE_REF_1\t1\t1\t0\t0.0000\t-0.5000")
+            || kin_txt.contains("CCLE_REF_1\tCCLE_ALT_1\t1\t1\t0\t0.0000\t-0.5000"),
+        "expected HomAlt vs HomRef discordant_hom=1, IBS=0.0, got:\n{kin_txt}"
+    );
+    assert!(
+        kin_txt.contains("CCLE_ALT_1\tCCLE_ALT_2\t1\t0\t1\t1.0000\t0.5000")
+            || kin_txt.contains("CCLE_ALT_2\tCCLE_ALT_1\t1\t0\t1\t1.0000\t0.5000"),
+        "expected HomAlt vs HomAlt concordant=1, IBS=1.0, got:\n{kin_txt}"
+    );
+    assert!(
+        kin_txt.contains("DRONGO_ATAC_1\tCCLE_ALT_1\t1\t0\t1\t1.0000\t0.5000")
+            || kin_txt.contains("CCLE_ALT_1\tDRONGO_ATAC_1\t1\t0\t1\t1.0000\t0.5000"),
+        "expected cross-assay DRONGO_ATAC_1 (chr1) vs CCLE_ALT_1 (bare 1) concordant=1, got:\n{kin_txt}"
+    );
+
+    let swaps_txt =
+        std::fs::read_to_string(dir.path().join("merged.cohort_swaps.tsv")).unwrap();
+    assert!(
+        swaps_txt.starts_with(
+            "Sample_A\tSample_B\tShared_Sites\tDiscordant_Hom\tConcordant_Sites\tIBS_Rate\tKinship_Phi\tRelationship\tFlag_Reason\n"
+        ),
+        "unexpected merged.cohort_swaps.tsv header:\n{swaps_txt}"
     );
 }
 
@@ -833,4 +950,196 @@ fn cli_joint_emit_langur_quant_and_novel_sj_pe_and_se_stdin() {
         assert!(p.exists(), "missing joint SE quant output {p:?}");
     }
     assert!(dir.path().join("se_loris.qc.tsv").exists());
+}
+
+#[test]
+fn cli_profile_builtin_qc_default_determinism_and_no_qc_opt_out() {
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1217);
+    let chrom = rng.random_dna(4000);
+
+    let fa_p = dir.path().join("ref.fa");
+    let gtf_p = dir.path().join("ref.gtf");
+    std::fs::write(
+        &fa_p,
+        format!(">chr1\n{}\n", std::str::from_utf8(&chrom).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        &gtf_p,
+        "chr1\tsim\texon\t501\t900\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n\
+         chr1\tsim\texon\t1401\t1800\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_loris");
+    let lidx_p = dir.path().join("test.lidx");
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "index",
+            "--fasta",
+            fa_p.to_str().unwrap(),
+            "--gtf",
+            gtf_p.to_str().unwrap(),
+            "--k",
+            "13",
+            "--w",
+            "5",
+            "-o",
+            lidx_p.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let mut tx = Vec::new();
+    tx.extend_from_slice(&chrom[500..900]);
+    tx.extend_from_slice(&chrom[1400..1800]);
+    let (mut r1, mut r2) = simulate_pe_reads(&mut rng, &tx, 160, 90, 160, 200, true, 0.0, b'I');
+
+    // Spike in 40 unmapped read pairs carrying real cassette sequence from the built-in PerturbAtlas
+    // 17-cassette screen to verify zero-DB built-in QC actively screens unmapped reads.
+    let (cassette_name, _, cassette_seq) = loris_core::microbial::BUILTIN_VECTOR_CASSETTES[0];
+    for i in 0..40 {
+        let off1 = (i * 19) % (cassette_seq.len() - 95);
+        let off2 = (off1 + 37) % (cassette_seq.len() - 95);
+        r1.push((cassette_seq[off1..off1 + 90].to_vec(), vec![b'I'; 90]));
+        r2.push((cassette_seq[off2..off2 + 90].to_vec(), vec![b'I'; 90]));
+    }
+
+    let r1_p = dir.path().join("sample_R1.fq");
+    let r2_p = dir.path().join("sample_R2.fq");
+    write_fastq(&r1_p, &r1, "r").unwrap();
+    write_fastq(&r2_p, &r2, "r").unwrap();
+
+    // 1. Default `loris profile` (NO `-d/--db`) with `-t 1` and `-t 4` -> built-in DepMap +
+    //    Mycoplasma/viral/vector QC enabled automatically and bitwise deterministic across `-t`!
+    let out_t1 = dir.path().join("builtin_t1");
+    let out_t4 = dir.path().join("builtin_t4");
+    for (threads, out_p) in [("1", &out_t1), ("4", &out_t4)] {
+        assert!(Command::new(bin)
+            .args([
+                "-t",
+                threads,
+                "profile",
+                "-x",
+                lidx_p.to_str().unwrap(),
+                "--stranded",
+                "rf",
+                "--sample-name",
+                "BUILTIN_TEST",
+                "-1",
+                r1_p.to_str().unwrap(),
+                "-2",
+                r2_p.to_str().unwrap(),
+                "-o",
+                out_p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    for ext in ["qc.tsv", "fingerprint.tsv", "fp_sites.tsv.gz", "microbial.tsv"] {
+        let p1 = dir.path().join(format!("builtin_t1.{ext}"));
+        let p4 = dir.path().join(format!("builtin_t4.{ext}"));
+        assert!(p1.exists(), "missing default built-in QC output {}", p1.display());
+        assert!(p4.exists(), "missing default built-in QC output {}", p4.display());
+        assert_eq!(
+            std::fs::read(&p1).unwrap(),
+            std::fs::read(&p4).unwrap(),
+            "-t 1 vs -t 4 mismatch on builtin QC output .{ext}"
+        );
+    }
+
+    // Verify SAMv1 BGZF 28-byte EOF block on `.fp_sites.tsv.gz`
+    let fp_bytes = std::fs::read(dir.path().join("builtin_t1.fp_sites.tsv.gz")).unwrap();
+    let bgzf_eof: [u8; 28] = [
+        0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02,
+        0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(
+        fp_bytes.len() >= 28 && fp_bytes[fp_bytes.len() - 28..] == bgzf_eof,
+        "expected SAMv1 BGZF EOF marker on builtin_t1.fp_sites.tsv.gz"
+    );
+
+    let qc_txt = std::fs::read_to_string(dir.path().join("builtin_t1.qc.tsv")).unwrap();
+    let qc_lines: Vec<&str> = qc_txt.lines().collect();
+    assert_eq!(qc_lines.len(), 2);
+    let headers: Vec<&str> = qc_lines[0].split('\t').collect();
+    let vals: Vec<&str> = qc_lines[1].split('\t').collect();
+    let col = |name: &str| -> &str {
+        let i = headers.iter().position(|&h| h == name).unwrap();
+        vals[i]
+    };
+    assert_eq!(col("Sample"), "BUILTIN_TEST");
+    assert_eq!(col("FP_Status"), "Insufficient_Coverage");
+    assert_eq!(col("FP_Sites_Covered"), "0/180");
+    assert_eq!(col("Mycoplasma_Status"), "Clean");
+    assert!(
+        col("Vector_Hits").contains(cassette_name),
+        "expected {cassette_name} in Vector_Hits via built-in QC, got: {}",
+        col("Vector_Hits")
+    );
+
+    let micro_txt = std::fs::read_to_string(dir.path().join("builtin_t1.microbial.tsv")).unwrap();
+    assert!(
+        micro_txt.contains(cassette_name),
+        "expected {cassette_name} in builtin_t1.microbial.tsv:\n{micro_txt}"
+    );
+
+    // 2. `--no-qc` opt-out (NO `-d/--db`) cleanly skips built-in DepMap FP + microbial/vector QC!
+    let out_noqc = dir.path().join("noqc_run");
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "profile",
+            "-x",
+            lidx_p.to_str().unwrap(),
+            "--no-qc",
+            "--stranded",
+            "rf",
+            "--sample-name",
+            "NOQC_TEST",
+            "-1",
+            r1_p.to_str().unwrap(),
+            "-2",
+            r2_p.to_str().unwrap(),
+            "-o",
+            out_noqc.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(dir.path().join("noqc_run.qc.tsv").exists());
+    assert!(
+        !dir.path().join("noqc_run.fingerprint.tsv").exists(),
+        "--no-qc must not emit .fingerprint.tsv"
+    );
+    assert!(
+        !dir.path().join("noqc_run.fp_sites.tsv.gz").exists(),
+        "--no-qc must not emit .fp_sites.tsv.gz"
+    );
+    assert!(
+        !dir.path().join("noqc_run.microbial.tsv").exists(),
+        "--no-qc must not emit .microbial.tsv"
+    );
+
+    let noqc_txt = std::fs::read_to_string(dir.path().join("noqc_run.qc.tsv")).unwrap();
+    let nlines: Vec<&str> = noqc_txt.lines().collect();
+    assert_eq!(nlines.len(), 2);
+    let nh: Vec<&str> = nlines[0].split('\t').collect();
+    let nv: Vec<&str> = nlines[1].split('\t').collect();
+    let ncol = |name: &str| -> &str {
+        let i = nh.iter().position(|&h| h == name).unwrap();
+        nv[i]
+    };
+    assert_eq!(ncol("FP_Status"), "NoDB");
+    assert_eq!(ncol("Contam_Alpha"), "NA");
+    assert_eq!(ncol("Mycoplasma_Status"), "NA");
+    assert_eq!(ncol("Vector_Hits"), "NA");
 }
