@@ -224,6 +224,19 @@ loris compare -t 8 \
 
 ---
 
+## AI Agent Skill
+
+Loris ships a portable Agent Skill at [`.agents/skills/loris/`](.agents/skills/loris/SKILL.md) (CLI workflows, `.gann v1` / built-in QC defaults, and output schemas) for Claude Code, Codex, Gemini CLI / Antigravity, and Cursor:
+
+```bash
+mkdir -p ~/.agents/skills ~/.claude/skills ~/.gemini/config/skills
+ln -s "$(pwd)/.agents/skills/loris" ~/.agents/skills/loris
+ln -s "$(pwd)/.agents/skills/loris" ~/.claude/skills/loris
+ln -s "$(pwd)/.agents/skills/loris" ~/.gemini/config/skills/loris
+```
+
+---
+
 ## License
 
 MIT License — see [LICENSE](https://github.com/koensci/loris/blob/main/LICENSE). Built on [`langur-core`](https://github.com/koensci/langur) and [`genomics-rs`](https://github.com/koensci/genomics-rs) (MIT).
