@@ -386,9 +386,9 @@ dependencies = [
 
 [[package]]
 name = "langur-core"
-version = "1.6.1"
+version = "1.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d76b42120ca7e21feb1344594dde0b128aa435692146df9381453901eab3248"
+checksum = "b76136cd5efb3443845128426eb35c1eb67ae0214094a11c807f1a457cd2044b"
 dependencies = [
  "bytemuck",
  "crc32fast",

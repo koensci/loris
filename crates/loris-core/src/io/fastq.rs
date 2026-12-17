@@ -13,6 +13,84 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Condvar, Mutex};
+
+struct QueueInner<T> {
+    items: VecDeque<T>,
+    closed: bool,
+}
+
+/// Bounded MPMC work queue backed by `Mutex<VecDeque<T>> + Condvar`.
+///
+/// Unlike `Mutex<mpsc::Receiver<T>>`, sleeping consumers atomically release the mutex inside
+/// `Condvar::wait`, eliminating lock convoys when many workers wait on a producer.
+pub(crate) struct BoundedWorkQueue<T> {
+    inner: Mutex<QueueInner<T>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    cap: usize,
+}
+
+impl<T> BoundedWorkQueue<T> {
+    pub(crate) fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            inner: Mutex::new(QueueInner {
+                items: VecDeque::with_capacity(cap),
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            cap,
+        }
+    }
+
+    /// Block until space is available and push `item`. Returns `false` if closed.
+    pub(crate) fn push(&self, item: T) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        while !g.closed && g.items.len() >= self.cap {
+            g = self.not_full.wait(g).unwrap();
+        }
+        if g.closed {
+            return false;
+        }
+        g.items.push_back(item);
+        self.not_empty.notify_one();
+        true
+    }
+
+    /// Non-blocking push for recycling free buffers. Returns `false` if full or closed.
+    pub(crate) fn try_push(&self, item: T) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed || g.items.len() >= self.cap {
+            return false;
+        }
+        g.items.push_back(item);
+        self.not_empty.notify_one();
+        true
+    }
+
+    /// Block until an item is available, returning `None` once closed and drained.
+    pub(crate) fn pop(&self) -> Option<T> {
+        let mut g = self.inner.lock().unwrap();
+        while g.items.is_empty() && !g.closed {
+            g = self.not_empty.wait(g).unwrap();
+        }
+        let item = g.items.pop_front();
+        if item.is_some() {
+            self.not_full.notify_one();
+        }
+        item
+    }
+
+    /// Close the queue and wake all waiting producers and consumers.
+    pub(crate) fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
 
 /// Default records per chunk (4,096 pairs × ~300 B × 2 mates ≈ 2.45 MB/chunk pair).
 pub const DEFAULT_CHUNK_SIZE: usize = 4_096;
@@ -637,6 +715,152 @@ impl PairedQualFastqReader {
                 reader.fill_interleaved_chunks(c1, c2, max_pairs)
             }
         }
+    }
+
+    /// Stream paired-end chunks from `free_q` into `filled_q` with sequential `0..N` chunk indices.
+    ///
+    /// For `PairedSource::Separate`, decompresses and parses `R1` and `R2` concurrently on two
+    /// threads while preserving strict lockstep per-lane boundaries and read-count checks (100%
+    /// bit-identical to serial `fill_chunks`). Always closes `filled_q` before returning.
+    pub(crate) fn stream_into_queue(
+        self,
+        max_pairs: usize,
+        free_q: &BoundedWorkQueue<(QualFastqChunk, QualFastqChunk)>,
+        filled_q: &BoundedWorkQueue<Result<(usize, (QualFastqChunk, QualFastqChunk))>>,
+    ) {
+        match self.source {
+            PairedSource::Separate {
+                mut r1,
+                mut r2,
+                mut remaining_pairs,
+                force_gz,
+            } => {
+                enum R2Cmd {
+                    Fill(QualFastqChunk),
+                    OpenNext(PathBuf),
+                }
+                enum R2Resp {
+                    Filled(QualFastqChunk, Result<()>),
+                    Opened(Result<()>),
+                }
+
+                let (cmd_tx, cmd_rx) = mpsc::sync_channel::<R2Cmd>(1);
+                let (resp_tx, resp_rx) = mpsc::sync_channel::<R2Resp>(1);
+
+                std::thread::scope(|scope| {
+                    let r2_worker = scope.spawn(move || {
+                        while let Ok(cmd) = cmd_rx.recv() {
+                            match cmd {
+                                R2Cmd::Fill(mut c2) => {
+                                    let res = r2.fill_chunk(&mut c2, max_pairs);
+                                    if resp_tx.send(R2Resp::Filled(c2, res)).is_err() {
+                                        break;
+                                    }
+                                }
+                                R2Cmd::OpenNext(path) => {
+                                    let res = QualFastqReader::open_single(&path, force_gz)
+                                        .map(|next| r2 = next);
+                                    if resp_tx.send(R2Resp::Opened(res)).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    let mut next_idx: usize = 0;
+                    'outer: while let Some((mut c1, mut c2)) = free_q.pop() {
+                        loop {
+                            if cmd_tx.send(R2Cmd::Fill(c2)).is_err() {
+                                break 'outer;
+                            }
+                            let res1 = r1.fill_chunk(&mut c1, max_pairs);
+                            let (c2_back, res2) = match resp_rx.recv() {
+                                Ok(R2Resp::Filled(chunk, res)) => (chunk, res),
+                                _ => break 'outer,
+                            };
+                            c2 = c2_back;
+
+                            if let Err(e) = res1 {
+                                let _ = filled_q.push(Err(e));
+                                break 'outer;
+                            }
+                            if let Err(e) = res2 {
+                                let _ = filled_q.push(Err(e));
+                                break 'outer;
+                            }
+                            if c1.len() != c2.len() {
+                                let _ = filled_q.push(Err(LorisError::Parse(format!(
+                                    "paired FASTQ files have different read counts in chunk (R1={}, R2={})",
+                                    c1.len(),
+                                    c2.len()
+                                ))));
+                                break 'outer;
+                            }
+                            if !c1.is_empty() {
+                                let idx_c = next_idx;
+                                next_idx += 1;
+                                if !filled_q.push(Ok((idx_c, (c1, c2)))) {
+                                    break 'outer;
+                                }
+                                break;
+                            }
+                            if let Some((next_r1, next_r2)) = remaining_pairs.pop_front() {
+                                if cmd_tx.send(R2Cmd::OpenNext(next_r2)).is_err() {
+                                    break 'outer;
+                                }
+                                let open1 = QualFastqReader::open_single(&next_r1, force_gz);
+                                let open2 = match resp_rx.recv() {
+                                    Ok(R2Resp::Opened(res)) => res,
+                                    _ => break 'outer,
+                                };
+                                match open1 {
+                                    Ok(next) => r1 = next,
+                                    Err(e) => {
+                                        let _ = filled_q.push(Err(e));
+                                        break 'outer;
+                                    }
+                                }
+                                if let Err(e) = open2 {
+                                    let _ = filled_q.push(Err(e));
+                                    break 'outer;
+                                }
+                                continue;
+                            }
+                            break 'outer;
+                        }
+                    }
+
+                    drop(cmd_tx);
+                    drop(resp_rx);
+                    if let Err(payload) = r2_worker.join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                });
+            }
+            PairedSource::Interleaved { mut reader } => {
+                let mut next_idx: usize = 0;
+                while let Some((mut c1, mut c2)) = free_q.pop() {
+                    match reader.fill_interleaved_chunks(&mut c1, &mut c2, max_pairs) {
+                        Ok(()) => {
+                            if c1.is_empty() {
+                                break;
+                            }
+                            let idx_c = next_idx;
+                            next_idx += 1;
+                            if !filled_q.push(Ok((idx_c, (c1, c2)))) {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = filled_q.push(Err(e));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        filled_q.close();
     }
 }
 

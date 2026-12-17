@@ -8,7 +8,7 @@
 
 use crate::align_filter::DecoyNodeMask;
 use crate::error::{LorisError, Result};
-use crate::io::{PairedQualFastqReader, QualFastqChunk, QualFastqReader};
+use crate::io::{BoundedWorkQueue, PairedQualFastqReader, QualFastqChunk, QualFastqReader};
 use crate::microbial::MicrobialScreenIndex;
 use crate::pileup::{
     finalize_deferred_profile, probe_strand_paired, probe_strand_single,
@@ -502,12 +502,13 @@ pub fn run_single_pass_joint_compact_deferred(
                 // while the background merger reorders `(chunk_idx, QuantShard)` into exact
                 // deterministic `chunks_per_wave` binary reduction trees.
                 let chan_cap = (n_threads * 2).max(chunks_per_wave + 2);
-                let (filled_tx, filled_rx) =
-                    mpsc::sync_channel::<Result<(usize, (QualFastqChunk, QualFastqChunk))>>(chan_cap);
-                let (free_tx, free_rx) =
-                    mpsc::sync_channel::<(QualFastqChunk, QualFastqChunk)>(chan_cap + chunks_per_wave);
+                let filled_q: BoundedWorkQueue<
+                    Result<(usize, (QualFastqChunk, QualFastqChunk))>,
+                > = BoundedWorkQueue::new(chan_cap);
+                let free_q: BoundedWorkQueue<(QualFastqChunk, QualFastqChunk)> =
+                    BoundedWorkQueue::new(chan_cap + chunks_per_wave);
                 for _ in 0..chan_cap {
-                    let _ = free_tx.send(make_chunk());
+                    let _ = free_q.try_push(make_chunk());
                 }
 
                 let need_wave0_lock = active_quant
@@ -519,35 +520,18 @@ pub fn run_single_pass_joint_compact_deferred(
                     .into_iter()
                     .map(|m| m.into_inner().unwrap())
                     .collect();
-                let shared_rx = Mutex::new(filled_rx);
                 let err_slot: Mutex<Option<LorisError>> = Mutex::new(None);
                 let stop_flag = AtomicBool::new(false);
 
                 let accs: Vec<ChunkAccum> = std::thread::scope(|scope| {
+                    let filled_ref = &filled_q;
+                    let free_ref = &free_q;
                     let producer = scope.spawn(move || {
-                        let mut next_idx: usize = 0;
-                        while let Ok(mut pair) = free_rx.recv() {
-                            match reader.fill_chunks(&mut pair.0, &mut pair.1, chunk_size) {
-                                Ok(()) => {
-                                    if pair.0.is_empty() {
-                                        break;
-                                    }
-                                    let idx_c = next_idx;
-                                    next_idx += 1;
-                                    if filled_tx.send(Ok((idx_c, pair))).is_err() {
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    let _ = filled_tx.send(Err(e));
-                                    break;
-                                }
-                            }
-                        }
+                        reader.stream_into_queue(chunk_size, free_ref, filled_ref);
                     });
 
                     for pair in wave0.drain(..) {
-                        let _ = free_tx.try_send(pair);
+                        let _ = free_q.try_push(pair);
                     }
                     if need_wave0_lock {
                         if let Some(sc) = sample_counts.as_mut() {
@@ -586,8 +570,6 @@ pub fn run_single_pass_joint_compact_deferred(
 
                     let mut worker_handles = Vec::with_capacity(owned_slots.len());
                     for (slot_idx, mut slot) in owned_slots.drain(..).enumerate() {
-                        let rx_ref = &shared_rx;
-                        let free_tx_w = free_tx.clone();
                         let merge_tx_w = merge_tx.clone();
                         let err_ref = &err_slot;
                         let stop_ref = &stop_flag;
@@ -596,21 +578,19 @@ pub fn run_single_pass_joint_compact_deferred(
                                 if stop_ref.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                let next_item = {
-                                    let guard = rx_ref.lock().unwrap();
-                                    guard.recv()
-                                };
-                                let (chunk_idx, pair) = match next_item {
-                                    Ok(Ok(item)) => item,
-                                    Ok(Err(e)) => {
+                                let (chunk_idx, pair) = match filled_ref.pop() {
+                                    Some(Ok(item)) => item,
+                                    Some(Err(e)) => {
                                         let mut eg = err_ref.lock().unwrap();
                                         if eg.is_none() {
                                             *eg = Some(e);
                                         }
                                         stop_ref.store(true, Ordering::Relaxed);
+                                        free_ref.close();
+                                        filled_ref.close();
                                         break;
                                     }
-                                    Err(_) => break,
+                                    None => break,
                                 };
                                 let JointWorkerSlot { ws, disc } = &mut slot;
                                 let mut qctx = qcfg_ref.map(|qc| JointQuantChunkCtx {
@@ -648,7 +628,7 @@ pub fn run_single_pass_joint_compact_deferred(
                                     qctx.as_mut(),
                                     dctx.as_mut(),
                                 );
-                                let _ = free_tx_w.try_send(pair);
+                                let _ = free_ref.try_push(pair);
                                 if let Some(sh) = sharded_ref {
                                     sh.maybe_flush_worker(ws, slot_idx);
                                 }
@@ -667,7 +647,6 @@ pub fn run_single_pass_joint_compact_deferred(
                             slot.ws.finish_into(sharded_ref, slot_idx)
                         }));
                     }
-                    drop(free_tx);
                     drop(merge_tx);
 
                     let mut accs = Vec::new();
@@ -678,6 +657,8 @@ pub fn run_single_pass_joint_compact_deferred(
                             Err(payload) => std::panic::resume_unwind(payload),
                         }
                     }
+                    free_q.close();
+                    filled_q.close();
                     if let Some(handle) = merger_handle {
                         match handle.join() {
                             Ok(sc) => sample_counts = Some(sc),
@@ -689,7 +670,6 @@ pub fn run_single_pass_joint_compact_deferred(
                     }
                     accs
                 });
-                drop(shared_rx);
                 if let Some(e) = err_slot.into_inner().unwrap() {
                     return Err(e);
                 }
@@ -853,12 +833,12 @@ pub fn run_single_pass_joint_compact_deferred(
                 accs
             } else {
                 let chan_cap = (n_threads * 2).max(chunks_per_wave + 2);
-                let (filled_tx, filled_rx) =
-                    mpsc::sync_channel::<Result<(usize, QualFastqChunk)>>(chan_cap);
-                let (free_tx, free_rx) =
-                    mpsc::sync_channel::<QualFastqChunk>(chan_cap + chunks_per_wave);
+                let filled_q: BoundedWorkQueue<Result<(usize, QualFastqChunk)>> =
+                    BoundedWorkQueue::new(chan_cap);
+                let free_q: BoundedWorkQueue<QualFastqChunk> =
+                    BoundedWorkQueue::new(chan_cap + chunks_per_wave);
                 for _ in 0..chan_cap {
-                    let _ = free_tx.send(make_chunk());
+                    let _ = free_q.try_push(make_chunk());
                 }
 
                 let need_wave0_lock = active_quant
@@ -870,14 +850,15 @@ pub fn run_single_pass_joint_compact_deferred(
                     .into_iter()
                     .map(|m| m.into_inner().unwrap())
                     .collect();
-                let shared_rx = Mutex::new(filled_rx);
                 let err_slot: Mutex<Option<LorisError>> = Mutex::new(None);
                 let stop_flag = AtomicBool::new(false);
 
                 let accs: Vec<ChunkAccum> = std::thread::scope(|scope| {
+                    let filled_ref = &filled_q;
+                    let free_ref = &free_q;
                     let producer = scope.spawn(move || {
                         let mut next_idx: usize = 0;
-                        while let Ok(mut ch) = free_rx.recv() {
+                        while let Some(mut ch) = free_ref.pop() {
                             match reader.fill_chunk(&mut ch, chunk_size) {
                                 Ok(()) => {
                                     if ch.is_empty() {
@@ -885,20 +866,21 @@ pub fn run_single_pass_joint_compact_deferred(
                                     }
                                     let idx_c = next_idx;
                                     next_idx += 1;
-                                    if filled_tx.send(Ok((idx_c, ch))).is_err() {
+                                    if !filled_ref.push(Ok((idx_c, ch))) {
                                         break;
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = filled_tx.send(Err(e));
+                                    let _ = filled_ref.push(Err(e));
                                     break;
                                 }
                             }
                         }
+                        filled_ref.close();
                     });
 
                     for ch in wave0.drain(..) {
-                        let _ = free_tx.try_send(ch);
+                        let _ = free_q.try_push(ch);
                     }
                     if need_wave0_lock {
                         if let Some(sc) = sample_counts.as_mut() {
@@ -937,8 +919,6 @@ pub fn run_single_pass_joint_compact_deferred(
 
                     let mut worker_handles = Vec::with_capacity(owned_slots.len());
                     for (slot_idx, mut slot) in owned_slots.drain(..).enumerate() {
-                        let rx_ref = &shared_rx;
-                        let free_tx_w = free_tx.clone();
                         let merge_tx_w = merge_tx.clone();
                         let err_ref = &err_slot;
                         let stop_ref = &stop_flag;
@@ -947,21 +927,19 @@ pub fn run_single_pass_joint_compact_deferred(
                                 if stop_ref.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                let next_item = {
-                                    let guard = rx_ref.lock().unwrap();
-                                    guard.recv()
-                                };
-                                let (chunk_idx, ch) = match next_item {
-                                    Ok(Ok(item)) => item,
-                                    Ok(Err(e)) => {
+                                let (chunk_idx, ch) = match filled_ref.pop() {
+                                    Some(Ok(item)) => item,
+                                    Some(Err(e)) => {
                                         let mut eg = err_ref.lock().unwrap();
                                         if eg.is_none() {
                                             *eg = Some(e);
                                         }
                                         stop_ref.store(true, Ordering::Relaxed);
+                                        free_ref.close();
+                                        filled_ref.close();
                                         break;
                                     }
-                                    Err(_) => break,
+                                    None => break,
                                 };
                                 let JointWorkerSlot { ws, disc } = &mut slot;
                                 let mut qctx = qcfg_ref.map(|qc| JointQuantChunkCtx {
@@ -997,7 +975,7 @@ pub fn run_single_pass_joint_compact_deferred(
                                     qctx.as_mut(),
                                     dctx.as_mut(),
                                 );
-                                let _ = free_tx_w.try_send(ch);
+                                let _ = free_ref.try_push(ch);
                                 if let Some(sh) = sharded_ref {
                                     sh.maybe_flush_worker(ws, slot_idx);
                                 }
@@ -1016,7 +994,6 @@ pub fn run_single_pass_joint_compact_deferred(
                             slot.ws.finish_into(sharded_ref, slot_idx)
                         }));
                     }
-                    drop(free_tx);
                     drop(merge_tx);
 
                     let mut accs = Vec::new();
@@ -1027,6 +1004,8 @@ pub fn run_single_pass_joint_compact_deferred(
                             Err(payload) => std::panic::resume_unwind(payload),
                         }
                     }
+                    free_q.close();
+                    filled_q.close();
                     if let Some(handle) = merger_handle {
                         match handle.join() {
                             Ok(sc) => sample_counts = Some(sc),
@@ -1038,7 +1017,6 @@ pub fn run_single_pass_joint_compact_deferred(
                     }
                     accs
                 });
-                drop(shared_rx);
                 if let Some(e) = err_slot.into_inner().unwrap() {
                     return Err(e);
                 }

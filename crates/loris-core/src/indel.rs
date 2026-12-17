@@ -304,7 +304,10 @@ pub struct ExtractedIndel {
 #[derive(Default)]
 pub struct IndelScratch {
     ref_seq: Vec<u8>,
-    /// Per-base 1-based genomic coordinate of every base in `ref_seq`.
+    /// Deferred `(node_id, start_off, end_off)` slices that built `ref_seq`, avoiding per-base
+    /// `ref_gpos` materialization on the ~95% of realignments that emit no passing indel.
+    window_slices: SmallVec<[(u16, u32, u32); 18]>,
+    /// Per-base 1-based genomic coordinate of every base in `ref_seq[win_start..win_end]`.
     ref_gpos: Vec<u32>,
     /// Flat DP traceback matrix `(qlen + 1) * INDEL_BW`.
     dp_trace: Vec<u8>,
@@ -382,24 +385,24 @@ fn build_spliced_ref_window(
     }
 
     scratch.ref_seq.clear();
-    scratch.ref_gpos.clear();
+    scratch.window_slices.clear();
 
-    let push_slice = |nid: u16, s: u32, e: u32, out_seq: &mut Vec<u8>, out_pos: &mut Vec<u32>| {
+    let push_slice = |nid: u16,
+                      s: u32,
+                      e: u32,
+                      out_seq: &mut Vec<u8>,
+                      out_slices: &mut SmallVec<[(u16, u32, u32); 18]>| {
+        if s >= e {
+            return;
+        }
         let nd = &nodes[nid as usize];
         let base_off = nd.gene_seq_offset as usize;
         out_seq.extend_from_slice(&gene_seq[base_off + (s as usize)..base_off + (e as usize)]);
-        for off in s..e {
-            let gp = if is_pos {
-                nd.genomic_coord + off
-            } else {
-                nd.genomic_coord + nd.len - 1 - off
-            };
-            out_pos.push(gp);
-        }
+        out_slices.push((nid, s, e));
     };
 
     for &(nid, s, e) in &left_nodes {
-        push_slice(nid, s, e, &mut scratch.ref_seq, &mut scratch.ref_gpos);
+        push_slice(nid, s, e, &mut scratch.ref_seq, &mut scratch.window_slices);
     }
     let anchor_pos_in_ref = scratch.ref_seq.len() + (anchor_off - anchor_start) as usize;
     push_slice(
@@ -407,13 +410,53 @@ fn build_spliced_ref_window(
         anchor_start,
         anchor_end,
         &mut scratch.ref_seq,
-        &mut scratch.ref_gpos,
+        &mut scratch.window_slices,
     );
     for &(nid, s, e) in &right_nodes {
-        push_slice(nid, s, e, &mut scratch.ref_seq, &mut scratch.ref_gpos);
+        push_slice(nid, s, e, &mut scratch.ref_seq, &mut scratch.window_slices);
     }
 
     (anchor_pos_in_ref, is_pos)
+}
+
+/// Materialize per-base 1-based genomic coordinates ONLY for `ref_seq[win_start..win_end]`.
+fn materialize_ref_gpos_window(
+    nodes: &[NodeRecord],
+    is_pos: bool,
+    window_slices: &[(u16, u32, u32)],
+    win_start: usize,
+    win_end: usize,
+    out_gpos: &mut Vec<u32>,
+) {
+    out_gpos.clear();
+    out_gpos.reserve(win_end.saturating_sub(win_start));
+    let mut cursor = 0usize;
+    for &(nid, s, e) in window_slices {
+        let slen = (e - s) as usize;
+        let seg_end = cursor + slen;
+        if seg_end <= win_start {
+            cursor = seg_end;
+            continue;
+        }
+        if cursor >= win_end {
+            break;
+        }
+        let lo_rel = win_start.saturating_sub(cursor) as u32;
+        let hi_rel = (win_end.min(seg_end) - cursor) as u32;
+        let nd = &nodes[nid as usize];
+        if is_pos {
+            let base = nd.genomic_coord + s;
+            for off in lo_rel..hi_rel {
+                out_gpos.push(base + off);
+            }
+        } else {
+            let top = nd.genomic_coord + nd.len - 1 - s;
+            for off in lo_rel..hi_rel {
+                out_gpos.push(top - off);
+            }
+        }
+        cursor = seg_end;
+    }
 }
 
 #[inline]
@@ -1834,9 +1877,9 @@ struct AdStateI8 {
 }
 
 /// Fixed-width `N`-lane even anti-diagonal Suzuki-Kasahara `i8` DP kernel.
-/// Updates `u_out`, `v_out`, `x_out`, `y_out`, `trace_out`, and `h_even += z as i16`.
+/// Updates `u_out`, `v_out`, `x_out`, `y_out`, optional `trace_out`, and `h_even += z as i16`.
 #[allow(clippy::too_many_arguments)]
-fn ad_step_i8_even<const N: usize, const HAS_N: bool>(
+fn ad_step_i8_even<const N: usize, const HAS_N: bool, const TRACE: bool>(
     q_slice: &[u8],
     r_slice: &[u8],
     v_up: &[i8],
@@ -1862,34 +1905,58 @@ fn ad_step_i8_even<const N: usize, const HAS_N: bool>(
     let xo: &mut [i8; N] = (&mut x_out[..N]).try_into().unwrap();
     let yo: &mut [i8; N] = (&mut y_out[..N]).try_into().unwrap();
     let he: &mut [i16; N] = (&mut h_even[..N]).try_into().unwrap();
-    let tr: &mut [u8; N] = (&mut trace_out[..N]).try_into().unwrap();
 
-    for k in 0..N {
-        let qb = q_sl[k];
-        let rb = r_sl[k];
-        let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
-        if HAS_N && (qb == b'N' || rb == b'N') {
-            sub = sc.ambig_sc;
+    if TRACE {
+        let tr: &mut [u8; N] = (&mut trace_out[..N]).try_into().unwrap();
+        for k in 0..N {
+            let qb = q_sl[k];
+            let rb = r_sl[k];
+            let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = sc.ambig_sc;
+            }
+            let u_l = ul[k];
+            let v_u = vu[k];
+            let a = xl[k].wrapping_add(u_l);
+            let b = yu[k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(sc.gap_ext);
+            let b_ge = b.wrapping_add(sc.gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            uo[k] = z.wrapping_sub(v_u);
+            vo[k] = z.wrapping_sub(u_l);
+            let a_ext = a_ge.wrapping_sub(z);
+            let b_ext = b_ge.wrapping_sub(z);
+            xo[k] = a_ext.max(sc.gap_open);
+            yo[k] = b_ext.max(sc.gap_open);
+            he[k] = he[k].wrapping_add(z as i16);
+            tr[k] = ((ef > sub) as u8)
+                | (((b > a) as u8) << 1)
+                | (((a_ext >= sc.gap_open) as u8) << 2)
+                | (((b_ext >= sc.gap_open) as u8) << 3);
         }
-        let u_l = ul[k];
-        let v_u = vu[k];
-        let a = xl[k].wrapping_add(u_l);
-        let b = yu[k].wrapping_add(v_u);
-        let a_ge = a.wrapping_add(sc.gap_ext);
-        let b_ge = b.wrapping_add(sc.gap_ext);
-        let ef = a.max(b);
-        let z = sub.max(ef);
-        uo[k] = z.wrapping_sub(v_u);
-        vo[k] = z.wrapping_sub(u_l);
-        let a_ext = a_ge.wrapping_sub(z);
-        let b_ext = b_ge.wrapping_sub(z);
-        xo[k] = a_ext.max(sc.gap_open);
-        yo[k] = b_ext.max(sc.gap_open);
-        he[k] = he[k].wrapping_add(z as i16);
-        tr[k] = ((ef > sub) as u8)
-            | (((b > a) as u8) << 1)
-            | (((a_ext >= sc.gap_open) as u8) << 2)
-            | (((b_ext >= sc.gap_open) as u8) << 3);
+    } else {
+        for k in 0..N {
+            let qb = q_sl[k];
+            let rb = r_sl[k];
+            let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = sc.ambig_sc;
+            }
+            let u_l = ul[k];
+            let v_u = vu[k];
+            let a = xl[k].wrapping_add(u_l);
+            let b = yu[k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(sc.gap_ext);
+            let b_ge = b.wrapping_add(sc.gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            uo[k] = z.wrapping_sub(v_u);
+            vo[k] = z.wrapping_sub(u_l);
+            xo[k] = a_ge.wrapping_sub(z).max(sc.gap_open);
+            yo[k] = b_ge.wrapping_sub(z).max(sc.gap_open);
+            he[k] = he[k].wrapping_add(z as i16);
+        }
     }
 }
 
@@ -1897,7 +1964,7 @@ fn ad_step_i8_even<const N: usize, const HAS_N: bool>(
 /// When `PAIR_RMAX` is true, merges both `H_even(i, j-1)` and `H_odd(i, j) = H_even + v`
 /// into `rmax_out` via `h_even_lt[k] + v_new.max(0) as i16`, eliminating `h_odd`.
 #[allow(clippy::too_many_arguments)]
-fn ad_step_i8_odd<const N: usize, const HAS_N: bool, const PAIR_RMAX: bool>(
+fn ad_step_i8_odd<const N: usize, const HAS_N: bool, const PAIR_RMAX: bool, const TRACE: bool>(
     q_slice: &[u8],
     r_slice: &[u8],
     v_up: &[i8],
@@ -1923,40 +1990,66 @@ fn ad_step_i8_odd<const N: usize, const HAS_N: bool, const PAIR_RMAX: bool>(
     let vo: &mut [i8; N] = (&mut v_out[..N]).try_into().unwrap();
     let xo: &mut [i8; N] = (&mut x_out[..N]).try_into().unwrap();
     let yo: &mut [i8; N] = (&mut y_out[..N]).try_into().unwrap();
-    let tr: &mut [u8; N] = (&mut trace_out[..N]).try_into().unwrap();
 
     if PAIR_RMAX {
         let hl: &[i16; N] = h_even_lt[..N].try_into().unwrap();
         let rm: &mut [i16; N] = (&mut rmax_out[..N]).try_into().unwrap();
-        for k in 0..N {
-            let qb = q_sl[k];
-            let rb = r_sl[k];
-            let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
-            if HAS_N && (qb == b'N' || rb == b'N') {
-                sub = sc.ambig_sc;
+        if TRACE {
+            let tr: &mut [u8; N] = (&mut trace_out[..N]).try_into().unwrap();
+            for k in 0..N {
+                let qb = q_sl[k];
+                let rb = r_sl[k];
+                let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = sc.ambig_sc;
+                }
+                let u_l = ul[k];
+                let v_u = vu[k];
+                let a = xl[k].wrapping_add(u_l);
+                let b = yu[k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(sc.gap_ext);
+                let b_ge = b.wrapping_add(sc.gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                let v_new = z.wrapping_sub(u_l);
+                uo[k] = z.wrapping_sub(v_u);
+                vo[k] = v_new;
+                let a_ext = a_ge.wrapping_sub(z);
+                let b_ext = b_ge.wrapping_sub(z);
+                xo[k] = a_ext.max(sc.gap_open);
+                yo[k] = b_ext.max(sc.gap_open);
+                rm[k] = rm[k].max(hl[k].wrapping_add(v_new.max(0) as i16));
+                tr[k] = ((ef > sub) as u8)
+                    | (((b > a) as u8) << 1)
+                    | (((a_ext >= sc.gap_open) as u8) << 2)
+                    | (((b_ext >= sc.gap_open) as u8) << 3);
             }
-            let u_l = ul[k];
-            let v_u = vu[k];
-            let a = xl[k].wrapping_add(u_l);
-            let b = yu[k].wrapping_add(v_u);
-            let a_ge = a.wrapping_add(sc.gap_ext);
-            let b_ge = b.wrapping_add(sc.gap_ext);
-            let ef = a.max(b);
-            let z = sub.max(ef);
-            let v_new = z.wrapping_sub(u_l);
-            uo[k] = z.wrapping_sub(v_u);
-            vo[k] = v_new;
-            let a_ext = a_ge.wrapping_sub(z);
-            let b_ext = b_ge.wrapping_sub(z);
-            xo[k] = a_ext.max(sc.gap_open);
-            yo[k] = b_ext.max(sc.gap_open);
-            rm[k] = rm[k].max(hl[k].wrapping_add(v_new.max(0) as i16));
-            tr[k] = ((ef > sub) as u8)
-                | (((b > a) as u8) << 1)
-                | (((a_ext >= sc.gap_open) as u8) << 2)
-                | (((b_ext >= sc.gap_open) as u8) << 3);
+        } else {
+            for k in 0..N {
+                let qb = q_sl[k];
+                let rb = r_sl[k];
+                let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = sc.ambig_sc;
+                }
+                let u_l = ul[k];
+                let v_u = vu[k];
+                let a = xl[k].wrapping_add(u_l);
+                let b = yu[k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(sc.gap_ext);
+                let b_ge = b.wrapping_add(sc.gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                let v_new = z.wrapping_sub(u_l);
+                uo[k] = z.wrapping_sub(v_u);
+                vo[k] = v_new;
+                xo[k] = a_ge.wrapping_sub(z).max(sc.gap_open);
+                yo[k] = b_ge.wrapping_sub(z).max(sc.gap_open);
+                rm[k] = rm[k].max(hl[k].wrapping_add(v_new.max(0) as i16));
+            }
         }
-    } else {
+    } else if TRACE {
+        let tr: &mut [u8; N] = (&mut trace_out[..N]).try_into().unwrap();
         for k in 0..N {
             let qb = q_sl[k];
             let rb = r_sl[k];
@@ -1983,6 +2076,27 @@ fn ad_step_i8_odd<const N: usize, const HAS_N: bool, const PAIR_RMAX: bool>(
                 | (((a_ext >= sc.gap_open) as u8) << 2)
                 | (((b_ext >= sc.gap_open) as u8) << 3);
         }
+    } else {
+        for k in 0..N {
+            let qb = q_sl[k];
+            let rb = r_sl[k];
+            let mut sub = if qb == rb { sc.match_sc } else { sc.mm_pen };
+            if HAS_N && (qb == b'N' || rb == b'N') {
+                sub = sc.ambig_sc;
+            }
+            let u_l = ul[k];
+            let v_u = vu[k];
+            let a = xl[k].wrapping_add(u_l);
+            let b = yu[k].wrapping_add(v_u);
+            let a_ge = a.wrapping_add(sc.gap_ext);
+            let b_ge = b.wrapping_add(sc.gap_ext);
+            let ef = a.max(b);
+            let z = sub.max(ef);
+            uo[k] = z.wrapping_sub(v_u);
+            vo[k] = z.wrapping_sub(u_l);
+            xo[k] = a_ge.wrapping_sub(z).max(sc.gap_open);
+            yo[k] = b_ge.wrapping_sub(z).max(sc.gap_open);
+        }
     }
 }
 
@@ -1990,7 +2104,7 @@ fn ad_step_i8_odd<const N: usize, const HAS_N: bool, const PAIR_RMAX: bool>(
 /// `qlen > INDEL_HALF_BAND && r_used > INDEL_HALF_BAND`, updating `row_max` in SIMD
 /// and resetting each newly entering row `d` / `d + 1` at `j = 0`.
 #[allow(clippy::too_many_arguments)]
-fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool>(
+fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool, const TRACE: bool>(
     d_start: usize,
     d_end_incl: usize,
     q_pad: &[u8],
@@ -2022,52 +2136,80 @@ fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool>(
     let mut d = d_start;
     while d <= d_end_incl {
         let m = d >> 1;
-        let (to_s, te_s) = dp_trace[d * AD_STRIDE..(d + 2) * AD_STRIDE].split_at_mut(AD_STRIDE);
 
         let q_start_o = Q_PAD_L + m - AD_HALF + OFF;
         let r_start_o = R_PAD_L + r_used - (m + AD_HALF) + OFF;
         let r_off_o = ROW_PAD_L + m - AD_HALF;
         let qo: &[u8; N] = q_pad[q_start_o..q_start_o + N].try_into().unwrap();
         let ro: &[u8; N] = r_rev_pad[r_start_o..r_start_o + N].try_into().unwrap();
-        let to: &mut [u8; N] = (&mut to_s[OFF..OFF + N]).try_into().unwrap();
         let rm: &mut [i16; N] = (&mut row_max[r_off_o + OFF + 1..r_off_o + OFF + 1 + N])
             .try_into()
             .unwrap();
 
-        for k in 0..N {
-            let qb = qo[k];
-            let rb = ro[k];
-            let mut sub = if qb == rb { match_sc } else { mm_pen };
-            if HAS_N && (qb == b'N' || rb == b'N') {
-                sub = ambig_sc;
+        if TRACE {
+            let to_s = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+            let to: &mut [u8; N] = (&mut to_s[OFF..OFF + N]).try_into().unwrap();
+            for k in 0..N {
+                let qb = qo[k];
+                let rb = ro[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let u_l = u_ev[OFF + k + 1];
+                let v_u = v_ev[OFF + k];
+                let a = x_ev[OFF + k + 1].wrapping_add(u_l);
+                let b = y_ev[OFF + k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(gap_ext);
+                let b_ge = b.wrapping_add(gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                let v_new = z.wrapping_sub(u_l);
+                u_od[OFF + k + 1] = z.wrapping_sub(v_u);
+                v_od[OFF + k + 1] = v_new;
+                let a_ext = a_ge.wrapping_sub(z);
+                let b_ext = b_ge.wrapping_sub(z);
+                x_od[OFF + k + 1] = a_ext.max(gap_open);
+                y_od[OFF + k + 1] = b_ext.max(gap_open);
+                rm[k] = rm[k].max(h_ev[OFF + k + 1].wrapping_add(v_new.max(0) as i16));
+                to[k] = ((ef > sub) as u8)
+                    | (((b > a) as u8) << 1)
+                    | (((a_ext >= gap_open) as u8) << 2)
+                    | (((b_ext >= gap_open) as u8) << 3);
             }
-            let u_l = u_ev[OFF + k + 1];
-            let v_u = v_ev[OFF + k];
-            let a = x_ev[OFF + k + 1].wrapping_add(u_l);
-            let b = y_ev[OFF + k].wrapping_add(v_u);
-            let a_ge = a.wrapping_add(gap_ext);
-            let b_ge = b.wrapping_add(gap_ext);
-            let ef = a.max(b);
-            let z = sub.max(ef);
-            let v_new = z.wrapping_sub(u_l);
-            u_od[OFF + k + 1] = z.wrapping_sub(v_u);
-            v_od[OFF + k + 1] = v_new;
-            let a_ext = a_ge.wrapping_sub(z);
-            let b_ext = b_ge.wrapping_sub(z);
-            x_od[OFF + k + 1] = a_ext.max(gap_open);
-            y_od[OFF + k + 1] = b_ext.max(gap_open);
-            rm[k] = rm[k].max(h_ev[OFF + k + 1].wrapping_add(v_new.max(0) as i16));
-            to[k] = ((ef > sub) as u8)
-                | (((b > a) as u8) << 1)
-                | (((a_ext >= gap_open) as u8) << 2)
-                | (((b_ext >= gap_open) as u8) << 3);
+            let t0_o = AD_HALF - m;
+            to_s[t0_o - 1] = 0;
+            let tc_o = m + 1 + AD_HALF;
+            to_s[tc_o - 1] = 1 | 2 | 8;
+        } else {
+            for k in 0..N {
+                let qb = qo[k];
+                let rb = ro[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let u_l = u_ev[OFF + k + 1];
+                let v_u = v_ev[OFF + k];
+                let a = x_ev[OFF + k + 1].wrapping_add(u_l);
+                let b = y_ev[OFF + k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(gap_ext);
+                let b_ge = b.wrapping_add(gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                let v_new = z.wrapping_sub(u_l);
+                u_od[OFF + k + 1] = z.wrapping_sub(v_u);
+                v_od[OFF + k + 1] = v_new;
+                x_od[OFF + k + 1] = a_ge.wrapping_sub(z).max(gap_open);
+                y_od[OFF + k + 1] = b_ge.wrapping_sub(z).max(gap_open);
+                rm[k] = rm[k].max(h_ev[OFF + k + 1].wrapping_add(v_new.max(0) as i16));
+            }
         }
         let t0_o = AD_HALF - m;
         v_od[t0_o] = 0;
         y_od[t0_o] = gap_open;
         u_od[t0_o] = INDEL_SENTINEL_HALF_I8;
         x_od[t0_o] = INDEL_SENTINEL_HALF_I8;
-        to_s[t0_o - 1] = 0;
 
         let tc_o = m + 1 + AD_HALF;
         let f0_o = gap_open_i16 + ((d - 1) as i16) * gap_ext_i16;
@@ -2075,7 +2217,6 @@ fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool>(
         x_od[tc_o] = gap_open;
         v_od[tc_o] = INDEL_SENTINEL_HALF_I8;
         y_od[tc_o] = INDEL_SENTINEL_HALF_I8;
-        to_s[tc_o - 1] = 1 | 2 | 8;
         row_max[r_off_o + tc_o] = f0_o;
 
         let m_e = m + 1;
@@ -2083,34 +2224,63 @@ fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool>(
         let r_start_e = R_PAD_L + r_used - (m_e + AD_HALF) + OFF;
         let qe: &[u8; N] = q_pad[q_start_e..q_start_e + N].try_into().unwrap();
         let re: &[u8; N] = r_rev_pad[r_start_e..r_start_e + N].try_into().unwrap();
-        let te: &mut [u8; N] = (&mut te_s[OFF..OFF + N]).try_into().unwrap();
 
-        for k in 0..N {
-            let qb = qe[k];
-            let rb = re[k];
-            let mut sub = if qb == rb { match_sc } else { mm_pen };
-            if HAS_N && (qb == b'N' || rb == b'N') {
-                sub = ambig_sc;
+        if TRACE {
+            let te_s = &mut dp_trace[(d + 1) * AD_STRIDE..(d + 2) * AD_STRIDE];
+            let te: &mut [u8; N] = (&mut te_s[OFF..OFF + N]).try_into().unwrap();
+            for k in 0..N {
+                let qb = qe[k];
+                let rb = re[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let u_l = u_od[OFF + k + 1];
+                let v_u = v_od[OFF + k];
+                let a = x_od[OFF + k + 1].wrapping_add(u_l);
+                let b = y_od[OFF + k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(gap_ext);
+                let b_ge = b.wrapping_add(gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                u_ev[OFF + k] = z.wrapping_sub(v_u);
+                v_ev[OFF + k] = z.wrapping_sub(u_l);
+                let a_ext = a_ge.wrapping_sub(z);
+                let b_ext = b_ge.wrapping_sub(z);
+                x_ev[OFF + k] = a_ext.max(gap_open);
+                y_ev[OFF + k] = b_ext.max(gap_open);
+                h_ev[OFF + k] = h_ev[OFF + k].wrapping_add(z as i16);
+                te[k] = ((ef > sub) as u8)
+                    | (((b > a) as u8) << 1)
+                    | (((a_ext >= gap_open) as u8) << 2)
+                    | (((b_ext >= gap_open) as u8) << 3);
             }
-            let u_l = u_od[OFF + k + 1];
-            let v_u = v_od[OFF + k];
-            let a = x_od[OFF + k + 1].wrapping_add(u_l);
-            let b = y_od[OFF + k].wrapping_add(v_u);
-            let a_ge = a.wrapping_add(gap_ext);
-            let b_ge = b.wrapping_add(gap_ext);
-            let ef = a.max(b);
-            let z = sub.max(ef);
-            u_ev[OFF + k] = z.wrapping_sub(v_u);
-            v_ev[OFF + k] = z.wrapping_sub(u_l);
-            let a_ext = a_ge.wrapping_sub(z);
-            let b_ext = b_ge.wrapping_sub(z);
-            x_ev[OFF + k] = a_ext.max(gap_open);
-            y_ev[OFF + k] = b_ext.max(gap_open);
-            h_ev[OFF + k] = h_ev[OFF + k].wrapping_add(z as i16);
-            te[k] = ((ef > sub) as u8)
-                | (((b > a) as u8) << 1)
-                | (((a_ext >= gap_open) as u8) << 2)
-                | (((b_ext >= gap_open) as u8) << 3);
+            let t0_e = AD_HALF - m_e;
+            te_s[t0_e] = 0;
+            let tc_e = m_e + AD_HALF;
+            te_s[tc_e] = 1 | 2 | 8;
+        } else {
+            for k in 0..N {
+                let qb = qe[k];
+                let rb = re[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let u_l = u_od[OFF + k + 1];
+                let v_u = v_od[OFF + k];
+                let a = x_od[OFF + k + 1].wrapping_add(u_l);
+                let b = y_od[OFF + k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(gap_ext);
+                let b_ge = b.wrapping_add(gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                u_ev[OFF + k] = z.wrapping_sub(v_u);
+                v_ev[OFF + k] = z.wrapping_sub(u_l);
+                x_ev[OFF + k] = a_ge.wrapping_sub(z).max(gap_open);
+                y_ev[OFF + k] = b_ge.wrapping_sub(z).max(gap_open);
+                h_ev[OFF + k] = h_ev[OFF + k].wrapping_add(z as i16);
+            }
         }
         let t0_e = AD_HALF - m_e;
         h_ev[t0_e] = 0;
@@ -2118,7 +2288,6 @@ fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool>(
         y_ev[t0_e] = gap_open;
         u_ev[t0_e] = INDEL_SENTINEL_HALF_I8;
         x_ev[t0_e] = INDEL_SENTINEL_HALF_I8;
-        te_s[t0_e] = 0;
 
         let tc_e = m_e + AD_HALF;
         let f0_e = gap_open_i16 + (d as i16) * gap_ext_i16;
@@ -2127,7 +2296,6 @@ fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool>(
         x_ev[tc_e] = gap_open;
         v_ev[tc_e] = INDEL_SENTINEL_HALF_I8;
         y_ev[tc_e] = INDEL_SENTINEL_HALF_I8;
-        te_s[tc_e] = 1 | 2 | 8;
         row_max[ROW_PAD_L + d + 1] = f0_e;
 
         d += 2;
@@ -2143,7 +2311,7 @@ fn phase1_band_i8<const N: usize, const OFF: usize, const HAS_N: bool>(
 /// Paired `(even, odd)` interior loop for Phase 2a (`CHECK_END = false`) and Phase 2b
 /// (`CHECK_END = true`, `N` in `{48, 32, 16}`). Returns `false` if pruned by X-drop or `rem_max`.
 #[allow(clippy::too_many_arguments)]
-fn phase2_loop_i8<const N: usize, const HAS_N: bool, const CHECK_END: bool>(
+fn phase2_loop_i8<const N: usize, const HAS_N: bool, const CHECK_END: bool, const TRACE: bool>(
     d_start: usize,
     d_end: usize,
     qlen: usize,
@@ -2189,58 +2357,93 @@ fn phase2_loop_i8<const N: usize, const HAS_N: bool, const CHECK_END: bool>(
         let q_start_e = Q_PAD_L + m - AD_HALF - 1;
         let q_start_o = Q_PAD_L + m - AD_HALF;
         let r_start = R_PAD_L + r_used - (m + AD_HALF);
-        let (te_s, to_s) = dp_trace[d * AD_STRIDE..(d + 2) * AD_STRIDE].split_at_mut(AD_STRIDE);
 
         let qe: &[u8; N] = q_pad[q_start_e..q_start_e + N].try_into().unwrap();
         let qo: &[u8; N] = q_pad[q_start_o..q_start_o + N].try_into().unwrap();
         let rs: &[u8; N] = r_rev_pad[r_start..r_start + N].try_into().unwrap();
-        let te: &mut [u8; N] = (&mut te_s[..N]).try_into().unwrap();
-        let to: &mut [u8; N] = (&mut to_s[..N]).try_into().unwrap();
 
         let mut v_ev = [0i8; AD_ODD_LANES];
         let mut y_ev = [0i8; AD_ODD_LANES];
 
-        for k in 0..N {
-            let qb = qe[k];
-            let rb = rs[k];
-            let mut sub = if qb == rb { match_sc } else { mm_pen };
-            if HAS_N && (qb == b'N' || rb == b'N') {
-                sub = ambig_sc;
+        if TRACE {
+            let te_s = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+            let te: &mut [u8; N] = (&mut te_s[..N]).try_into().unwrap();
+            for k in 0..N {
+                let qb = qe[k];
+                let rb = rs[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let u_l = u_od[k + 1];
+                let v_u = v_od[k];
+                let a = x_od[k + 1].wrapping_add(u_l);
+                let b = y_od[k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(gap_ext);
+                let b_ge = b.wrapping_add(gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                u_ev[k] = z.wrapping_sub(v_u);
+                v_ev[k] = z.wrapping_sub(u_l);
+                let a_ext = a_ge.wrapping_sub(z);
+                let b_ext = b_ge.wrapping_sub(z);
+                x_ev[k] = a_ext.max(gap_open);
+                y_ev[k] = b_ext.max(gap_open);
+                h_ev[k] = h_ev[k].wrapping_add(z as i16);
+                te[k] = ((ef > sub) as u8)
+                    | (((b > a) as u8) << 1)
+                    | (((a_ext >= gap_open) as u8) << 2)
+                    | (((b_ext >= gap_open) as u8) << 3);
             }
-            let u_l = u_od[k + 1];
-            let v_u = v_od[k];
-            let a = x_od[k + 1].wrapping_add(u_l);
-            let b = y_od[k].wrapping_add(v_u);
-            let a_ge = a.wrapping_add(gap_ext);
-            let b_ge = b.wrapping_add(gap_ext);
-            let ef = a.max(b);
-            let z = sub.max(ef);
-            u_ev[k] = z.wrapping_sub(v_u);
-            v_ev[k] = z.wrapping_sub(u_l);
-            let a_ext = a_ge.wrapping_sub(z);
-            let b_ext = b_ge.wrapping_sub(z);
-            x_ev[k] = a_ext.max(gap_open);
-            y_ev[k] = b_ext.max(gap_open);
-            h_ev[k] = h_ev[k].wrapping_add(z as i16);
-            te[k] = ((ef > sub) as u8)
-                | (((b > a) as u8) << 1)
-                | (((a_ext >= gap_open) as u8) << 2)
-                | (((b_ext >= gap_open) as u8) << 3);
-        }
-
-        if N == AD_ODD_LANES {
-            let qb = q_pad[q_start_e + AD_ODD_LANES];
-            let rb = r_rev_pad[r_start + AD_ODD_LANES];
-            let mut sub = if qb == rb { match_sc } else { mm_pen };
-            if HAS_N && (qb == b'N' || rb == b'N') {
-                sub = ambig_sc;
+            if N == AD_ODD_LANES {
+                let qb = q_pad[q_start_e + AD_ODD_LANES];
+                let rb = r_rev_pad[r_start + AD_ODD_LANES];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let b = y_od[AD_ODD_LANES].wrapping_add(v_od[AD_ODD_LANES]);
+                let z = sub.max(b);
+                h_ev[AD_ODD_LANES] = h_ev[AD_ODD_LANES].wrapping_add(z as i16);
+                u_ev[AD_ODD_LANES] = z.wrapping_sub(v_od[AD_ODD_LANES]);
+                x_ev[AD_ODD_LANES] = gap_open;
+                te_s[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
             }
-            let b = y_od[AD_ODD_LANES].wrapping_add(v_od[AD_ODD_LANES]);
-            let z = sub.max(b);
-            h_ev[AD_ODD_LANES] = h_ev[AD_ODD_LANES].wrapping_add(z as i16);
-            u_ev[AD_ODD_LANES] = z.wrapping_sub(v_od[AD_ODD_LANES]);
-            x_ev[AD_ODD_LANES] = gap_open;
-            te_s[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
+        } else {
+            for k in 0..N {
+                let qb = qe[k];
+                let rb = rs[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let u_l = u_od[k + 1];
+                let v_u = v_od[k];
+                let a = x_od[k + 1].wrapping_add(u_l);
+                let b = y_od[k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(gap_ext);
+                let b_ge = b.wrapping_add(gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                u_ev[k] = z.wrapping_sub(v_u);
+                v_ev[k] = z.wrapping_sub(u_l);
+                x_ev[k] = a_ge.wrapping_sub(z).max(gap_open);
+                y_ev[k] = b_ge.wrapping_sub(z).max(gap_open);
+                h_ev[k] = h_ev[k].wrapping_add(z as i16);
+            }
+            if N == AD_ODD_LANES {
+                let qb = q_pad[q_start_e + AD_ODD_LANES];
+                let rb = r_rev_pad[r_start + AD_ODD_LANES];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let b = y_od[AD_ODD_LANES].wrapping_add(v_od[AD_ODD_LANES]);
+                let z = sub.max(b);
+                h_ev[AD_ODD_LANES] = h_ev[AD_ODD_LANES].wrapping_add(z as i16);
+                u_ev[AD_ODD_LANES] = z.wrapping_sub(v_od[AD_ODD_LANES]);
+                x_ev[AD_ODD_LANES] = gap_open;
+            }
         }
 
         let rm_done = row_max[r_off].max(h_ev[0]) as i32;
@@ -2268,33 +2471,60 @@ fn phase2_loop_i8<const N: usize, const HAS_N: bool, const CHECK_END: bool>(
         let rm_sl: &mut [i16; N] = (&mut row_max[r_off + 1..r_off + 1 + N])
             .try_into()
             .unwrap();
-        for k in 0..N {
-            let qb = qo[k];
-            let rb = rs[k];
-            let mut sub = if qb == rb { match_sc } else { mm_pen };
-            if HAS_N && (qb == b'N' || rb == b'N') {
-                sub = ambig_sc;
+        if TRACE {
+            let to_s = &mut dp_trace[(d + 1) * AD_STRIDE..(d + 2) * AD_STRIDE];
+            let to: &mut [u8; N] = (&mut to_s[..N]).try_into().unwrap();
+            for k in 0..N {
+                let qb = qo[k];
+                let rb = rs[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let u_l = u_ev[k + 1];
+                let v_u = v_ev[k];
+                let a = x_ev[k + 1].wrapping_add(u_l);
+                let b = y_ev[k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(gap_ext);
+                let b_ge = b.wrapping_add(gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                let v_new = z.wrapping_sub(u_l);
+                u_od[k + 1] = z.wrapping_sub(v_u);
+                v_od[k + 1] = v_new;
+                let a_ext = a_ge.wrapping_sub(z);
+                let b_ext = b_ge.wrapping_sub(z);
+                x_od[k + 1] = a_ext.max(gap_open);
+                y_od[k + 1] = b_ext.max(gap_open);
+                rm_sl[k] = rm_sl[k].max(h_ev[k + 1].wrapping_add(v_new.max(0) as i16));
+                to[k] = ((ef > sub) as u8)
+                    | (((b > a) as u8) << 1)
+                    | (((a_ext >= gap_open) as u8) << 2)
+                    | (((b_ext >= gap_open) as u8) << 3);
             }
-            let u_l = u_ev[k + 1];
-            let v_u = v_ev[k];
-            let a = x_ev[k + 1].wrapping_add(u_l);
-            let b = y_ev[k].wrapping_add(v_u);
-            let a_ge = a.wrapping_add(gap_ext);
-            let b_ge = b.wrapping_add(gap_ext);
-            let ef = a.max(b);
-            let z = sub.max(ef);
-            let v_new = z.wrapping_sub(u_l);
-            u_od[k + 1] = z.wrapping_sub(v_u);
-            v_od[k + 1] = v_new;
-            let a_ext = a_ge.wrapping_sub(z);
-            let b_ext = b_ge.wrapping_sub(z);
-            x_od[k + 1] = a_ext.max(gap_open);
-            y_od[k + 1] = b_ext.max(gap_open);
-            rm_sl[k] = rm_sl[k].max(h_ev[k + 1].wrapping_add(v_new.max(0) as i16));
-            to[k] = ((ef > sub) as u8)
-                | (((b > a) as u8) << 1)
-                | (((a_ext >= gap_open) as u8) << 2)
-                | (((b_ext >= gap_open) as u8) << 3);
+        } else {
+            for k in 0..N {
+                let qb = qo[k];
+                let rb = rs[k];
+                let mut sub = if qb == rb { match_sc } else { mm_pen };
+                if HAS_N && (qb == b'N' || rb == b'N') {
+                    sub = ambig_sc;
+                }
+                let u_l = u_ev[k + 1];
+                let v_u = v_ev[k];
+                let a = x_ev[k + 1].wrapping_add(u_l);
+                let b = y_ev[k].wrapping_add(v_u);
+                let a_ge = a.wrapping_add(gap_ext);
+                let b_ge = b.wrapping_add(gap_ext);
+                let ef = a.max(b);
+                let z = sub.max(ef);
+                let v_new = z.wrapping_sub(u_l);
+                u_od[k + 1] = z.wrapping_sub(v_u);
+                v_od[k + 1] = v_new;
+                x_od[k + 1] = a_ge.wrapping_sub(z).max(gap_open);
+                y_od[k + 1] = b_ge.wrapping_sub(z).max(gap_open);
+                rm_sl[k] = rm_sl[k].max(h_ev[k + 1].wrapping_add(v_new.max(0) as i16));
+            }
         }
 
         if CHECK_END {
@@ -2323,71 +2553,31 @@ fn phase2_loop_i8<const N: usize, const HAS_N: bool, const CHECK_END: bool>(
     true
 }
 
-/// Suzuki-Kasahara `i8` difference-encoded anti-diagonal (`d = i + j`) banded Gotoh affine-gap DP
-/// (`±INDEL_HALF_BAND`, `const HAS_N: bool`), bitwise identical to `banded_gotoh_align_i32`.
-///
-/// Computes `u = H(i,j)-H(i-1,j)`, `v = H(i,j)-H(i,j-1)`, `x = E(i,j+1)-H(i,j)`,
-/// `y = F(i+1,j)-H(i,j)`, `z = H(i,j)-H(i-1,j-1)`, and 4-bit traceback flags natively in `i8`
-/// (doubling portable SIMD width to 16 lanes/vector while dropping `i16` `E`/`F`/`h_odd` arrays),
-/// accumulating `h_even` (`i16`) via `+= z as i16` and merging `row_max` on odd steps via
-/// `h_even[k + 1] + v.max(0) as i16` for exact per-row X-drop and `rem_max` pruning.
-fn banded_gotoh_align_i8<const HAS_N: bool>(
+/// Core Suzuki-Kasahara `i8` DP engine on pre-padded `(q_pad, r_rev_pad)`, specialized over
+/// `TRACE: bool` so score-only pre-screens skip all traceback bitmask ops and `dp_trace` writes.
+#[allow(clippy::too_many_arguments)]
+fn banded_gotoh_i8_core<const HAS_N: bool, const TRACE: bool>(
     query: &[u8],
     reference: &[u8],
+    q_pad: &[u8],
+    r_rev_pad: &[u8],
+    r_used: usize,
     cfg: &AlignConfig,
     min_score: i32,
-    dp_trace: &mut Vec<u8>,
-) -> Option<(i32, usize, Vec<CigarOp>)> {
+    dp_trace: &mut [u8],
+) -> Option<(i32, usize)> {
     let qlen = query.len();
-    let rlen = reference.len();
-    if qlen > rlen + INDEL_HALF_BAND {
-        return None;
-    }
-    let r_used = rlen.min(qlen + INDEL_HALF_BAND);
     let d_max = qlen + r_used;
 
-    let needed = (d_max + 1) * AD_STRIDE;
-    if dp_trace.len() < needed {
-        dp_trace.resize(needed, 0);
-    }
-
-    let q_need = qlen + Q_PAD_L + Q_PAD_R;
-    let r_need = r_used + R_PAD_L + R_PAD_R;
     let row_need = qlen + ROW_PAD_L + ROW_PAD_R + 1;
-
-    let mut q_stack = [1u8; 256];
-    let mut r_stack = [2u8; 320];
     let mut row_stack = [INDEL_NEG_INF_I16; 256];
-    let mut q_vec: Vec<u8>;
-    let mut r_vec: Vec<u8>;
     let mut row_vec: Vec<i16>;
-
-    let q_pad: &mut [u8] = if q_need <= q_stack.len() {
-        &mut q_stack[..q_need]
-    } else {
-        q_vec = vec![1u8; q_need];
-        &mut q_vec
-    };
-    let r_rev_pad: &mut [u8] = if r_need <= r_stack.len() {
-        &mut r_stack[..r_need]
-    } else {
-        r_vec = vec![2u8; r_need];
-        &mut r_vec
-    };
     let row_max: &mut [i16] = if row_need <= row_stack.len() {
         &mut row_stack[..row_need]
     } else {
         row_vec = vec![INDEL_NEG_INF_I16; row_need];
         &mut row_vec
     };
-
-    q_pad[Q_PAD_L..Q_PAD_L + qlen].copy_from_slice(query);
-    for (dst, &src) in r_rev_pad[R_PAD_L..R_PAD_L + r_used]
-        .iter_mut()
-        .zip(reference[..r_used].iter().rev())
-    {
-        *dst = src;
-    }
 
     let sc = ScoresI8 {
         match_sc: cfg.match_score as i8,
@@ -2436,16 +2626,17 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
 
     let mut d = 1usize;
     let mut dummy_rmax = [INDEL_NEG_INF_I16; AD_ODD_LANES];
+    let mut dummy_trace = [0u8; AD_STRIDE];
 
     // Phase 1: Ramp-up (`d = 1..=min(INDEL_HALF_BAND, d_max)`), growing width `16 -> 32 -> 48`.
     if qlen > INDEL_HALF_BAND && r_used > INDEL_HALF_BAND {
-        phase1_band_i8::<16, 16, HAS_N>(
+        phase1_band_i8::<16, 16, HAS_N, TRACE>(
             1, 13, q_pad, r_rev_pad, r_used, &mut st, dp_trace, row_max, sc,
         );
-        phase1_band_i8::<32, 8, HAS_N>(
+        phase1_band_i8::<32, 8, HAS_N, TRACE>(
             15, 29, q_pad, r_rev_pad, r_used, &mut st, dp_trace, row_max, sc,
         );
-        phase1_band_i8::<48, 0, HAS_N>(
+        phase1_band_i8::<48, 0, HAS_N, TRACE>(
             31, 47, q_pad, r_rev_pad, r_used, &mut st, dp_trace, row_max, sc,
         );
         d = INDEL_HALF_BAND + 1;
@@ -2453,12 +2644,16 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
         let phase1_end = INDEL_HALF_BAND.min(d_max);
         while d <= phase1_end {
             let m = d >> 1;
-            let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+            let trace_diag: &mut [u8] = if TRACE {
+                &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE]
+            } else {
+                &mut dummy_trace
+            };
             if (d & 1) == 1 {
                 let q_start = Q_PAD_L + m - AD_HALF;
                 let r_start = R_PAD_L + r_used - (m + AD_HALF);
                 if d <= 15 {
-                    ad_step_i8_odd::<16, HAS_N, false>(
+                    ad_step_i8_odd::<16, HAS_N, false, TRACE>(
                         &q_pad[q_start + 16..],
                         &r_rev_pad[r_start + 16..],
                         &st.v_even[16..],
@@ -2475,7 +2670,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                         sc,
                     );
                 } else if d <= 31 {
-                    ad_step_i8_odd::<32, HAS_N, false>(
+                    ad_step_i8_odd::<32, HAS_N, false, TRACE>(
                         &q_pad[q_start + 8..],
                         &r_rev_pad[r_start + 8..],
                         &st.v_even[8..],
@@ -2492,7 +2687,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                         sc,
                     );
                 } else {
-                    ad_step_i8_odd::<48, HAS_N, false>(
+                    ad_step_i8_odd::<48, HAS_N, false, TRACE>(
                         &q_pad[q_start..],
                         &r_rev_pad[r_start..],
                         &st.v_even[0..],
@@ -2515,7 +2710,9 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                     st.y_odd[t0] = sc.gap_open;
                     st.u_odd[t0] = INDEL_SENTINEL_HALF_I8;
                     st.x_odd[t0] = INDEL_SENTINEL_HALF_I8;
-                    trace_diag[t0 - 1] = 0;
+                    if TRACE {
+                        trace_diag[t0 - 1] = 0;
+                    }
                 }
                 let tc = m + 1 + AD_HALF;
                 if d <= i0_hi {
@@ -2523,7 +2720,9 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                     st.x_odd[tc] = sc.gap_open;
                     st.v_odd[tc] = INDEL_SENTINEL_HALF_I8;
                     st.y_odd[tc] = INDEL_SENTINEL_HALF_I8;
-                    trace_diag[tc - 1] = 1 | 2 | 8;
+                    if TRACE {
+                        trace_diag[tc - 1] = 1 | 2 | 8;
+                    }
                 }
                 let t_lo = tc
                     .saturating_sub(r_used)
@@ -2561,7 +2760,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                 let q_start = Q_PAD_L + m - AD_HALF - 1;
                 let r_start = R_PAD_L + r_used - (m + AD_HALF);
                 if d <= 14 {
-                    ad_step_i8_even::<16, HAS_N>(
+                    ad_step_i8_even::<16, HAS_N, TRACE>(
                         &q_pad[q_start + 16..],
                         &r_rev_pad[r_start + 16..],
                         &st.v_odd[16..],
@@ -2577,7 +2776,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                         sc,
                     );
                 } else if d <= 30 {
-                    ad_step_i8_even::<32, HAS_N>(
+                    ad_step_i8_even::<32, HAS_N, TRACE>(
                         &q_pad[q_start + 8..],
                         &r_rev_pad[r_start + 8..],
                         &st.v_odd[8..],
@@ -2593,7 +2792,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                         sc,
                     );
                 } else {
-                    ad_step_i8_even::<48, HAS_N>(
+                    ad_step_i8_even::<48, HAS_N, TRACE>(
                         &q_pad[q_start..],
                         &r_rev_pad[r_start..],
                         &st.v_odd[0..],
@@ -2619,7 +2818,9 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                     st.h_even[AD_ODD_LANES] = st.h_even[AD_ODD_LANES].wrapping_add(z as i16);
                     st.u_even[AD_ODD_LANES] = z.wrapping_sub(st.v_odd[AD_ODD_LANES]);
                     st.x_even[AD_ODD_LANES] = sc.gap_open;
-                    trace_diag[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
+                    if TRACE {
+                        trace_diag[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
+                    }
                 }
                 if d <= j0_hi {
                     let t0 = AD_HALF - m;
@@ -2628,7 +2829,9 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                     st.y_even[t0] = sc.gap_open;
                     st.u_even[t0] = INDEL_SENTINEL_HALF_I8;
                     st.x_even[t0] = INDEL_SENTINEL_HALF_I8;
-                    trace_diag[t0] = 0;
+                    if TRACE {
+                        trace_diag[t0] = 0;
+                    }
                 }
                 if d <= i0_hi {
                     let tc = m + AD_HALF;
@@ -2638,7 +2841,9 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
                     st.x_even[tc] = sc.gap_open;
                     st.v_even[tc] = INDEL_SENTINEL_HALF_I8;
                     st.y_even[tc] = INDEL_SENTINEL_HALF_I8;
-                    trace_diag[tc] = 1 | 2 | 8;
+                    if TRACE {
+                        trace_diag[tc] = 1 | 2 | 8;
+                    }
                 }
                 let j_top = m + AD_HALF;
                 let t_lo = j_top.saturating_sub(r_used).max(AD_HALF - m);
@@ -2683,8 +2888,12 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
         let q_start = Q_PAD_L + m - AD_HALF;
         let r_start = R_PAD_L + r_used - (m + AD_HALF);
         let r_off = ROW_PAD_L + m - AD_HALF + 1;
-        let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
-        ad_step_i8_odd::<48, HAS_N, true>(
+        let trace_diag: &mut [u8] = if TRACE {
+            &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE]
+        } else {
+            &mut dummy_trace
+        };
+        ad_step_i8_odd::<48, HAS_N, true, TRACE>(
             &q_pad[q_start..],
             &r_rev_pad[r_start..],
             &st.v_even[0..],
@@ -2713,7 +2922,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
 
     // Phase 2a: Hot paired `(even, odd)` interior before `i == qlen` enters the band.
     if d < pre_q_end {
-        if !phase2_loop_i8::<48, HAS_N, false>(
+        if !phase2_loop_i8::<48, HAS_N, false, TRACE>(
             d,
             pre_q_end,
             qlen,
@@ -2740,7 +2949,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
     // Phase 2b: Paired interior after `i == qlen` enters, shrinking active width `48 -> 32 -> 16`.
     let p2b_48_end = full_interior_end.min(2 * qlen.saturating_sub(6));
     if d < p2b_48_end {
-        if !phase2_loop_i8::<48, HAS_N, true>(
+        if !phase2_loop_i8::<48, HAS_N, true, TRACE>(
             d,
             p2b_48_end,
             qlen,
@@ -2766,7 +2975,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
 
     let p2b_32_end = full_interior_end.min(2 * (qlen + 10));
     if d < p2b_32_end {
-        if !phase2_loop_i8::<32, HAS_N, true>(
+        if !phase2_loop_i8::<32, HAS_N, true, TRACE>(
             d,
             p2b_32_end,
             qlen,
@@ -2791,7 +3000,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
     }
 
     if d < full_interior_end {
-        if !phase2_loop_i8::<16, HAS_N, true>(
+        if !phase2_loop_i8::<16, HAS_N, true, TRACE>(
             d,
             full_interior_end,
             qlen,
@@ -2826,7 +3035,9 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
         let a = st.x_odd[1].wrapping_add(st.u_odd[1]);
         let z = sub.max(a);
         let h_sc = st.h_even[0].wrapping_add(z as i16);
-        dp_trace[d * AD_STRIDE] = (a > sub) as u8;
+        if TRACE {
+            dp_trace[d * AD_STRIDE] = (a > sub) as u8;
+        }
         let rm = row_max[ROW_PAD_L + qlen].max(h_sc) as i32;
         if rm > global_peak {
             global_peak = rm;
@@ -2842,22 +3053,21 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
         if best_end_score < min_score || best_end_j == 0 {
             return None;
         }
-        return Some(banded_gotoh_traceback_ad_i8(
-            dp_trace,
-            qlen,
-            best_end_score,
-            best_end_j,
-        ));
+        return Some((best_end_score, best_end_j));
     }
 
     // Phase 3: Remaining anti-diagonals when `r_used < qlen + INDEL_HALF_BAND`.
     while d <= d_max {
         let m = d >> 1;
-        let trace_diag = &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE];
+        let trace_diag: &mut [u8] = if TRACE {
+            &mut dp_trace[d * AD_STRIDE..(d + 1) * AD_STRIDE]
+        } else {
+            &mut dummy_trace
+        };
         if (d & 1) == 1 {
             let q_start = Q_PAD_L + m - AD_HALF;
             let r_start = R_PAD_L + r_used - (m + AD_HALF);
-            ad_step_i8_odd::<48, HAS_N, false>(
+            ad_step_i8_odd::<48, HAS_N, false, TRACE>(
                 &q_pad[q_start..],
                 &r_rev_pad[r_start..],
                 &st.v_even[0..],
@@ -2894,7 +3104,7 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
         } else {
             let q_start = Q_PAD_L + m - AD_HALF - 1;
             let r_start = R_PAD_L + r_used - (m + AD_HALF);
-            ad_step_i8_even::<48, HAS_N>(
+            ad_step_i8_even::<48, HAS_N, TRACE>(
                 &q_pad[q_start..],
                 &r_rev_pad[r_start..],
                 &st.v_odd[0..],
@@ -2920,7 +3130,9 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
             st.h_even[AD_ODD_LANES] = st.h_even[AD_ODD_LANES].wrapping_add(z as i16);
             st.u_even[AD_ODD_LANES] = z.wrapping_sub(st.v_odd[AD_ODD_LANES]);
             st.x_even[AD_ODD_LANES] = sc.gap_open;
-            trace_diag[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
+            if TRACE {
+                trace_diag[AD_ODD_LANES] = if b > sub { 1u8 | 2u8 } else { 0u8 };
+            }
 
             let j_top = m + AD_HALF;
             let t_lo = j_top.saturating_sub(r_used);
@@ -2963,12 +3175,119 @@ fn banded_gotoh_align_i8<const HAS_N: bool>(
     if best_end_score < min_score || best_end_j == 0 {
         return None;
     }
-    Some(banded_gotoh_traceback_ad_i8(
+    Some((best_end_score, best_end_j))
+}
+
+#[inline]
+fn ungapped_exact_score<const HAS_N: bool>(query: &[u8], ref_sub: &[u8], cfg: &AlignConfig) -> i32 {
+    let mut sc = 0i32;
+    let m = cfg.match_score;
+    let mm = cfg.mismatch_penalty;
+    let amb = cfg.ambig_score;
+    for (&qb, &rb) in query.iter().zip(ref_sub.iter()) {
+        if HAS_N && (qb == b'N' || rb == b'N') {
+            sc += amb;
+        } else if qb == rb {
+            sc += m;
+        } else {
+            sc += mm;
+        }
+    }
+    sc
+}
+
+/// Suzuki-Kasahara `i8` difference-encoded anti-diagonal (`d = i + j`) banded Gotoh affine-gap DP
+/// (`±INDEL_HALF_BAND`, `const HAS_N: bool`), bitwise identical to `banded_gotoh_align_i32`.
+///
+/// Uses a two-phase `TRACE = false` score-only pre-screen on the padded buffers:
+/// - If X-drop / `min_score` prunes the read (`None`), returns immediately without writing `dp_trace`.
+/// - If `best_end_score == ungapped_exact_score(j0)` for in-band `j0 = best_end_j - qlen`, strict
+///   diagonal tie-breaking (`ef > sub`) proves the optimal alignment is `[CigarOp::M(qlen)]` with
+///   zero indels, returning immediately without running `TRACE = true`.
+/// - Only runs `TRACE = true` + traceback when a gapped alignment strictly beats ungapped.
+fn banded_gotoh_align_i8<const HAS_N: bool>(
+    query: &[u8],
+    reference: &[u8],
+    cfg: &AlignConfig,
+    min_score: i32,
+    dp_trace: &mut Vec<u8>,
+) -> Option<(i32, usize, Vec<CigarOp>)> {
+    let qlen = query.len();
+    let rlen = reference.len();
+    if qlen > rlen + INDEL_HALF_BAND {
+        return None;
+    }
+    let r_used = rlen.min(qlen + INDEL_HALF_BAND);
+    let d_max = qlen + r_used;
+
+    let q_need = qlen + Q_PAD_L + Q_PAD_R;
+    let r_need = r_used + R_PAD_L + R_PAD_R;
+
+    let mut q_stack = [1u8; 256];
+    let mut r_stack = [2u8; 320];
+    let mut q_vec: Vec<u8>;
+    let mut r_vec: Vec<u8>;
+
+    let q_pad: &mut [u8] = if q_need <= q_stack.len() {
+        &mut q_stack[..q_need]
+    } else {
+        q_vec = vec![1u8; q_need];
+        &mut q_vec
+    };
+    let r_rev_pad: &mut [u8] = if r_need <= r_stack.len() {
+        &mut r_stack[..r_need]
+    } else {
+        r_vec = vec![2u8; r_need];
+        &mut r_vec
+    };
+
+    q_pad[Q_PAD_L..Q_PAD_L + qlen].copy_from_slice(query);
+    for (dst, &src) in r_rev_pad[R_PAD_L..R_PAD_L + r_used]
+        .iter_mut()
+        .zip(reference[..r_used].iter().rev())
+    {
+        *dst = src;
+    }
+
+    // Pass 1: score-only (`TRACE = false`, zero traceback bitmask ALU ops or `dp_trace` stores).
+    let (best_end_score, best_end_j) = banded_gotoh_i8_core::<HAS_N, false>(
+        query,
+        reference,
+        q_pad,
+        r_rev_pad,
+        r_used,
+        cfg,
+        min_score,
+        &mut [],
+    )?;
+
+    // Exact ungapped diagonal check: since diagonal `M` wins all ties (`ef > sub`), an in-band
+    // ungapped diagonal achieving `best_end_score` proves the traceback is `[CigarOp::M(qlen)]`.
+    if let Some(j0) = best_end_j.checked_sub(qlen) {
+        if j0 <= INDEL_HALF_BAND
+            && ungapped_exact_score::<HAS_N>(query, &reference[j0..best_end_j], cfg)
+                == best_end_score
+        {
+            return Some((best_end_score, j0, vec![CigarOp::M(qlen as u32)]));
+        }
+    }
+
+    // Pass 2: rerun with `TRACE = true` reusing the already-padded buffers.
+    let needed = (d_max + 1) * AD_STRIDE;
+    if dp_trace.len() < needed {
+        dp_trace.resize(needed, 0);
+    }
+    let (sc2, j2) = banded_gotoh_i8_core::<HAS_N, true>(
+        query,
+        reference,
+        q_pad,
+        r_rev_pad,
+        r_used,
+        cfg,
+        min_score,
         dp_trace,
-        qlen,
-        best_end_score,
-        best_end_j,
-    ))
+    )?;
+    Some(banded_gotoh_traceback_ad_i8(dp_trace, qlen, sc2, j2))
 }
 
 /// Pure-Rust banded affine-gap Gotoh global-query / free-end-reference aligner (`HALF_BAND = 40`,
@@ -2995,7 +3314,8 @@ pub fn banded_gotoh_align(
         return banded_gotoh_align_i32(query, reference, cfg, min_score, dp_trace);
     }
     let r_used = rlen.min(qlen + INDEL_HALF_BAND);
-    let has_n = query.contains(&b'N') || reference[..r_used].contains(&b'N');
+    let has_n = memchr::memchr(b'N', query).is_some()
+        || memchr::memchr(b'N', &reference[..r_used]).is_some();
     if indel_fits_i8(cfg) {
         if has_n {
             banded_gotoh_align_i8::<true>(query, reference, cfg, min_score, dp_trace)
@@ -3120,7 +3440,7 @@ pub fn left_normalize_indel(
 }
 
 /// Realign a read (oriented 5'->3' on `gene_id`'s CSG strand, with matching oriented qualities)
-/// around `(anchor_node, anchor_node_off, anchor_read_pos)` using the wider `±40 bp` Gotoh DP
+/// around `(anchor_node, anchor_node_off, anchor_read_pos)` using the wider `±48 bp` Gotoh DP
 /// and extract any well-anchored (`>= MIN_INDEL_FLANK_BP` on both sides) canonical left-normalized indels.
 #[allow(clippy::too_many_arguments)]
 pub fn realign_oriented_read_for_indels(
@@ -3132,6 +3452,35 @@ pub fn realign_oriented_read_for_indels(
     oriented_seq: &[u8],
     oriented_qual: &[u8],
     cfg: &AlignConfig,
+    scratch: &mut IndelScratch,
+) -> Option<(i32, SmallVec<[ExtractedIndel; 2]>)> {
+    realign_oriented_read_for_indels_min_score(
+        idx,
+        gene_id,
+        anchor_node,
+        anchor_node_off,
+        anchor_read_pos,
+        oriented_seq,
+        oriented_qual,
+        cfg,
+        None,
+        scratch,
+    )
+}
+
+/// Same as [`realign_oriented_read_for_indels`], allowing callers with a stricter score acceptance
+/// floor (such as unmapped rescue at `0.68`) to prune earlier inside Gotoh DP.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn realign_oriented_read_for_indels_min_score(
+    idx: &MmapIndex,
+    gene_id: u32,
+    anchor_node: u16,
+    anchor_node_off: u32,
+    anchor_read_pos: u32,
+    oriented_seq: &[u8],
+    oriented_qual: &[u8],
+    cfg: &AlignConfig,
+    min_score_floor: Option<i32>,
     scratch: &mut IndelScratch,
 ) -> Option<(i32, SmallVec<[ExtractedIndel; 2]>)> {
     let qlen = oriented_seq.len();
@@ -3173,10 +3522,10 @@ pub fn realign_oriented_read_for_indels(
     }
 
     let ref_slice = &scratch.ref_seq[win_start..win_end];
-    let gpos_slice = &scratch.ref_gpos[win_start..win_end];
     // Allow clean single-indel alignments up to ~35 bp (e.g., 24 bp deletions) while relying on
     // `num_indel_ops == 1` + `mismatches <= 5%` + `near_splice_seam` to reject noisy splice clips.
-    let min_score = ((qlen as f32) * (cfg.match_score as f32) * 0.60).floor() as i32;
+    let base_min_score = ((qlen as f32) * (cfg.match_score as f32) * 0.60).floor() as i32;
+    let min_score = min_score_floor.map_or(base_min_score, |f| f.max(base_min_score));
 
     let (score, ref_off0, ops) =
         banded_gotoh_align(oriented_seq, ref_slice, cfg, min_score, &mut scratch.dp_trace)?;
@@ -3222,6 +3571,19 @@ pub fn realign_oriented_read_for_indels(
             return None;
         }
     }
+
+    // Lazily materialize genomic coordinates ONLY for alignments that actually have 1-2 indels
+    // and pass the <= 5% mismatch filter.
+    let nodes = idx.gene_nodes(gene_id);
+    materialize_ref_gpos_window(
+        nodes,
+        is_pos,
+        &scratch.window_slices,
+        win_start,
+        win_end,
+        &mut scratch.ref_gpos,
+    );
+    let gpos_slice = scratch.ref_gpos.as_slice();
 
     // Helper: ensure a deletion `[rj_lo .. rj_hi)` stays strictly within one contiguous exon
     // (never crosses a CSG exon-exon splice seam).

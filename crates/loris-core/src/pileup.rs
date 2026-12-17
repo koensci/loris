@@ -30,14 +30,14 @@ use crate::fusion::{
 };
 use crate::indel::{
     alignment_needs_indel_realign, anchor_from_alignment, realign_oriented_read_for_indels,
-    IndelKey, IndelObs, IndelScratch,
+    realign_oriented_read_for_indels_min_score, IndelKey, IndelObs, IndelScratch,
 };
 use crate::io::{
-    recommended_pool_capacity, PairedQualFastqReader, QualFastqChunk, QualFastqReader,
-    DEFAULT_CHUNK_SIZE,
+    recommended_pool_capacity, BoundedWorkQueue, PairedQualFastqReader, QualFastqChunk,
+    QualFastqReader, DEFAULT_CHUNK_SIZE,
 };
 use crate::lann::format::{complement_base, decode_base_2bit, encode_base_2bit, LannBinding, MmapAnn};
-use crate::microbial::{MicrobialAccum, MicrobialScreenIndex};
+use crate::microbial::{collect_sampled_k25_with_pos, MicrobialAccum, MicrobialScreenIndex};
 use crate::rescue::{
     record_seeded_unmapped_clip, ClipBreakKey, ClipCluster, MAX_BOUNDARY_BLEED_BP,
     MAX_RESCUE_CLIP_LEN, MIN_BOUNDARY_CLIP_LEN, MIN_RESCUE_CLIP_LEN,
@@ -62,7 +62,9 @@ use langur_core::quant::{
     shard::compatible_txs_for_single,
     solve_cc_vbem, ApaIndex, QuantShard, VbemConfig, VbemResult,
 };
-use langur_core::seq::{append_normalized, append_revcomp_normalized, is_clean_upper_acgt};
+use langur_core::seq::{
+    append_normalized, append_revcomp_normalized, is_clean_upper_acgt, ASCII_NORM, ASCII_RC_NORM,
+};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
@@ -70,7 +72,7 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU32, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// Cap on distinct fragment-coordinate hashes tracked per non-REF allele for PCR-stack detection.
@@ -2490,8 +2492,13 @@ fn flush_chunk_clips(
 }
 
 /// Oriented read base + Phred quality (`Q = qual - 33`) view for a single aligned mate.
+///
+/// `seq` may be empty (`&[]`) when sequence orientation was deferred for an exact / 0-mismatch
+/// mate; in that case `raw_seq` supplies on-demand normalized base lookup for isolated tracked
+/// sites via [`Self::base_and_q_lazy`].
 struct OrientedRead<'a> {
     seq: &'a [u8],
+    raw_seq: &'a [u8],
     qual: &'a [u8],
     is_rev: bool,
 }
@@ -2499,7 +2506,17 @@ struct OrientedRead<'a> {
 impl<'a> OrientedRead<'a> {
     #[inline]
     fn len(&self) -> usize {
-        self.seq.len()
+        self.qual.len()
+    }
+
+    #[inline]
+    fn qual_at(&self, oriented_pos: usize) -> u8 {
+        let q_raw = if self.is_rev {
+            self.qual[self.qual.len() - 1 - oriented_pos]
+        } else {
+            self.qual[oriented_pos]
+        };
+        q_raw.saturating_sub(33)
     }
 
     #[inline]
@@ -2510,6 +2527,24 @@ impl<'a> OrientedRead<'a> {
             self.qual[oriented_pos]
         };
         (self.seq[oriented_pos], q_raw.saturating_sub(33))
+    }
+
+    #[inline]
+    fn base_and_q_lazy(&self, oriented_pos: usize) -> (u8, u8) {
+        let idx = if self.is_rev {
+            self.qual.len() - 1 - oriented_pos
+        } else {
+            oriented_pos
+        };
+        let q = self.qual[idx].saturating_sub(33);
+        let b = if !self.seq.is_empty() {
+            self.seq[oriented_pos]
+        } else if self.is_rev {
+            ASCII_RC_NORM[self.raw_seq[idx] as usize]
+        } else {
+            ASCII_NORM[self.raw_seq[idx] as usize]
+        };
+        (b, q)
     }
 
     #[inline]
@@ -2530,17 +2565,29 @@ struct MateCsgSpan {
     mismatches: u32,
 }
 
+/// Collect ungapped CSG-aligned spans for `aln`.
+///
+/// Returns `(has_mismatches, all_exact)` where `all_exact` is `true` iff every emitted span has
+/// `seg.matches == seg.ref_len` (proving 100% `N`-free exact identity with `gene_seq`).
 fn collect_ungapped_spans(
     nodes: &[langur_core::index::NodeRecord],
     aln: &ReadAlignment,
     out: &mut SmallVec<[MateCsgSpan; 4]>,
-) {
+) -> (bool, bool) {
     out.clear();
     let mut rpos = aln.soft_left;
+    let mut has_mm = false;
+    let mut all_exact = true;
     for seg in &aln.segs {
         if seg.indels == 0 && seg.ref_len == seg.read_len && seg.ref_len > 0 {
             let nd = &nodes[seg.node_id as usize];
             let csg_start = nd.gene_seq_offset + seg.node_offset;
+            if seg.mismatches > 0 {
+                has_mm = true;
+            }
+            if seg.matches != seg.ref_len {
+                all_exact = false;
+            }
             out.push(MateCsgSpan {
                 csg_start,
                 csg_end: csg_start + seg.ref_len,
@@ -2552,6 +2599,7 @@ fn collect_ungapped_spans(
         }
         rpos += seg.read_len;
     }
+    (has_mm, all_exact)
 }
 
 #[inline]
@@ -2791,7 +2839,7 @@ fn process_nonoverlap_span(
             let site = tracked_sites[ti];
             let rel = (site.csg_off as usize) - csg_lo;
             let rpos = (span.read_start + sub_start_rel) as usize + rel;
-            let (qb, q) = read.base_and_q(rpos);
+            let (qb, q) = read.base_and_q_lazy(rpos);
             if q >= min_bq {
                 let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
                 record_tracked_site(site, obs_canon, is_fwd_orient, &mut acc.fp_counts);
@@ -2886,14 +2934,36 @@ fn record_paired_pileup(
     let tracked_sites = tracked.gene_sites(gene_id);
     let diff = depths.get_or_alloc_gene(gene_id);
 
-    // Orient mate_5p and mate_3p sequences to the gene's 5'->3' CSG strand
+    // Collect ungapped spans BEFORE orienting read sequences so clean exact / 0-mismatch mates
+    // skip `is_clean_upper_acgt` and `append_revcomp_normalized` completely.
+    let mut spans_5p: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
+    let mut spans_3p: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
+    let (has_mm_5p, exact_5p) = collect_ungapped_spans(nodes, &pa.mate_5p, &mut spans_5p);
+    let (has_mm_3p, exact_3p) = collect_ungapped_spans(nodes, &pa.mate_3p, &mut spans_3p);
+    if spans_5p.is_empty() && spans_3p.is_empty() {
+        return;
+    }
+
+    // Fast path: non-overlapping mates (max(5p) <= min(3p) or max(3p) <= min(5p))
+    let mates_overlap = !spans_5p.is_empty()
+        && !spans_3p.is_empty()
+        && spans_5p.last().unwrap().csg_end > spans_3p.first().unwrap().csg_start
+        && spans_3p.last().unwrap().csg_end > spans_5p.first().unwrap().csg_start;
+
+    let both_exact = exact_5p && exact_3p && !has_mm_5p && !has_mm_3p;
+    let need_seq_5p = has_mm_5p || (mates_overlap && !both_exact);
+    let need_seq_3p = has_mm_3p || (mates_overlap && !both_exact);
+
+    // Orient mate_5p and mate_3p sequences to the gene's 5'->3' CSG strand only when needed.
     let (raw_5p, qual_5p, raw_3p, qual_3p) = if pa.r1_is_5p {
         (r1_raw, r1_qual, r2_raw, r2_qual)
     } else {
         (r2_raw, r2_qual, r1_raw, r1_qual)
     };
 
-    let seq_5p: &[u8] = if pa.mate_5p.read_is_sense {
+    let seq_5p: &[u8] = if !need_seq_5p {
+        &[]
+    } else if pa.mate_5p.read_is_sense {
         if is_clean_upper_acgt(raw_5p) {
             raw_5p
         } else {
@@ -2906,7 +2976,9 @@ fn record_paired_pileup(
         append_revcomp_normalized(raw_5p, buf_5p);
         buf_5p
     };
-    let seq_3p: &[u8] = if pa.mate_3p.read_is_sense {
+    let seq_3p: &[u8] = if !need_seq_3p {
+        &[]
+    } else if pa.mate_3p.read_is_sense {
         if is_clean_upper_acgt(raw_3p) {
             raw_3p
         } else {
@@ -2922,25 +2994,19 @@ fn record_paired_pileup(
 
     let or_5p = OrientedRead {
         seq: seq_5p,
+        raw_seq: raw_5p,
         qual: qual_5p,
         is_rev: !pa.mate_5p.read_is_sense,
     };
     let or_3p = OrientedRead {
         seq: seq_3p,
+        raw_seq: raw_3p,
         qual: qual_3p,
         is_rev: !pa.mate_3p.read_is_sense,
     };
 
     // Orientation bit: F1R2 on genomic '+' = r1_is_5p ^ !is_pos_strand
     let is_fwd_orient = pa.r1_is_5p == is_pos_strand;
-
-    let mut spans_5p: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
-    let mut spans_3p: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
-    collect_ungapped_spans(nodes, &pa.mate_5p, &mut spans_5p);
-    collect_ungapped_spans(nodes, &pa.mate_3p, &mut spans_3p);
-    if spans_5p.is_empty() && spans_3p.is_empty() {
-        return;
-    }
 
     // Fragment coordinate fingerprint for PCR-stack detection
     let start_coord = spans_5p
@@ -2956,12 +3022,6 @@ fn record_paired_pileup(
     let frag_hash = start_coord
         .wrapping_mul(0x9E37_79B1)
         ^ end_coord.rotate_left(16);
-
-    // Fast path: non-overlapping mates (max(5p) <= min(3p) or max(3p) <= min(5p))
-    let mates_overlap = !spans_5p.is_empty()
-        && !spans_3p.is_empty()
-        && spans_5p.last().unwrap().csg_end > spans_3p.first().unwrap().csg_start
-        && spans_3p.last().unwrap().csg_end > spans_5p.first().unwrap().csg_start;
 
     if !mates_overlap {
         for &sp in &spans_5p {
@@ -3128,7 +3188,155 @@ fn record_paired_pileup(
             let check_mm = sp5.mismatches > 0 || sp3.mismatches > 0;
             let has_tracked_in_ov = ti < tracked_sites.len() && tracked_sites[ti].csg_off < ov_hi;
 
-            if !has_tracked_in_ov && min_bq <= 94 {
+            if both_exact {
+                // Both mates are provably 100% N-free exact matches to `gene_seq`, so
+                // `b1 == b2 == gene_seq[csg_pos]` everywhere in `[ov_lo..ov_hi)` and
+                // neither mate's sequence was materialized.
+                if !has_tracked_in_ov && min_bq <= 94 {
+                    let q5_len = or_5p.qual.len();
+                    let q3_len = or_3p.qual.len();
+                    let q5_sub = if or_5p.is_rev {
+                        &or_5p.qual[q5_len - r5_base - ov_len..q5_len - r5_base]
+                    } else {
+                        &or_5p.qual[r5_base..r5_base + ov_len]
+                    };
+                    let q3_sub = if or_3p.is_rev {
+                        &or_3p.qual[q3_len - r3_base - ov_len..q3_len - r3_base]
+                    } else {
+                        &or_3p.qual[r3_base..r3_base + ov_len]
+                    };
+                    let min_q_ascii = min_bq + 33;
+                    if min_bq == 0
+                        || all_bytes_ge_u8(q5_sub, min_q_ascii)
+                        || all_bytes_ge_u8(q3_sub, min_q_ascii)
+                    {
+                        if let Some(d) = diff {
+                            d.add_interval(ov_lo as usize, ov_hi as usize);
+                        }
+                    } else {
+                        let t_splat = (min_q_ascii as u64) * SWAR_L64;
+                        let mut ov_run_start: Option<usize> = None;
+                        let mut k = 0usize;
+                        while k + 8 <= ov_len {
+                            if check_overlap_word_q_ok(
+                                q5_sub,
+                                or_5p.is_rev,
+                                q3_sub,
+                                or_3p.is_rev,
+                                ov_len,
+                                k,
+                                t_splat,
+                            ) {
+                                if ov_run_start.is_none() {
+                                    ov_run_start = Some((ov_lo as usize) + k);
+                                }
+                            } else {
+                                for j in 0..8 {
+                                    let kk = k + j;
+                                    let csg_pos = (ov_lo as usize) + kk;
+                                    let q_eff = or_5p
+                                        .qual_at(r5_base + kk)
+                                        .max(or_3p.qual_at(r3_base + kk));
+                                    if q_eff >= min_bq {
+                                        if ov_run_start.is_none() {
+                                            ov_run_start = Some(csg_pos);
+                                        }
+                                    } else if let Some(rs) = ov_run_start.take() {
+                                        if let Some(d) = diff {
+                                            d.add_interval(rs, csg_pos);
+                                        }
+                                    }
+                                }
+                            }
+                            k += 8;
+                        }
+                        if k < ov_len {
+                            let mut tail_fast = false;
+                            if ov_len >= 8 {
+                                let tk = ov_len - 8;
+                                if check_overlap_word_q_ok(
+                                    q5_sub,
+                                    or_5p.is_rev,
+                                    q3_sub,
+                                    or_3p.is_rev,
+                                    ov_len,
+                                    tk,
+                                    t_splat,
+                                ) {
+                                    if ov_run_start.is_none() {
+                                        ov_run_start = Some((ov_lo as usize) + k);
+                                    }
+                                    tail_fast = true;
+                                }
+                            }
+                            if !tail_fast {
+                                for kk in k..ov_len {
+                                    let csg_pos = (ov_lo as usize) + kk;
+                                    let q_eff = or_5p
+                                        .qual_at(r5_base + kk)
+                                        .max(or_3p.qual_at(r3_base + kk));
+                                    if q_eff >= min_bq {
+                                        if ov_run_start.is_none() {
+                                            ov_run_start = Some(csg_pos);
+                                        }
+                                    } else if let Some(rs) = ov_run_start.take() {
+                                        if let Some(d) = diff {
+                                            d.add_interval(rs, csg_pos);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(rs) = ov_run_start {
+                            if let Some(d) = diff {
+                                d.add_interval(rs, ov_hi as usize);
+                            }
+                        }
+                    }
+                } else {
+                    let mut ov_run_start: Option<usize> = None;
+                    for k in 0..ov_len {
+                        let csg_pos = (ov_lo as usize) + k;
+                        let q_eff = or_5p
+                            .qual_at(r5_base + k)
+                            .max(or_3p.qual_at(r3_base + k));
+                        if q_eff < min_bq {
+                            if let Some(rs) = ov_run_start.take() {
+                                if let Some(d) = diff {
+                                    d.add_interval(rs, csg_pos);
+                                }
+                            }
+                            continue;
+                        }
+                        if ov_run_start.is_none() {
+                            ov_run_start = Some(csg_pos);
+                        }
+                        while ti < tracked_sites.len()
+                            && (tracked_sites[ti].csg_off as usize) < csg_pos
+                        {
+                            ti += 1;
+                        }
+                        while ti < tracked_sites.len()
+                            && (tracked_sites[ti].csg_off as usize) == csg_pos
+                        {
+                            let qb = gene_seq[csg_pos];
+                            let obs_canon = if is_pos_strand { qb } else { complement_base(qb) };
+                            record_tracked_site(
+                                tracked_sites[ti],
+                                obs_canon,
+                                is_fwd_orient,
+                                &mut acc.fp_counts,
+                            );
+                            ti += 1;
+                        }
+                    }
+                    if let Some(rs) = ov_run_start {
+                        if let Some(d) = diff {
+                            d.add_interval(rs, ov_hi as usize);
+                        }
+                    }
+                }
+            } else if !has_tracked_in_ov && min_bq <= 94 {
                 let s5 = &or_5p.seq[r5_base..r5_base + ov_len];
                 let s3 = &or_3p.seq[r3_base..r3_base + ov_len];
                 let q5_len = or_5p.qual.len();
@@ -3427,7 +3635,15 @@ fn record_single_pileup(
     let tracked_sites = tracked.gene_sites(gene_id);
     let diff = depths.get_or_alloc_gene(gene_id);
 
-    let seq: &[u8] = if aln.read_is_sense {
+    let mut spans: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
+    let (has_mm, _all_exact) = collect_ungapped_spans(nodes, aln, &mut spans);
+    if spans.is_empty() {
+        return;
+    }
+
+    let seq: &[u8] = if !has_mm {
+        &[]
+    } else if aln.read_is_sense {
         if is_clean_upper_acgt(raw_seq) {
             raw_seq
         } else {
@@ -3443,16 +3659,11 @@ fn record_single_pileup(
 
     let or = OrientedRead {
         seq,
+        raw_seq,
         qual: raw_qual,
         is_rev: !aln.read_is_sense,
     };
     let is_fwd_orient = aln.read_is_sense == is_pos_strand;
-
-    let mut spans: SmallVec<[MateCsgSpan; 4]> = SmallVec::new();
-    collect_ungapped_spans(nodes, aln, &mut spans);
-    if spans.is_empty() {
-        return;
-    }
 
     let frag_hash = spans[0].csg_start.wrapping_mul(0x9E37_79B1)
         ^ spans.last().unwrap().csg_end.rotate_left(16);
@@ -3772,6 +3983,7 @@ fn record_cis_junctions_for_pair(
         };
         let or = OrientedRead {
             seq,
+            raw_seq: raw_s,
             qual: raw_q,
             is_rev: !aln.read_is_sense,
         };
@@ -3895,6 +4107,7 @@ fn record_cis_junctions_for_single(
     };
     let or = OrientedRead {
         seq,
+        raw_seq: raw_s,
         qual: raw_q,
         is_rev: !aln.read_is_sense,
     };
@@ -4458,7 +4671,7 @@ fn rescue_unmapped_pair_indels(
     if let Some((nid, noff, rpos)) = anc1 {
         let (oseq, oqual) = orient_seq_and_qual(r1_raw, r1_qual, r1_sense, seq_buf, qual_buf);
         let mut rescued_gotoh = false;
-        if let Some((sc, hits)) = realign_oriented_read_for_indels(
+        if let Some((sc, hits)) = realign_oriented_read_for_indels_min_score(
             idx,
             gene_id,
             nid,
@@ -4467,6 +4680,7 @@ fn rescue_unmapped_pair_indels(
             oseq,
             oqual,
             cfg,
+            Some(min_rescue_r1),
             indel_scratch,
         ) {
             if sc >= min_rescue_r1 {
@@ -4508,7 +4722,7 @@ fn rescue_unmapped_pair_indels(
     if let Some((nid, noff, rpos)) = anc2 {
         let (oseq, oqual) = orient_seq_and_qual(r2_raw, r2_qual, r2_sense, seq_buf, qual_buf);
         let mut rescued_gotoh = false;
-        if let Some((sc, hits)) = realign_oriented_read_for_indels(
+        if let Some((sc, hits)) = realign_oriented_read_for_indels_min_score(
             idx,
             gene_id,
             nid,
@@ -4517,6 +4731,7 @@ fn rescue_unmapped_pair_indels(
             oseq,
             oqual,
             cfg,
+            Some(min_rescue_r2),
             indel_scratch,
         ) {
             if sc >= min_rescue_r2 {
@@ -4667,7 +4882,7 @@ fn rescue_unmapped_single_indels(
     let min_rescue = ((raw_seq.len() as f32) * (cfg.match_score as f32) * 0.68).floor() as i32;
     let (oseq, oqual) = orient_seq_and_qual(raw_seq, raw_qual, top.read_is_sense(), seq_buf, qual_buf);
     let mut rescued_gotoh = false;
-    if let Some((sc, hits)) = realign_oriented_read_for_indels(
+    if let Some((sc, hits)) = realign_oriented_read_for_indels_min_score(
         idx,
         gene_id,
         nid,
@@ -4676,6 +4891,7 @@ fn rescue_unmapped_single_indels(
         oseq,
         oqual,
         cfg,
+        Some(min_rescue),
         indel_scratch,
     ) {
         if sc >= min_rescue {
@@ -4720,6 +4936,7 @@ pub(crate) struct WorkerState {
     indel_scratch: IndelScratch,
     buf_a: Vec<u8>,
     buf_b: Vec<u8>,
+    xspec_k25_buf: Vec<(u64, u64, u32)>,
     chunks_processed: usize,
 }
 
@@ -4736,6 +4953,7 @@ impl WorkerState {
             indel_scratch: IndelScratch::default(),
             buf_a: Vec::with_capacity(256),
             buf_b: Vec::with_capacity(256),
+            xspec_k25_buf: Vec::with_capacity(64),
             chunks_processed: 0,
         }
     }
@@ -4752,9 +4970,10 @@ impl WorkerState {
             indel_scratch,
             buf_a,
             buf_b,
+            xspec_k25_buf,
             ..
         } = self;
-        drop((chunk_clips, scratch, indel_scratch, buf_a, buf_b));
+        drop((chunk_clips, scratch, indel_scratch, buf_a, buf_b, xspec_k25_buf));
         if let Some(sh) = sharded {
             sh.flush_all_worker(acc, worker_id);
             None
@@ -4909,16 +5128,48 @@ pub(crate) fn process_paired_chunk_with_joint(
                         || p0.mate_3p.soft_left >= 8
                         || p0.mate_3p.soft_right >= 8
                     {
-                        let hit_lann = cfg.filter_xspecies
-                            && microbial.is_some_and(|ms| {
-                                ms.filter_mapped_cross_species_pair(s1, s2, &mut ws.acc.microbial)
-                            });
-                        let hit_xeno = !hit_lann
-                            && cfg
-                                .xeno_filter
-                                .as_deref()
-                                .is_some_and(|xf| xf.matches_pair(s1, s2));
-                        if hit_lann || hit_xeno {
+                        let hit = match (
+                            cfg.filter_xspecies.then_some(microbial).flatten(),
+                            cfg.xeno_filter.as_deref(),
+                        ) {
+                            (Some(ms), Some(xf))
+                                if ms.k() == 25
+                                    && ms.has_lann_kmers()
+                                    && !xf.is_empty()
+                                    && ms.stride_shift() == xf.header().stride_shift as u32 =>
+                            {
+                                let stride_mask = (1u64 << ms.stride_shift()) - 1;
+                                ws.xspec_k25_buf.clear();
+                                collect_sampled_k25_with_pos(
+                                    s1,
+                                    stride_mask,
+                                    0,
+                                    &mut ws.xspec_k25_buf,
+                                );
+                                collect_sampled_k25_with_pos(
+                                    s2,
+                                    stride_mask,
+                                    1,
+                                    &mut ws.xspec_k25_buf,
+                                );
+                                let hit_lann = ms.filter_mapped_cross_species_from_buf(
+                                    &ws.xspec_k25_buf,
+                                    &mut ws.acc.microbial,
+                                );
+                                hit_lann || xf.matches_sampled_k25_buf(&ws.xspec_k25_buf)
+                            }
+                            (ms_opt, xf_opt) => {
+                                let hit_lann = ms_opt.is_some_and(|ms| {
+                                    ms.filter_mapped_cross_species_pair(
+                                        s1,
+                                        s2,
+                                        &mut ws.acc.microbial,
+                                    )
+                                });
+                                hit_lann || xf_opt.is_some_and(|xf| xf.matches_pair(s1, s2))
+                            }
+                        };
+                        if hit {
                             ws.acc.xspecies_filtered_reads += 1;
                             continue;
                         }
@@ -5248,16 +5499,38 @@ pub(crate) fn process_single_chunk_with_joint(
                 if let Some(a0) = alns.first() {
                     let mm: u32 = a0.segs.iter().map(|seg| seg.mismatches).sum();
                     if mm >= 2 || a0.soft_left >= 8 || a0.soft_right >= 8 {
-                        let hit_lann = cfg.filter_xspecies
-                            && microbial.is_some_and(|ms| {
-                                ms.filter_mapped_cross_species_single(s, &mut ws.acc.microbial)
-                            });
-                        let hit_xeno = !hit_lann
-                            && cfg
-                                .xeno_filter
-                                .as_deref()
-                                .is_some_and(|xf| xf.matches_single(s));
-                        if hit_lann || hit_xeno {
+                        let hit = match (
+                            cfg.filter_xspecies.then_some(microbial).flatten(),
+                            cfg.xeno_filter.as_deref(),
+                        ) {
+                            (Some(ms), Some(xf))
+                                if ms.k() == 25
+                                    && ms.has_lann_kmers()
+                                    && !xf.is_empty()
+                                    && ms.stride_shift() == xf.header().stride_shift as u32 =>
+                            {
+                                let stride_mask = (1u64 << ms.stride_shift()) - 1;
+                                ws.xspec_k25_buf.clear();
+                                collect_sampled_k25_with_pos(
+                                    s,
+                                    stride_mask,
+                                    0,
+                                    &mut ws.xspec_k25_buf,
+                                );
+                                let hit_lann = ms.filter_mapped_cross_species_from_buf(
+                                    &ws.xspec_k25_buf,
+                                    &mut ws.acc.microbial,
+                                );
+                                hit_lann || xf.matches_sampled_k25_buf(&ws.xspec_k25_buf)
+                            }
+                            (ms_opt, xf_opt) => {
+                                let hit_lann = ms_opt.is_some_and(|ms| {
+                                    ms.filter_mapped_cross_species_single(s, &mut ws.acc.microbial)
+                                });
+                                hit_lann || xf_opt.is_some_and(|xf| xf.matches_single(s))
+                            }
+                        };
+                        if hit {
                             ws.acc.xspecies_filtered_reads += 1;
                             continue;
                         }
@@ -5821,34 +6094,21 @@ pub fn run_single_pass_profile_compact_deferred(
                 .collect()
             }
         } else {
-            let (filled_tx, filled_rx) =
-                mpsc::sync_channel::<Result<(QualFastqChunk, QualFastqChunk)>>(pool_cap);
+            let filled_q: BoundedWorkQueue<Result<(usize, (QualFastqChunk, QualFastqChunk))>> =
+                BoundedWorkQueue::new(pool_cap);
             let pre_seed = pool_cap.saturating_sub(initial_chunks.len()).max(4);
             let free_cap = pool_cap.max(pre_seed);
-            let (free_tx, free_rx) =
-                mpsc::sync_channel::<(QualFastqChunk, QualFastqChunk)>(free_cap);
+            let free_q: BoundedWorkQueue<(QualFastqChunk, QualFastqChunk)> =
+                BoundedWorkQueue::new(free_cap);
             for _ in 0..pre_seed {
-                let _ = free_tx.send(make_chunk());
+                let _ = free_q.try_push(make_chunk());
             }
 
             let accs_res: Result<Vec<ChunkAccum>> = std::thread::scope(|scope| {
+                let filled_ref = &filled_q;
+                let free_ref = &free_q;
                 let producer = scope.spawn(move || {
-                    while let Ok(mut pair) = free_rx.recv() {
-                        match reader.fill_chunks(&mut pair.0, &mut pair.1, chunk_size) {
-                            Ok(()) => {
-                                if pair.0.is_empty() {
-                                    break;
-                                }
-                                if filled_tx.send(Ok(pair)).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = filled_tx.send(Err(e));
-                                break;
-                            }
-                        }
-                    }
+                    reader.stream_into_queue(chunk_size, free_ref, filled_ref);
                 });
 
                 if align_cfg.strand_mode == StrandMode::Auto {
@@ -5857,7 +6117,6 @@ pub fn run_single_pass_profile_compact_deferred(
 
                 let has_initial = !initial_chunks.is_empty();
                 let initial_queue = Mutex::new(VecDeque::from(initial_chunks));
-                let rx_lock = Mutex::new(filled_rx);
                 let producer_err: Mutex<Option<LorisError>> = Mutex::new(None);
                 let abort = AtomicBool::new(false);
                 let align_cfg_ref = &align_cfg;
@@ -5879,21 +6138,19 @@ pub fn run_single_pass_profile_compact_deferred(
                                 }
                             }
                         } else {
-                            let msg = {
-                                let guard = rx_lock.lock().unwrap();
-                                guard.recv()
-                            };
-                            match msg {
-                                Ok(Ok(p)) => p,
-                                Ok(Err(e)) => {
+                            match filled_ref.pop() {
+                                Some(Ok((_, p))) => p,
+                                Some(Err(e)) => {
                                     let mut eg = producer_err.lock().unwrap();
                                     if eg.is_none() {
                                         *eg = Some(e);
                                     }
                                     abort.store(true, Ordering::Relaxed);
+                                    free_ref.close();
+                                    filled_ref.close();
                                     break;
                                 }
-                                Err(_) => break,
+                                None => break,
                             }
                         };
 
@@ -5916,7 +6173,7 @@ pub fn run_single_pass_profile_compact_deferred(
                             &pair.1,
                             ws,
                         );
-                        let _ = free_tx.try_send(pair);
+                        let _ = free_ref.try_push(pair);
                         if let Some(sh) = sharded_ref {
                             sh.maybe_flush_worker(ws, worker_id);
                         }
@@ -5928,8 +6185,8 @@ pub fn run_single_pass_profile_compact_deferred(
                     }
                 });
 
-                drop(free_tx);
-                drop(rx_lock);
+                free_q.close();
+                filled_q.close();
                 if let Err(payload) = producer.join() {
                     std::panic::resume_unwind(payload);
                 }
@@ -6003,32 +6260,35 @@ pub fn run_single_pass_profile_compact_deferred(
                 .collect()
             }
         } else {
-            let (filled_tx, filled_rx) = mpsc::sync_channel::<Result<QualFastqChunk>>(pool_cap);
+            let filled_q: BoundedWorkQueue<Result<QualFastqChunk>> = BoundedWorkQueue::new(pool_cap);
             let pre_seed = pool_cap.saturating_sub(initial_chunks.len()).max(4);
             let free_cap = pool_cap.max(pre_seed);
-            let (free_tx, free_rx) = mpsc::sync_channel::<QualFastqChunk>(free_cap);
+            let free_q: BoundedWorkQueue<QualFastqChunk> = BoundedWorkQueue::new(free_cap);
             for _ in 0..pre_seed {
-                let _ = free_tx.send(make_chunk());
+                let _ = free_q.try_push(make_chunk());
             }
 
             let accs_res: Result<Vec<ChunkAccum>> = std::thread::scope(|scope| {
+                let filled_ref = &filled_q;
+                let free_ref = &free_q;
                 let producer = scope.spawn(move || {
-                    while let Ok(mut ch) = free_rx.recv() {
+                    while let Some(mut ch) = free_ref.pop() {
                         match reader.fill_chunk(&mut ch, chunk_size) {
                             Ok(()) => {
                                 if ch.is_empty() {
                                     break;
                                 }
-                                if filled_tx.send(Ok(ch)).is_err() {
+                                if !filled_ref.push(Ok(ch)) {
                                     break;
                                 }
                             }
                             Err(e) => {
-                                let _ = filled_tx.send(Err(e));
+                                let _ = filled_ref.push(Err(e));
                                 break;
                             }
                         }
                     }
+                    filled_ref.close();
                 });
 
                 if align_cfg.strand_mode == StrandMode::Auto {
@@ -6037,7 +6297,6 @@ pub fn run_single_pass_profile_compact_deferred(
 
                 let has_initial = !initial_chunks.is_empty();
                 let initial_queue = Mutex::new(VecDeque::from(initial_chunks));
-                let rx_lock = Mutex::new(filled_rx);
                 let producer_err: Mutex<Option<LorisError>> = Mutex::new(None);
                 let abort = AtomicBool::new(false);
                 let align_cfg_ref = &align_cfg;
@@ -6059,21 +6318,19 @@ pub fn run_single_pass_profile_compact_deferred(
                                 }
                             }
                         } else {
-                            let msg = {
-                                let guard = rx_lock.lock().unwrap();
-                                guard.recv()
-                            };
-                            match msg {
-                                Ok(Ok(c)) => c,
-                                Ok(Err(e)) => {
+                            match filled_ref.pop() {
+                                Some(Ok(c)) => c,
+                                Some(Err(e)) => {
                                     let mut eg = producer_err.lock().unwrap();
                                     if eg.is_none() {
                                         *eg = Some(e);
                                     }
                                     abort.store(true, Ordering::Relaxed);
+                                    free_ref.close();
+                                    filled_ref.close();
                                     break;
                                 }
-                                Err(_) => break,
+                                None => break,
                             }
                         };
 
@@ -6095,7 +6352,7 @@ pub fn run_single_pass_profile_compact_deferred(
                             &ch,
                             ws,
                         );
-                        let _ = free_tx.try_send(ch);
+                        let _ = free_ref.try_push(ch);
                         if let Some(sh) = sharded_ref {
                             sh.maybe_flush_worker(ws, worker_id);
                         }
@@ -6107,8 +6364,8 @@ pub fn run_single_pass_profile_compact_deferred(
                     }
                 });
 
-                drop(free_tx);
-                drop(rx_lock);
+                free_q.close();
+                filled_q.close();
                 if let Err(payload) = producer.join() {
                     std::panic::resume_unwind(payload);
                 }

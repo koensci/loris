@@ -392,6 +392,21 @@ impl<'a> MicrobialScreenIndex<'a> {
         self.taxa_categories.len()
     }
 
+    #[inline]
+    pub(crate) fn k(&self) -> usize {
+        self.k
+    }
+
+    #[inline]
+    pub(crate) fn stride_shift(&self) -> u32 {
+        self.stride_shift
+    }
+
+    #[inline]
+    pub(crate) fn has_lann_kmers(&self) -> bool {
+        !self.kmers.is_empty()
+    }
+
     fn lookup_exact(&self, canon_kmer: u64) -> Option<(u32, u16)> {
         let bucket = ((canon_kmer >> self.kmer_shift_to_bucket) & 0xFFFF) as usize;
         let lo = self.bucket_offsets[bucket] as usize;
@@ -430,12 +445,12 @@ impl<'a> MicrobialScreenIndex<'a> {
         self.lookup_with_hash(canon_kmer, mix64(canon_kmer))
     }
 
-    fn probe_sampled_buf(&self, buf: &[u64], hits: &mut SmallVec<[(u32, u16); 16]>) {
+    fn probe_sampled_buf(&self, buf: &[(u64, u64)], hits: &mut SmallVec<[(u32, u16); 16]>) {
         let shift = self.stride_shift;
         let word_mask = self.bloom_word_mask;
         let bloom = &self.bloom;
-        for &canon in buf {
-            let x = mix64(canon) >> shift;
+        for &(canon, h) in buf {
+            let x = h >> shift;
             let mask = bloom_probe_mask(x);
             if (bloom[(x & word_mask) as usize] & mask) == mask {
                 if let Some(hit) = self.lookup_exact(canon) {
@@ -450,7 +465,7 @@ impl<'a> MicrobialScreenIndex<'a> {
     fn collect_sampled_k25_into(
         &self,
         seq: &[u8],
-        buf: &mut [u64; 128],
+        buf: &mut [(u64, u64); 128],
         n_ref: &mut usize,
         hits: &mut SmallVec<[(u32, u16); 16]>,
     ) {
@@ -544,7 +559,7 @@ impl<'a> MicrobialScreenIndex<'a> {
                     n = 0;
                 }
                 for (&canon, &h) in ks.iter().zip(hs.iter()) {
-                    buf[n & 127] = canon;
+                    buf[n & 127] = (canon, h);
                     n += ((h & stride_mask) == 0) as usize;
                 }
             }
@@ -566,8 +581,175 @@ impl<'a> MicrobialScreenIndex<'a> {
                     self.probe_sampled_buf(&buf[..n], hits);
                     n = 0;
                 }
-                buf[n & 127] = canon;
+                buf[n & 127] = (canon, h);
                 n += ((h & stride_mask) == 0) as usize;
+            }
+        }
+        *n_ref = n;
+    }
+
+    fn collect_fused_vector_k21_and_k25_into(
+        &self,
+        vidx: &BuiltinVectorIndex,
+        seq: &[u8],
+        vec_hits: &mut SmallVec<[(u16, u64); 16]>,
+        buf: &mut [(u64, u64); 128],
+        n_ref: &mut usize,
+        hits: &mut SmallVec<[(u32, u16); 16]>,
+    ) {
+        let len = seq.len();
+        if len < 21 {
+            return;
+        }
+        const K25_MASK: u64 = (1u64 << 50) - 1;
+        const K21_MASK: u64 = (1u64 << 42) - 1;
+        let vbloom = &vidx.bloom;
+        let stride_mask = self.stride_mask;
+        let mut fwd = 0u64;
+        let mut rc = 0u64;
+        let mut valid = 0usize;
+        let mut i = 0usize;
+        let mut n = *n_ref;
+
+        while i < len {
+            if valid == 0 && i + 20 <= len {
+                let mut f = 0u64;
+                let mut r = 0u64;
+                let mut bad = 0u8;
+                let mut j = i;
+                let end = i + 20;
+                while j < end {
+                    let c0 = BASE_2BIT_LUT[seq[j] as usize];
+                    let c1 = BASE_2BIT_LUT[seq[j + 1] as usize];
+                    let c2 = BASE_2BIT_LUT[seq[j + 2] as usize];
+                    let c3 = BASE_2BIT_LUT[seq[j + 3] as usize];
+                    bad |= c0 | c1 | c2 | c3;
+                    let u0 = (c0 & 3) as u64;
+                    let u1 = (c1 & 3) as u64;
+                    let u2 = (c2 & 3) as u64;
+                    let u3 = (c3 & 3) as u64;
+                    f = (f << 8) | (u0 << 6) | (u1 << 4) | (u2 << 2) | u3;
+                    r = (r >> 8)
+                        | ((u0 ^ 3) << 42)
+                        | ((u1 ^ 3) << 44)
+                        | ((u2 ^ 3) << 46)
+                        | ((u3 ^ 3) << 48);
+                    j += 4;
+                }
+                if bad < 4 {
+                    fwd = f;
+                    rc = r;
+                    valid = 20;
+                    i = end;
+                }
+            }
+            while valid < 24 && i < len {
+                let code = BASE_2BIT_LUT[seq[i] as usize];
+                i += 1;
+                if code >= 4 {
+                    fwd = 0;
+                    rc = 0;
+                    valid = 0;
+                    if i + 20 <= len {
+                        break;
+                    }
+                } else {
+                    let c = code as u64;
+                    fwd = ((fwd << 2) | c) & K25_MASK;
+                    rc = (rc >> 2) | ((c ^ 3) << 48);
+                    valid += 1;
+                    if valid >= 21 {
+                        let c21 = (fwd & K21_MASK).min(rc >> 8);
+                        let x21 = mix64(c21);
+                        let m21 = bloom_probe_mask(x21);
+                        if (vbloom[(x21 as usize) & VECTOR_BLOOM_WORD_MASK] & m21) == m21 {
+                            if let Some(&vi) = vidx.k21_to_cassette.get(&c21) {
+                                vec_hits.push((vi, c21));
+                            }
+                        }
+                    }
+                }
+            }
+            if valid < 24 {
+                continue;
+            }
+            while i + 8 <= len {
+                let c0 = BASE_2BIT_LUT[seq[i] as usize];
+                let c1 = BASE_2BIT_LUT[seq[i + 1] as usize];
+                let c2 = BASE_2BIT_LUT[seq[i + 2] as usize];
+                let c3 = BASE_2BIT_LUT[seq[i + 3] as usize];
+                let c4 = BASE_2BIT_LUT[seq[i + 4] as usize];
+                let c5 = BASE_2BIT_LUT[seq[i + 5] as usize];
+                let c6 = BASE_2BIT_LUT[seq[i + 6] as usize];
+                let c7 = BASE_2BIT_LUT[seq[i + 7] as usize];
+                if (c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) >= 4 {
+                    break;
+                }
+                i += 8;
+                let cs = [c0, c1, c2, c3, c4, c5, c6, c7];
+                let mut k21s = [0u64; 8];
+                let mut h21s = [0u64; 8];
+                let mut k25s = [0u64; 8];
+                let mut h25s = [0u64; 8];
+                for (lane, &c) in cs.iter().enumerate() {
+                    let u = c as u64;
+                    fwd = ((fwd << 2) | u) & K25_MASK;
+                    rc = (rc >> 2) | ((u ^ 3) << 48);
+                    let c21 = (fwd & K21_MASK).min(rc >> 8);
+                    let c25 = fwd.min(rc);
+                    k21s[lane] = c21;
+                    h21s[lane] = mix64(c21);
+                    k25s[lane] = c25;
+                    h25s[lane] = mix64(c25);
+                }
+                for lane in 0..8 {
+                    let x21 = h21s[lane];
+                    let m21 = bloom_probe_mask(x21);
+                    if (vbloom[(x21 as usize) & VECTOR_BLOOM_WORD_MASK] & m21) == m21 {
+                        let c21 = k21s[lane];
+                        if let Some(&vi) = vidx.k21_to_cassette.get(&c21) {
+                            vec_hits.push((vi, c21));
+                        }
+                    }
+                }
+                if n >= 120 {
+                    self.probe_sampled_buf(&buf[..n], hits);
+                    n = 0;
+                }
+                for lane in 0..8 {
+                    let h25 = h25s[lane];
+                    buf[n & 127] = (k25s[lane], h25);
+                    n += ((h25 & stride_mask) == 0) as usize;
+                }
+            }
+            while i < len {
+                let code = BASE_2BIT_LUT[seq[i] as usize];
+                i += 1;
+                if code >= 4 {
+                    fwd = 0;
+                    rc = 0;
+                    valid = 0;
+                    break;
+                }
+                let c = code as u64;
+                fwd = ((fwd << 2) | c) & K25_MASK;
+                rc = (rc >> 2) | ((c ^ 3) << 48);
+                let c21 = (fwd & K21_MASK).min(rc >> 8);
+                let x21 = mix64(c21);
+                let m21 = bloom_probe_mask(x21);
+                if (vbloom[(x21 as usize) & VECTOR_BLOOM_WORD_MASK] & m21) == m21 {
+                    if let Some(&vi) = vidx.k21_to_cassette.get(&c21) {
+                        vec_hits.push((vi, c21));
+                    }
+                }
+                let c25 = fwd.min(rc);
+                let h25 = mix64(c25);
+                if n >= 127 {
+                    self.probe_sampled_buf(&buf[..n], hits);
+                    n = 0;
+                }
+                buf[n & 127] = (c25, h25);
+                n += ((h25 & stride_mask) == 0) as usize;
             }
         }
         *n_ref = n;
@@ -843,6 +1025,37 @@ impl<'a> MicrobialScreenIndex<'a> {
     #[inline]
     pub fn classify_pair(&self, s1: &[u8], s2: &[u8], acc: &mut MicrobialAccum) {
         if let Some(vidx) = self.vector_index {
+            if !self.kmers.is_empty() && self.k == 25 {
+                let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+                let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+                let mut buf = [(0u64, 0u64); 128];
+                let mut n = 0usize;
+                self.collect_fused_vector_k21_and_k25_into(
+                    vidx,
+                    s1,
+                    &mut vec_hits,
+                    &mut buf,
+                    &mut n,
+                    &mut hits,
+                );
+                if !s2.is_empty() {
+                    self.collect_fused_vector_k21_and_k25_into(
+                        vidx,
+                        s2,
+                        &mut vec_hits,
+                        &mut buf,
+                        &mut n,
+                        &mut hits,
+                    );
+                }
+                Self::tally_vector_hits(&mut vec_hits, acc);
+                if n > 0 {
+                    self.probe_sampled_buf(&buf[..n], &mut hits);
+                }
+                let min_hits = if s1.len() + s2.len() >= 140 { 3 } else { 2 };
+                self.classify_hits(&hits, min_hits, acc);
+                return;
+            }
             let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
             Self::collect_vector_k21_hits(vidx, s1, &mut vec_hits);
             if !s2.is_empty() {
@@ -855,7 +1068,7 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
         let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
         if self.k == 25 {
-            let mut buf = [0u64; 128];
+            let mut buf = [(0u64, 0u64); 128];
             let mut n = 0usize;
             self.collect_sampled_k25_into(s1, &mut buf, &mut n, &mut hits);
             self.collect_sampled_k25_into(s2, &mut buf, &mut n, &mut hits);
@@ -875,6 +1088,26 @@ impl<'a> MicrobialScreenIndex<'a> {
     #[inline]
     pub fn classify_single(&self, s: &[u8], acc: &mut MicrobialAccum) {
         if let Some(vidx) = self.vector_index {
+            if !self.kmers.is_empty() && self.k == 25 {
+                let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+                let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+                let mut buf = [(0u64, 0u64); 128];
+                let mut n = 0usize;
+                self.collect_fused_vector_k21_and_k25_into(
+                    vidx,
+                    s,
+                    &mut vec_hits,
+                    &mut buf,
+                    &mut n,
+                    &mut hits,
+                );
+                Self::tally_vector_hits(&mut vec_hits, acc);
+                if n > 0 {
+                    self.probe_sampled_buf(&buf[..n], &mut hits);
+                }
+                self.classify_hits(&hits, 2, acc);
+                return;
+            }
             let mut vec_hits: SmallVec<[(u16, u64); 16]> = SmallVec::new();
             Self::collect_vector_k21_hits(vidx, s, &mut vec_hits);
             Self::tally_vector_hits(&mut vec_hits, acc);
@@ -884,7 +1117,7 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
         let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
         if self.k == 25 {
-            let mut buf = [0u64; 128];
+            let mut buf = [(0u64, 0u64); 128];
             let mut n = 0usize;
             self.collect_sampled_k25_into(s, &mut buf, &mut n, &mut hits);
             if n > 0 {
@@ -914,7 +1147,7 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
         let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
         if self.k == 25 {
-            let mut buf = [0u64; 128];
+            let mut buf = [(0u64, 0u64); 128];
             let mut n = 0usize;
             self.collect_sampled_k25_into(s1, &mut buf, &mut n, &mut hits);
             self.collect_sampled_k25_into(s2, &mut buf, &mut n, &mut hits);
@@ -948,7 +1181,7 @@ impl<'a> MicrobialScreenIndex<'a> {
         }
         let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
         if self.k == 25 {
-            let mut buf = [0u64; 128];
+            let mut buf = [(0u64, 0u64); 128];
             let mut n = 0usize;
             self.collect_sampled_k25_into(s, &mut buf, &mut n, &mut hits);
             if n > 0 {
@@ -969,6 +1202,176 @@ impl<'a> MicrobialScreenIndex<'a> {
             true
         } else {
             false
+        }
+    }
+
+    /// Probe a pre-extracted sampled 25-mer buffer (`(canon, mix64(canon), packed_pos)`) against
+    /// the `.lann` cross-species panel. Used when both `--filter-xspecies` and `--xeno-filter`
+    /// share the same `k = 25` and `stride_shift` so the read is scanned only once.
+    #[inline]
+    pub(crate) fn filter_mapped_cross_species_from_buf(
+        &self,
+        buf: &[(u64, u64, u32)],
+        acc: &mut MicrobialAccum,
+    ) -> bool {
+        if self.kmers.is_empty() || buf.is_empty() {
+            return false;
+        }
+        let mut hits: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+        let shift = self.stride_shift;
+        let word_mask = self.bloom_word_mask;
+        let bloom = &self.bloom;
+        for &(canon, h, _) in buf {
+            let x = h >> shift;
+            let mask = bloom_probe_mask(x);
+            if (bloom[(x & word_mask) as usize] & mask) == mask {
+                if let Some(hit) = self.lookup_exact(canon) {
+                    if !hits.iter().any(|&(idx, _)| idx == hit.0) {
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+        let xsp_hits = hits
+            .iter()
+            .filter(|&&(_, tc)| {
+                taxon_code_category(tc, &self.taxa_categories)
+                    == Some(MicrobialCategory::CrossSpecies)
+            })
+            .count();
+        if xsp_hits >= 2 {
+            self.classify_hits(&hits, 2, acc);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Extract hash-subsampled canonical 25-mers together with their cached `mix64(canon)` hash and
+/// packed `(mate_tag << 31) | pos` coordinate (where `pos` is the 0-based index of the last base
+/// of the 25-mer) in strictly ascending `pos` order.
+#[inline]
+pub(crate) fn collect_sampled_k25_with_pos(
+    seq: &[u8],
+    stride_mask: u64,
+    mate_tag: u32,
+    out: &mut Vec<(u64, u64, u32)>,
+) {
+    let len = seq.len();
+    if len < 25 {
+        return;
+    }
+    const K_MASK: u64 = (1u64 << 50) - 1;
+    let tag_hi = mate_tag << 31;
+    let mut fwd = 0u64;
+    let mut rc = 0u64;
+    let mut valid = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if valid == 0 && i + 24 <= len {
+            let mut f = 0u64;
+            let mut r = 0u64;
+            let mut bad = 0u8;
+            let mut j = i;
+            let end = i + 24;
+            while j < end {
+                let c0 = BASE_2BIT_LUT[seq[j] as usize];
+                let c1 = BASE_2BIT_LUT[seq[j + 1] as usize];
+                let c2 = BASE_2BIT_LUT[seq[j + 2] as usize];
+                let c3 = BASE_2BIT_LUT[seq[j + 3] as usize];
+                bad |= c0 | c1 | c2 | c3;
+                let u0 = (c0 & 3) as u64;
+                let u1 = (c1 & 3) as u64;
+                let u2 = (c2 & 3) as u64;
+                let u3 = (c3 & 3) as u64;
+                f = (f << 8) | (u0 << 6) | (u1 << 4) | (u2 << 2) | u3;
+                r = (r >> 8)
+                    | ((u0 ^ 3) << 42)
+                    | ((u1 ^ 3) << 44)
+                    | ((u2 ^ 3) << 46)
+                    | ((u3 ^ 3) << 48);
+                j += 4;
+            }
+            if bad < 4 {
+                fwd = f;
+                rc = r;
+                valid = 24;
+                i = end;
+            }
+        }
+        while valid < 24 && i < len {
+            let code = BASE_2BIT_LUT[seq[i] as usize];
+            i += 1;
+            if code >= 4 {
+                fwd = 0;
+                rc = 0;
+                valid = 0;
+            } else {
+                let c = code as u64;
+                fwd = ((fwd << 2) | c) & K_MASK;
+                rc = (rc >> 2) | ((c ^ 3) << 48);
+                valid += 1;
+            }
+        }
+        if valid < 24 {
+            break;
+        }
+        while i + 8 <= len {
+            let c0 = BASE_2BIT_LUT[seq[i] as usize];
+            let c1 = BASE_2BIT_LUT[seq[i + 1] as usize];
+            let c2 = BASE_2BIT_LUT[seq[i + 2] as usize];
+            let c3 = BASE_2BIT_LUT[seq[i + 3] as usize];
+            let c4 = BASE_2BIT_LUT[seq[i + 4] as usize];
+            let c5 = BASE_2BIT_LUT[seq[i + 5] as usize];
+            let c6 = BASE_2BIT_LUT[seq[i + 6] as usize];
+            let c7 = BASE_2BIT_LUT[seq[i + 7] as usize];
+            if (c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) >= 4 {
+                break;
+            }
+            let base_pos = i;
+            i += 8;
+            let cs = [c0, c1, c2, c3, c4, c5, c6, c7];
+            let mut ks = [0u64; 8];
+            let mut hs = [0u64; 8];
+            for (lane, &c) in cs.iter().enumerate() {
+                let u = c as u64;
+                fwd = ((fwd << 2) | u) & K_MASK;
+                rc = (rc >> 2) | ((u ^ 3) << 48);
+                let canon = fwd.min(rc);
+                ks[lane] = canon;
+                hs[lane] = mix64(canon);
+            }
+            let mut tmp = [(0u64, 0u64, 0u32); 8];
+            let mut m = 0usize;
+            for lane in 0..8 {
+                let h = hs[lane];
+                tmp[m] = (ks[lane], h, tag_hi | ((base_pos + lane) as u32 & 0x7FFF_FFFF));
+                m += ((h & stride_mask) == 0) as usize;
+            }
+            if m > 0 {
+                out.extend_from_slice(&tmp[..m]);
+            }
+        }
+        while i < len {
+            let pos = i;
+            let code = BASE_2BIT_LUT[seq[i] as usize];
+            i += 1;
+            if code >= 4 {
+                fwd = 0;
+                rc = 0;
+                valid = 0;
+                break;
+            }
+            let c = code as u64;
+            fwd = ((fwd << 2) | c) & K_MASK;
+            rc = (rc >> 2) | ((c ^ 3) << 48);
+            let canon = fwd.min(rc);
+            let h = mix64(canon);
+            if (h & stride_mask) == 0 {
+                out.push((canon, h, tag_hi | ((pos as u32) & 0x7FFF_FFFF)));
+            }
         }
     }
 }
@@ -1403,4 +1806,159 @@ pub fn write_microbial_tsv(path: &Path, report: &MicrobialQcReport) -> Result<()
     }
     w.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_screen<'a>(
+        kmers: &'a [u64],
+        taxa_categories: Vec<MicrobialCategory>,
+        stride_shift: u32,
+    ) -> MicrobialScreenIndex<'a> {
+        let k = 25usize;
+        let stride_mask = (1u64 << stride_shift) - 1;
+        let kmer_shift_to_bucket = ((2 * k) as u32).saturating_sub(16);
+        let bloom_words = 1024usize;
+        let bloom_word_mask = (bloom_words as u64) - 1;
+        let mut bloom = vec![0u64; bloom_words];
+        let mut bucket_counts = vec![0u32; 65_536];
+        for &entry in kmers {
+            let kmer = unpack_microbial_kmer(entry);
+            let x = mix64(kmer) >> stride_shift;
+            bloom[(x & bloom_word_mask) as usize] |= bloom_probe_mask(x);
+            let bucket = ((kmer >> kmer_shift_to_bucket) & 0xFFFF) as usize;
+            bucket_counts[bucket] += 1;
+        }
+        let mut bucket_offsets = Vec::with_capacity(65_537);
+        let mut acc = 0u32;
+        bucket_offsets.push(0);
+        for c in bucket_counts {
+            acc += c;
+            bucket_offsets.push(acc);
+        }
+        MicrobialScreenIndex {
+            k,
+            stride_shift,
+            stride_mask,
+            kmer_shift_to_bucket,
+            kmers,
+            taxa_categories,
+            bloom,
+            bloom_word_mask,
+            bucket_offsets,
+            vector_index: Some(builtin_vector_index()),
+        }
+    }
+
+    fn revcomp(seq: &[u8]) -> Vec<u8> {
+        seq.iter()
+            .rev()
+            .map(|&b| match b {
+                b'A' | b'a' => b'T',
+                b'C' | b'c' => b'G',
+                b'G' | b'g' => b'C',
+                b'T' | b't' => b'A',
+                _ => b'N',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fused_vector_k21_and_k25_matches_separate_scans() {
+        let cas0 = BUILTIN_VECTOR_CASSETTES[0].2;
+        let cas1 = BUILTIN_VECTOR_CASSETTES[1].2;
+        let micro_seq = b"ACGTACGTCTAGCTGACTGATCGTACGTAGCTAGCTAGCTGATCGATCGATCGATCGTACGATCGTAGCTAACGTAGCTGATCGTAGCTAGCTGACTGATCGTAGCTAGC";
+
+        // Index sampled 25-mers from `micro_seq` at stride_shift = 0 (all) and 3 (1/8)
+        for stride_shift in [0u32, 3u32] {
+            let stride_mask = (1u64 << stride_shift) - 1;
+            let mut entries: Vec<u64> = Vec::new();
+            for_each_sampled_canonical_kmer(micro_seq, 25, stride_mask, |canon| {
+                entries.push(pack_microbial_entry(canon, 0));
+            });
+            entries.sort_unstable();
+            entries.dedup();
+            let screen = build_test_screen(&entries, vec![MicrobialCategory::CrossSpecies], stride_shift);
+            let vidx = screen.vector_index.unwrap();
+
+            let mut hybrid_with_n = Vec::new();
+            hybrid_with_n.push(b'N');
+            hybrid_with_n.extend_from_slice(&cas0[0..22]);
+            hybrid_with_n.push(b'N');
+            hybrid_with_n.extend_from_slice(&cas0[20..65]);
+            hybrid_with_n.push(b'N');
+            hybrid_with_n.extend_from_slice(&micro_seq[0..70]);
+            hybrid_with_n.push(b'N');
+            hybrid_with_n.extend_from_slice(&revcomp(&cas1[10..60]));
+            hybrid_with_n.extend_from_slice(&revcomp(&micro_seq[15..95]));
+
+            let cases: Vec<Vec<u8>> = vec![
+                cas0[0..21].to_vec(),
+                cas0[0..22].to_vec(),
+                cas0[0..24].to_vec(),
+                cas0[0..25].to_vec(),
+                cas0[0..26].to_vec(),
+                revcomp(&cas0[5..29]),
+                cas0[0..150].to_vec(),
+                revcomp(&cas0[0..150]),
+                micro_seq.to_vec(),
+                revcomp(micro_seq),
+                hybrid_with_n,
+                // Long > 200 bp sequence to force buffer flush when stride_shift == 0
+                [cas0[..120].to_vec(), micro_seq.to_vec(), revcomp(micro_seq)].concat(),
+            ];
+
+            for seq in &cases {
+                let mut ref_vec: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+                MicrobialScreenIndex::collect_vector_k21_hits(vidx, seq, &mut ref_vec);
+                let mut ref_mic: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+                let mut ref_buf = [(0u64, 0u64); 128];
+                let mut ref_n = 0usize;
+                screen.collect_sampled_k25_into(seq, &mut ref_buf, &mut ref_n, &mut ref_mic);
+                if ref_n > 0 {
+                    screen.probe_sampled_buf(&ref_buf[..ref_n], &mut ref_mic);
+                }
+
+                let mut fused_vec: SmallVec<[(u16, u64); 16]> = SmallVec::new();
+                let mut fused_mic: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+                let mut fused_buf = [(0u64, 0u64); 128];
+                let mut fused_n = 0usize;
+                screen.collect_fused_vector_k21_and_k25_into(
+                    vidx,
+                    seq,
+                    &mut fused_vec,
+                    &mut fused_buf,
+                    &mut fused_n,
+                    &mut fused_mic,
+                );
+                if fused_n > 0 {
+                    screen.probe_sampled_buf(&fused_buf[..fused_n], &mut fused_mic);
+                }
+
+                assert_eq!(
+                    fused_vec, ref_vec,
+                    "vector k=21 mismatch (stride_shift={stride_shift}, len={})",
+                    seq.len()
+                );
+                assert_eq!(
+                    fused_mic, ref_mic,
+                    "microbial k=25 mismatch (stride_shift={stride_shift}, len={})",
+                    seq.len()
+                );
+
+                // Also verify fused cross-species buffer path vs direct pair/single
+                let mut pos_buf = Vec::new();
+                collect_sampled_k25_with_pos(seq, stride_mask, 0, &mut pos_buf);
+                let mut acc_buf = MicrobialAccum::new(1);
+                let mut acc_ref = MicrobialAccum::new(1);
+                let hit_buf = screen.filter_mapped_cross_species_from_buf(&pos_buf, &mut acc_buf);
+                let hit_ref = screen.filter_mapped_cross_species_single(seq, &mut acc_ref);
+                assert_eq!(hit_buf, hit_ref);
+                assert_eq!(acc_buf.taxon_reads, acc_ref.taxon_reads);
+                assert_eq!(acc_buf.taxon_unique_kmers, acc_ref.taxon_unique_kmers);
+            }
+        }
+    }
 }

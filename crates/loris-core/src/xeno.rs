@@ -473,12 +473,12 @@ impl XenoFilterIndex {
     }
 
     #[inline]
-    fn contains_with_hash(&self, canon: u64, h: u64) -> bool {
-        let x = h >> self.header.stride_shift;
-        let mask = bloom_probe_mask(x);
-        if (self.bloom[(x as usize) & self.bloom_mask] & mask) != mask {
-            return false;
-        }
+    pub fn is_empty(&self) -> bool {
+        self.suffixes.is_empty()
+    }
+
+    #[inline]
+    fn contains_exact(&self, canon: u64) -> bool {
         let pre = (canon >> 32) as usize;
         let lo = self.prefix_offsets[pre] as usize;
         let hi = self.prefix_offsets[pre + 1] as usize;
@@ -487,6 +487,68 @@ impl XenoFilterIndex {
         }
         let suf = canon as u32;
         self.suffixes[lo..hi].binary_search(&suf).is_ok()
+    }
+
+    #[inline]
+    fn probe_buf_non_overlapping(
+        &self,
+        buf: &[(u64, u64, u32)],
+        mate_tag: u8,
+        first_hit: &mut Option<(u8, usize)>,
+    ) -> bool {
+        let shift = self.header.stride_shift;
+        let bloom_mask = self.bloom_mask;
+        let bloom = &self.bloom;
+        for &(canon, h, pos_u32) in buf {
+            let x = h >> shift;
+            let mask = bloom_probe_mask(x);
+            if (bloom[(x as usize) & bloom_mask] & mask) == mask && self.contains_exact(canon) {
+                let pos = pos_u32 as usize;
+                match *first_hit {
+                    None => *first_hit = Some((mate_tag, pos)),
+                    Some((prev_mate, prev_pos)) => {
+                        if prev_mate != mate_tag || pos.saturating_sub(prev_pos) >= XENO_K {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Probe a pre-extracted, hash-subsampled canonical 25-mer buffer whose entries are
+    /// `(canon, mix64(canon), (mate_tag << 31) | pos)` in strictly ascending `(mate_tag, pos)`
+    /// order, returning `true` iff `>= 2` non-overlapping exact `.xeno` 25-mers match.
+    ///
+    /// Used when both `--filter-xspecies` (`.lann`) and `--xeno-filter` (`.xeno`) share the
+    /// same `k = 25` and `stride_shift` so the read is scanned only once.
+    #[inline]
+    pub(crate) fn matches_sampled_k25_buf(&self, buf: &[(u64, u64, u32)]) -> bool {
+        if self.suffixes.is_empty() || buf.len() < 2 {
+            return false;
+        }
+        let shift = self.header.stride_shift;
+        let bloom_mask = self.bloom_mask;
+        let bloom = &self.bloom;
+        let mut first_hit: Option<(u8, usize)> = None;
+        for &(canon, h, packed) in buf {
+            let x = h >> shift;
+            let mask = bloom_probe_mask(x);
+            if (bloom[(x as usize) & bloom_mask] & mask) == mask && self.contains_exact(canon) {
+                let mate_tag = (packed >> 31) as u8;
+                let pos = (packed & 0x7FFF_FFFF) as usize;
+                match first_hit {
+                    None => first_hit = Some((mate_tag, pos)),
+                    Some((prev_mate, prev_pos)) => {
+                        if prev_mate != mate_tag || pos.saturating_sub(prev_pos) >= XENO_K {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Scan `seq` for exact `.xeno` 25-mer hits. Requires `>= 2` hits that are either on separate
@@ -499,42 +561,131 @@ impl XenoFilterIndex {
         mate_tag: u8,
         first_hit: &mut Option<(u8, usize)>,
     ) -> bool {
-        if seq.len() < XENO_K || self.suffixes.is_empty() {
+        let len = seq.len();
+        if len < XENO_K || self.suffixes.is_empty() {
             return false;
         }
         const K_MASK: u64 = (1u64 << 50) - 1;
         let stride_mask = self.stride_mask;
+        let mut buf = [(0u64, 0u64, 0u32); 64];
+        let mut n = 0usize;
         let mut fwd = 0u64;
         let mut rc = 0u64;
         let mut valid = 0usize;
-        for (pos, &b) in seq.iter().enumerate() {
-            let code = BASE_2BIT_LUT[b as usize];
-            if code >= 4 {
-                fwd = 0;
-                rc = 0;
-                valid = 0;
-                continue;
-            }
-            let c = code as u64;
-            fwd = ((fwd << 2) | c) & K_MASK;
-            rc = (rc >> 2) | ((c ^ 3) << 48);
-            valid += 1;
-            if valid >= XENO_K {
-                let canon = fwd.min(rc);
-                let h = mix64(canon);
-                if (h & stride_mask) == 0 && self.contains_with_hash(canon, h) {
-                    match *first_hit {
-                        None => *first_hit = Some((mate_tag, pos)),
-                        Some((prev_mate, prev_pos)) => {
-                            if prev_mate != mate_tag || pos.saturating_sub(prev_pos) >= XENO_K {
-                                return true;
-                            }
-                        }
-                    }
+        let mut i = 0usize;
+
+        while i < len {
+            if valid == 0 && i + 24 <= len {
+                let mut f = 0u64;
+                let mut r = 0u64;
+                let mut bad = 0u8;
+                let mut j = i;
+                let end = i + 24;
+                while j < end {
+                    let c0 = BASE_2BIT_LUT[seq[j] as usize];
+                    let c1 = BASE_2BIT_LUT[seq[j + 1] as usize];
+                    let c2 = BASE_2BIT_LUT[seq[j + 2] as usize];
+                    let c3 = BASE_2BIT_LUT[seq[j + 3] as usize];
+                    bad |= c0 | c1 | c2 | c3;
+                    let u0 = (c0 & 3) as u64;
+                    let u1 = (c1 & 3) as u64;
+                    let u2 = (c2 & 3) as u64;
+                    let u3 = (c3 & 3) as u64;
+                    f = (f << 8) | (u0 << 6) | (u1 << 4) | (u2 << 2) | u3;
+                    r = (r >> 8)
+                        | ((u0 ^ 3) << 42)
+                        | ((u1 ^ 3) << 44)
+                        | ((u2 ^ 3) << 46)
+                        | ((u3 ^ 3) << 48);
+                    j += 4;
+                }
+                if bad < 4 {
+                    fwd = f;
+                    rc = r;
+                    valid = 24;
+                    i = end;
                 }
             }
+            while valid < 24 && i < len {
+                let code = BASE_2BIT_LUT[seq[i] as usize];
+                i += 1;
+                if code >= 4 {
+                    fwd = 0;
+                    rc = 0;
+                    valid = 0;
+                } else {
+                    let c = code as u64;
+                    fwd = ((fwd << 2) | c) & K_MASK;
+                    rc = (rc >> 2) | ((c ^ 3) << 48);
+                    valid += 1;
+                }
+            }
+            if valid < 24 {
+                break;
+            }
+            while i + 8 <= len {
+                let c0 = BASE_2BIT_LUT[seq[i] as usize];
+                let c1 = BASE_2BIT_LUT[seq[i + 1] as usize];
+                let c2 = BASE_2BIT_LUT[seq[i + 2] as usize];
+                let c3 = BASE_2BIT_LUT[seq[i + 3] as usize];
+                let c4 = BASE_2BIT_LUT[seq[i + 4] as usize];
+                let c5 = BASE_2BIT_LUT[seq[i + 5] as usize];
+                let c6 = BASE_2BIT_LUT[seq[i + 6] as usize];
+                let c7 = BASE_2BIT_LUT[seq[i + 7] as usize];
+                if (c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) >= 4 {
+                    break;
+                }
+                let base_pos = i;
+                i += 8;
+                let cs = [c0, c1, c2, c3, c4, c5, c6, c7];
+                let mut ks = [0u64; 8];
+                let mut hs = [0u64; 8];
+                for (lane, &c) in cs.iter().enumerate() {
+                    let u = c as u64;
+                    fwd = ((fwd << 2) | u) & K_MASK;
+                    rc = (rc >> 2) | ((u ^ 3) << 48);
+                    let canon = fwd.min(rc);
+                    ks[lane] = canon;
+                    hs[lane] = mix64(canon);
+                }
+                if n >= 56 {
+                    if self.probe_buf_non_overlapping(&buf[..n], mate_tag, first_hit) {
+                        return true;
+                    }
+                    n = 0;
+                }
+                for lane in 0..8 {
+                    let h = hs[lane];
+                    buf[n & 63] = (ks[lane], h, (base_pos + lane) as u32);
+                    n += ((h & stride_mask) == 0) as usize;
+                }
+            }
+            while i < len {
+                let pos = i;
+                let code = BASE_2BIT_LUT[seq[i] as usize];
+                i += 1;
+                if code >= 4 {
+                    fwd = 0;
+                    rc = 0;
+                    valid = 0;
+                    break;
+                }
+                let c = code as u64;
+                fwd = ((fwd << 2) | c) & K_MASK;
+                rc = (rc >> 2) | ((c ^ 3) << 48);
+                let canon = fwd.min(rc);
+                let h = mix64(canon);
+                if n >= 63 {
+                    if self.probe_buf_non_overlapping(&buf[..n], mate_tag, first_hit) {
+                        return true;
+                    }
+                    n = 0;
+                }
+                buf[n & 63] = (canon, h, pos as u32);
+                n += ((h & stride_mask) == 0) as usize;
+            }
         }
-        false
+        n > 0 && self.probe_buf_non_overlapping(&buf[..n], mate_tag, first_hit)
     }
 
     /// Returns `true` iff the paired-end fragment `(s1, s2)` contains `>= 2` non-overlapping exact
@@ -554,5 +705,142 @@ impl XenoFilterIndex {
     pub fn matches_single(&self, s: &[u8]) -> bool {
         let mut first_hit = None;
         self.scan_non_overlapping_hits(s, 0, &mut first_hit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::microbial::collect_sampled_k25_with_pos;
+
+    fn build_mem_xeno(seqs: &[&[u8]], stride_shift: u8) -> XenoFilterIndex {
+        let stride_mask = (1u64 << stride_shift) - 1;
+        let mut cands: Vec<u64> = Vec::new();
+        for &s in seqs {
+            for_each_sampled_canonical_kmer(s, XENO_K, stride_mask, |canon| {
+                cands.push(canon);
+            });
+        }
+        cands.sort_unstable();
+        cands.dedup();
+        let mut prefix_offsets = vec![0u32; PREFIX_TABLE_LEN];
+        let mut suffixes = Vec::with_capacity(cands.len());
+        for &kmer in &cands {
+            let pre = (kmer >> 32) as usize;
+            prefix_offsets[pre + 1] += 1;
+            suffixes.push(kmer as u32);
+        }
+        for i in 1..PREFIX_TABLE_LEN {
+            prefix_offsets[i] += prefix_offsets[i - 1];
+        }
+        let bloom_words = 1024usize;
+        let bloom_mask = bloom_words - 1;
+        let mut bloom = vec![0u64; bloom_words];
+        for &kmer in &cands {
+            let x = mix64(kmer) >> stride_shift;
+            bloom[(x as usize) & bloom_mask] |= bloom_probe_mask(x);
+        }
+        XenoFilterIndex {
+            header: XenoHeader {
+                label: "test".to_owned(),
+                stride_shift,
+                num_kmers: suffixes.len() as u64,
+                human_subtracted: 0,
+                crc32: 0,
+            },
+            stride_mask,
+            bloom,
+            bloom_mask,
+            prefix_offsets,
+            suffixes,
+        }
+    }
+
+    fn scalar_matches_pair(xf: &XenoFilterIndex, s1: &[u8], s2: &[u8]) -> bool {
+        const K_MASK: u64 = (1u64 << 50) - 1;
+        let mut first_hit: Option<(u8, usize)> = None;
+        for (mate_tag, seq) in [(0u8, s1), (1u8, s2)] {
+            let mut fwd = 0u64;
+            let mut rc = 0u64;
+            let mut valid = 0usize;
+            for (pos, &b) in seq.iter().enumerate() {
+                let code = BASE_2BIT_LUT[b as usize];
+                if code >= 4 {
+                    fwd = 0;
+                    rc = 0;
+                    valid = 0;
+                    continue;
+                }
+                let c = code as u64;
+                fwd = ((fwd << 2) | c) & K_MASK;
+                rc = (rc >> 2) | ((c ^ 3) << 48);
+                valid += 1;
+                if valid >= XENO_K {
+                    let canon = fwd.min(rc);
+                    let h = mix64(canon);
+                    if (h & xf.stride_mask) == 0 && xf.contains_exact(canon) {
+                        match first_hit {
+                            None => first_hit = Some((mate_tag, pos)),
+                            Some((pm, pp)) => {
+                                if pm != mate_tag || pos.saturating_sub(pp) >= XENO_K {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn unrolled_and_fused_buf_match_scalar_reference() {
+        let m1 = b"GCTAGCTGATCGATCGATCGATCGT"; // 25 bp
+        let m2 = b"TTAGCCTAGGCTAGCTAGGCTAGCA"; // 25 bp
+        let filler = b"AAACCCGGGTTTAAACCCGGGTTTAAACCCGGGTTT";
+
+        for stride_shift in [0u8, 2u8] {
+            let xf = build_mem_xeno(&[m1, m2], stride_shift);
+            let stride_mask = (1u64 << stride_shift) - 1;
+
+            // Overlapping on same mate (only 1 non-overlapping hit -> false)
+            let overlap_only = [b"AAAA".as_slice(), m1.as_slice(), b"TTTT".as_slice()].concat();
+            // Two non-overlapping hits separated by >= 25 bp on same mate (true when stride_shift == 0)
+            let two_non_ov = [m1.as_slice(), filler.as_slice(), m2.as_slice()].concat();
+            // With N and lowercase bases
+            let with_n = [
+                b"NNN".as_slice(),
+                &m1.to_ascii_lowercase()[..],
+                b"N",
+                m2.as_slice(),
+                b"acgt",
+            ]
+            .concat();
+            // Long > 200 bp sequence to exercise buffer flushes when stride_shift == 0
+            let long_clean = [filler.as_slice(), filler, filler, m1, filler, m2, filler].concat();
+
+            let pairs: Vec<(&[u8], &[u8])> = vec![
+                (&overlap_only, b"CCCCCCCCCCCCCCCCCCCCCCCCCCCC"),
+                (&overlap_only, &overlap_only), // separate mates -> true when sampled
+                (&two_non_ov, b"GGGGGGGGGGGGGGGGGGGGGGGGGGGG"),
+                (&with_n, b"NNNNNNNNNNNNNNNNNNNNNNNNNNNN"),
+                (&long_clean, &with_n),
+                (b"ACGT", m1),
+            ];
+
+            for (s1, s2) in pairs {
+                let expected = scalar_matches_pair(&xf, s1, s2);
+                assert_eq!(xf.matches_pair(s1, s2), expected);
+
+                let mut buf = Vec::new();
+                collect_sampled_k25_with_pos(s1, stride_mask, 0, &mut buf);
+                collect_sampled_k25_with_pos(s2, stride_mask, 1, &mut buf);
+                assert_eq!(xf.matches_sampled_k25_buf(&buf), expected);
+
+                let expected_s1 = scalar_matches_pair(&xf, s1, &[]);
+                assert_eq!(xf.matches_single(s1), expected_s1);
+            }
+        }
     }
 }
