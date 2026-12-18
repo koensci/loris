@@ -25,7 +25,7 @@ description: >-
 
 ## Scope & Tool Selection
 
-- **Use `loris` for:** Expressed SNVs/indels/long-ITDs (`FLT3-ITD`) & `±20 bp` splice-flank calling, zero-BAM gene fusions (`EML4–ALK`), WASP-verified Beta-Binomial ASE, single-pass cis-phased splice-altering variants (ASTS), 7-state arm-level CNV + `cnLOH` + focal oncogene amplicons, zero-setup DepMap/CCLE cell-line auth + 2-line mixture + VerifyBamID contamination + genetic sex + *Mycoplasma*/viral/PDX/17-cassette vector QC, cross-assay `cohort-qc`, and paired Case-vs-Control `compare`.
+- **Use `loris` for:** Expressed SNVs/indels/long-ITDs (`FLT3-ITD`) & `±20 bp` splice-flank calling, zero-BAM gene fusions (`EML4–ALK`), WASP-verified Beta-Binomial ASE, single-pass cis-phased splice-altering variants (ASTS), 7-state arm-level CNV + `cnLOH` + focal oncogene amplicons, zero-setup DepMap/CCLE cell-line auth + 2-line mixture + reference-free contamination estimation + genetic sex + *Mycoplasma*/viral/PDX/17-cassette vector QC, cross-assay `cohort-qc`, and paired Case-vs-Control `compare`.
 - **Use `langur` for:** Standalone bulk RNA-seq alternative splicing (`PSI`), 3'-UTR APA, circular RNA (`--circ`), cohort-wide novel junction/PAS discovery (`langur discover`), covariate-aware differential splicing/APA/DGE (`langur delta`), splicing NMD annotation (`langur annotate`), and interactive Marimo reports (`langur report`).
 - **Joint single-pass (`loris` → `langur delta`):** Pass `--emit-langur-quant <PREFIX>` to `loris profile` to emit byte-identical Langur `.psi.gz`, `.apa.gz`, `.gene.tpm.gz`, `.isoform.tpm.gz`, `.jnc.gz`, and `.map.gz` from the same alignment pass (matching standalone `langur quant` defaults: 3'-UTR APA and 5'-hexamer + GC bias correction ON by default; pass `--apa-bed`/`--pas` for curated PAS sites, or `--no-apa` / `--no-biascorrect` to disable), then feed those outputs directly into `langur delta`. Both tools share `.lidx v2` binary indexes and emit compatible `.qc.tsv` + `.fp_sites.tsv.gz`.
 - **Out of scope:** Unexpressed genes, deep intronic/intergenic mutations outside `±20 bp` splice flanks, purely intronic/intergenic fusions, single-cell RNA-seq, and long-read (HiFi/ONT) calling.
@@ -108,7 +108,7 @@ loris build-xeno -t 16 \
 ### Zero-Setup Default (Built-In Forensic QC Enabled Automatically)
 
 When `-d`/`--db` is omitted and `--no-qc` is not set, `loris profile` automatically runs lazy-loaded built-in QC (`genomics-qc`):
-- **GRCh38 DepMap/CCLE cell-line authentication** (`180` SNPs × `1,057` cell lines, 2-line mixture deconvolution, VerifyBamID `Contam_Alpha`, SAMv1 BGZF `.fp_sites.tsv.gz`, `.fingerprint.tsv`; cleanly 0 active sites on non-human genomes).
+- **GRCh38 DepMap/CCLE cell-line authentication** (`180` SNPs × `1,057` cell lines, 2-line mixture deconvolution, reference-free contamination `Contam_Alpha`, SAMv1 BGZF `.fp_sites.tsv.gz`, `.fingerprint.tsv`; cleanly 0 active sites on non-human genomes).
 - **Unmapped-read contamination screen:** `8` lab *Mycoplasma* species + `6` oncogenic/lab viruses (`EBV`, `HPV16`, `HPV18`, `HBV`, `Sendai`; `SV40` separated into `#Immortalization_Vector_Hits`) + `17` PerturbAtlas engineering/selection vector cassettes → `.microbial.tsv` and populated `.qc.tsv`.
 - Pass `--no-qc` (without `-d`) to disable built-in DepMap + microbial/vector QC completely.
 
@@ -240,7 +240,7 @@ Verifies same-donor identity (`Same_Donor_Confirmed`, `Same_Donor_Subline`, `Sam
 | `<prefix>.cis_splice.tsv.gz` | BGZF phased cis-ASTS (`DeltaPsi_Cis`, exact 2×2 Fisher p-value, BH FDR). |
 | `<prefix>.cnv.{arms,segments,amplicons}.tsv` | 7-state CNV/cnLOH segments (`HomDel`, `HemDel`, `Neutral`, `cnLOH`, `Gain_2_1`, `BalGain_2_2`, `Amp_High`), per-arm calls, and multi-gene focal amplicons. |
 | `<prefix>.gene.tpm.tsv.gz` | BGZF VBEM expression: `Gene_ID`, `Gene_Name`, `Chrom`, `Strand`, `Counts`, `TPM`. |
-| `<prefix>.fingerprint.tsv` | DepMap/CCLE top matches, Beta-Binomial LOD scores, 2-line mixture call (`BIC`), VerifyBamID `Contam_Alpha`, and sex QC. |
+| `<prefix>.fingerprint.tsv` | DepMap/CCLE top matches, Beta-Binomial LOD scores, 2-line mixture call (`BIC`), reference-free contamination `Contam_Alpha`, and sex QC. |
 | `<prefix>.microbial.tsv` | Detected *Mycoplasma*, viral, cross-species, and 17-cassette PerturbAtlas vector hits with `Reads`, `RPM`, `Unique_Kmers`, and breadth. |
 | `<out>.cohort_{qc,kinship,swaps,median_baseline}.tsv` | Unified cross-assay cohort QC (10 canonical cols + `Assay`, `FP_Sites_Loaded`), pairwise kinship (`Sample_A`, `Sample_B`, `Shared_Sites`, `Discordant_Hom`, `Concordant_Sites`, `IBS_Rate`, `Kinship_Phi`, `Relationship`), flagged swap alerts (`Flag_Reason`), and optional `Gene_ID\tMedian_TPM` baseline. |
 | `<prefix>.compare.*` | `.compare.qc.tsv`, `.compare.variants.{tsv,vcf}.gz`, `.compare.loh.arms.tsv`, `.compare.cnv.{arms,segments,amplicons}.tsv`, `.compare.ase.tsv.gz`, `.compare.deg.tsv.gz`. |

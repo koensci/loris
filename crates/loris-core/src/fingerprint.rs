@@ -1,6 +1,7 @@
 //! RNA-aware cell-line SNP fingerprinting, 2-line mixture / cross-contamination detection,
-//! VerifyBamID reference-free contamination QC, cohort pairwise kinship/sample-swap matrix,
-//! and genetic sex QC backed by [`genomics_qc::fingerprint`] and [`genomics_qc::sex`].
+//! native pure-Rust reference-free contamination MLE (analogous to the sequence-only likelihood
+//! model of VerifyBamID, with no BAM or external dependency), cohort pairwise kinship/sample-swap
+//! matrix, and genetic sex QC backed by [`genomics_qc::fingerprint`] and [`genomics_qc::sex`].
 
 use crate::ase::find_clustered_and_editing_keys;
 use crate::error::{LorisError, Result};
@@ -267,7 +268,7 @@ pub fn fingerprint_sample_with_panel<A: AlleleObsStore, P: FingerprintPanel>(
 
 /// Authenticate a sample against a `.gann`/`.lann`/`.sann` cell-line database via
 /// [`genomics_qc::fingerprint::authenticate_sample`] (`AssayProfile::RnaSeq`, Beta-Binomial LOD +
-/// 2-line BIC mixture deconvolution + truncation-conditioned VerifyBamID `Contam_Alpha` + RNA sex QC).
+/// 2-line BIC mixture deconvolution + truncation-conditioned reference-free `Contam_Alpha` MLE + RNA sex QC).
 pub fn fingerprint_sample<A: AlleleObsStore>(
     idx: &MmapIndex,
     ann: &MmapAnn,

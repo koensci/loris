@@ -39,7 +39,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [0.3.4] - 2026-12-17
 
 ### Added
-- **Zero-index, alignment-free forensic QC (`loris qc`):** Backed by `genomics-qc 0.1.3` (`scan_fastq_qc` / `write_fastq_qc_outputs`), runs DepMap/CCLE cell-line authentication, VerifyBamID contamination, sex QC, and *Mycoplasma*/viral/17-cassette PerturbAtlas vector screening directly on raw FASTQ/FASTA/stdin streams (`-1`/`-2`/`--interleaved`, optional `-d <.gann>`, `--max-reads`, `--assay`, `--min-bq`) in ~2.4 s / ~28 MB RSS on 5M PE reads while emitting cohort-compatible `.qc.tsv`, `.fp_sites.tsv.gz`, `.fingerprint.tsv`, and `.microbial.tsv`.
+- **Zero-index, alignment-free forensic QC (`loris qc`):** Backed by `genomics-qc 0.1.3` (`scan_fastq_qc` / `write_fastq_qc_outputs`), runs DepMap/CCLE cell-line authentication, reference-free contamination estimation, sex QC, and *Mycoplasma*/viral/17-cassette PerturbAtlas vector screening directly on raw FASTQ/FASTA/stdin streams (`-1`/`-2`/`--interleaved`, optional `-d <.gann>`, `--max-reads`, `--assay`, `--min-bq`) in ~2.4 s / ~28 MB RSS on 5M PE reads while emitting cohort-compatible `.qc.tsv`, `.fp_sites.tsv.gz`, `.fingerprint.tsv`, and `.microbial.tsv`.
 - **Novel splice-junction & PAS-bounded spliced-IPA supplementation in `loris index`:** Added `--sj` (repeatable/comma-separated), `--sj-min-reads`, `--sj-min-frac`, `--sj-both-novel`, `--sj-format`, `--pas`, and `--pas-min-score` (matching `langur index`) via `LorisIndexConfig` while preserving Loris's tightened variant-grade decoy defaults (`250 / 2 / 150 / 128 / 64`).
 
 ### Changed
@@ -62,7 +62,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Zero-setup built-in forensic QC by default in `loris profile` (`genomics-qc 0.1.2`):**
-  - Automatically runs GRCh38 DepMap/CCLE cell-line authentication (`180` SNPs × `1,042` cell lines, 2-line mixture deconvolution, VerifyBamID contamination, SAMv1 BGZF `.fp_sites.tsv.gz`, `.fingerprint.tsv`) and unmapped-read screening for `8` lab *Mycoplasma* species + `6` oncogenic/lab viruses + `17` PerturbAtlas vector cassettes (`.microbial.tsv`) with zero external DB required (`--no-qc` opts out; `-d`/`--db <.gann>` overrides with full gnomAD/ClinVar/REDIportal/splice-flank/PDX tracks).
+  - Automatically runs GRCh38 DepMap/CCLE cell-line authentication (`180` SNPs × `1,042` cell lines, 2-line mixture deconvolution, reference-free contamination estimation, SAMv1 BGZF `.fp_sites.tsv.gz`, `.fingerprint.tsv`) and unmapped-read screening for `8` lab *Mycoplasma* species + `6` oncogenic/lab viruses + `17` PerturbAtlas vector cassettes (`.microbial.tsv`) with zero external DB required (`--no-qc` opts out; `-d`/`--db <.gann>` overrides with full gnomAD/ClinVar/REDIportal/splice-flank/PDX tracks).
 - **Canonical `.gann v1` (`GENANN01`) DBs & `genomics_anno::build`:**
   - `loris build-db` now emits canonical `.gann v1` databases shared across `loris`, `spurfowl`, and `drongo` (retaining transparent `.lann`/`.sann` backwards-compatibility in `--db` and `inspect-db`, adding `--pon` and `--force-db`, and removing ~1,480 LOC of duplicated DB parsers).
 - **Unified suite CLI & cross-assay `cohort-qc` (`genomics_qc::cohort`):**
