@@ -278,7 +278,7 @@ pub fn fingerprint_sample<A: AlleleObsStore>(
 }
 
 /// Authenticate a sample against the lazy-loaded built-in GRCh38 DepMap/CCLE panel
-/// (`180` SNPs × `1,042` cell lines).
+/// (`180` SNPs × `1,057` cell lines).
 pub fn fingerprint_sample_builtin<A: AlleleObsStore>(
     idx: &MmapIndex,
     profile: &ProfileResult<A>,

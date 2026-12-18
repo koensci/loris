@@ -80,9 +80,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -223,9 +223,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-anno"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "147658879a42c231d0f9e1dd2d7638c06d88ab7a709926f1f6e5d2129890237b"
+checksum = "a8e4139fac15c7de80cf72b9e30a237310d38cde4eb2eca800e28774a06c11a0"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -239,9 +239,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-core"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b56726124efc0c92f263504020d401be52960db85ffbb7708538ebfdc56a1978"
+checksum = "cd6ddee69f1c56e04de3944011174363f372f49382fb8e7c6a5dedd608124593"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -256,9 +256,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-qc"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddfb0d22977b6c91f107f8eddb000ab9d75d63a1c733110915c0ef72739d0d98"
+checksum = "4d7e9a0f94ff9a81dec10cb7cfbec324603d7382d77b6c9e021cd540442caf7b"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -295,9 +295,9 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "langur-core"
-version = "1.7.5"
+version = "1.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "666ea0ddcf4dd4e06e2538bb41a4f666d5752d351fe201f3cbcab8e80a5f29b4"
+checksum = "e3e6971880859a642d1c05d7f11f6ade3b9702445b1fe4f0a497072a8a9bc377"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -336,7 +336,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "loris"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "clap",
  "flate2",
@@ -352,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "loris-core"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "bytemuck",
  "crc32fast",
