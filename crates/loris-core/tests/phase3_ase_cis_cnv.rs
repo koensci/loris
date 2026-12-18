@@ -466,6 +466,8 @@ fn phase3_joint_cnv_cnloh_hmm_and_focal_amplicon() {
         indel_obs: Default::default(),
         jnc_reach: Default::default(),
         cis_alt_jnc: Default::default(),
+        cis_ref_jnc: Default::default(),
+        wasp_counts: Default::default(),
         clip_clusters: Default::default(),
         fp_counts: Vec::new(),
         microbial: Default::default(),

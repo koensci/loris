@@ -9,8 +9,8 @@
 use crate::error::{LorisError, Result};
 pub use genomics_anno::ann::{
     write_gann, write_lann, AnnDbKind, AnnFormat, AnnSectionEntry, AnnSummary, CellLineRecord,
-    FpSnpRecord, GannBuffers, GannChromRecord, GannHeader, GannSectionTag, GnomadSnpRecord,
-    HotspotRecord, LannBuffers, LannChromRecord as AnnChromRecord, LannHeader as AnnHeader,
+    FpSnpRecord, GannBuffers, GannChromRecord, GannHeader, GannSectionTag, GnomadIndelRecord,
+    GnomadSnpRecord, HotspotRecord, LannBuffers, LannChromRecord as AnnChromRecord, LannHeader as AnnHeader,
     LannSectionTag as AnnSectionTag, MaskedRegionKind, MaskedRegionRecord, MicrobialTaxonRecord,
     PonSiteRecord, RediSiteRecord, SannChromRecord, SpliceFlankRecord, StrRef,
     ANN_VERSION as LANN_VERSION, CELLLINE_FLAG_MSI_HIGH, CELLLINE_SEX_MASK, CELLLINE_SEX_UNKNOWN,
@@ -141,6 +141,25 @@ impl MmapAnn {
     #[inline]
     pub fn gnomad_snps(&self) -> &[GnomadSnpRecord] {
         self.inner.gnomad_snps()
+    }
+
+    #[inline]
+    pub fn gnomad_indels(&self) -> &[GnomadIndelRecord] {
+        self.inner.gnomad_indels()
+    }
+
+    /// Unified gnomAD allele-frequency lookup for SNVs, indels, and MNVs (handles VCF allele
+    /// trimming and gracefully returns `None` for indels on 13-section legacy `.gann`/`.lann`/`.sann`).
+    #[inline]
+    pub fn find_gnomad_variant_af(
+        &self,
+        ann_chrom_id: u32,
+        pos: u32,
+        ref_seq: &[u8],
+        alt_seq: &[u8],
+    ) -> Option<f32> {
+        self.inner
+            .find_gnomad_variant_af(ann_chrom_id, pos, ref_seq, alt_seq)
     }
 
     #[inline]

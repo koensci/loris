@@ -885,6 +885,16 @@ fn run_non_orf_tail_outputs(
         };
 
         let run_cnv = || -> Result<(&'static str, usize, usize, usize, String)> {
+            let sex_for_cnv = infer_genetic_sex(idx, profile, ann);
+            let inferred_sex_male = match sex_for_cnv.inferred_sex {
+                "XY_Male" => Some(true),
+                "XX_Female" => Some(false),
+                _ => None,
+            };
+            let cnv_cfg = CnvConfig {
+                inferred_sex_male,
+                ..CnvConfig::default()
+            };
             let cnv_res = call_cnv_and_amplicons(
                 idx,
                 profile,
@@ -892,7 +902,7 @@ fn run_non_orf_tail_outputs(
                 ann,
                 binding,
                 cnv_baseline,
-                &CnvConfig::default(),
+                &cnv_cfg,
             );
             let cnv_seg_path = PathBuf::from(format!("{}.cnv.segments.tsv", out_prefix.display()));
             let cnv_arm_path = PathBuf::from(format!("{}.cnv.arms.tsv", out_prefix.display()));
@@ -1724,12 +1734,13 @@ fn run(cli: Cli) -> Result<()> {
             };
             let stats = build_gann_from_files(&out, &cfg)?;
             println!(
-                "Built genomics-rs .gann v1: {} ({:.2} MB) | chroms={} gnomad={} (common_baf={}) redi={} hotspots={} pon={} fp_snps={} (purged_editing={}) cell_lines={} masks={} flanks={} microbial_taxa={} microbial_kmers={} (human_subtracted={})",
+                "Built genomics-rs .gann v1: {} ({:.2} MB) | chroms={} gnomad={} (common_baf={}) gnomad_indels={} redi={} hotspots={} pon={} fp_snps={} (purged_editing={}) cell_lines={} masks={} flanks={} microbial_taxa={} microbial_kmers={} (human_subtracted={})",
                 out.display(),
                 (stats.file_size_bytes as f64) / (1024.0 * 1024.0),
                 stats.num_chroms,
                 stats.num_gnomad_snps,
                 stats.num_common_baf_snps,
+                stats.num_gnomad_indels,
                 stats.num_redi_sites,
                 stats.num_hotspots,
                 stats.num_pon_sites,
@@ -1755,11 +1766,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             let s = ann.summary();
             println!(
-                "{} ({:.2} MB) | chroms={} gnomad={} redi={} hotspots={} pon={} fp_snps={} cell_lines={} masks={} flanks={} microbial_taxa={} microbial_kmers={} (k={} stride={}){}",
+                "{} ({:.2} MB) | chroms={} gnomad={} gnomad_indels={} redi={} hotspots={} pon={} fp_snps={} cell_lines={} masks={} flanks={} microbial_taxa={} microbial_kmers={} (k={} stride={}){}",
                 ann.format().as_str(),
                 (ann.file_size_bytes() as f64) / (1024.0 * 1024.0),
                 s.num_chroms,
                 s.num_gnomad_snps,
+                s.num_gnomad_indels,
                 s.num_redi_sites,
                 s.num_hotspots,
                 s.num_pon_sites,

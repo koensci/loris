@@ -14,6 +14,7 @@ use crate::lann::format::{canonical_chrom, decode_base_2bit};
 use crate::pileup::{unpack_genomic_key, AlleleObsStore, ProfileResult, UniqueStartTracker};
 use flate2::Compression;
 use genomics_core::io::bgzf::BgzfWriter;
+use genomics_core::stats::{chi2_sf as core_chi2_sf, log_beta_binomial_pmf};
 use langur_core::index::MmapIndex;
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -66,11 +67,12 @@ impl JncReachHist {
     }
 
     /// Estimated total fragments traversing this junction that covered signed CSG offset `signed_dist`
-    /// (`< 0` upstream of `src_end`, `>= 0` downstream of `dst_start`).
+    /// (`< 0` upstream of `src_end`, `>= 0` downstream of `dst_start`), using ceiling binning so
+    /// fragments shorter than `|signed_dist|` are never falsely included in the denominator.
     #[inline]
     pub fn reach_at_dist(&self, signed_dist: i16) -> u32 {
         let abs_d = signed_dist.unsigned_abs() as u32;
-        let bin = ((abs_d / CIS_REACH_BIN_BP) as usize).min(CIS_REACH_BINS - 1);
+        let bin = (abs_d.div_ceil(CIS_REACH_BIN_BP) as usize).min(CIS_REACH_BINS - 1);
         if signed_dist < 0 {
             self.left_reach[bin]
         } else {
@@ -142,7 +144,7 @@ impl NarrowJncReach {
     #[inline]
     pub fn reach_at_dist(&self, signed_dist: i16) -> u32 {
         let abs_d = signed_dist.unsigned_abs() as u32;
-        let bin = ((abs_d / CIS_REACH_BIN_BP) as usize).min(CIS_REACH_BINS - 1);
+        let bin = (abs_d.div_ceil(CIS_REACH_BIN_BP) as usize).min(CIS_REACH_BINS - 1);
         if bin == 0 {
             self.total_frags as u32
         } else if signed_dist < 0 {
@@ -658,6 +660,8 @@ pub struct CisSpliceConfig {
     pub fdr_cut: f64,
     /// Maximum PCR amplification factor allowed per distinct fragment coordinate (soft-cap; default `3`).
     pub max_pcr_mult: u32,
+    /// Beta-Binomial overdispersion parameter `rho` moderating the 2×2 cis-ASTS LRT (default `0.025`).
+    pub overdispersion_rho: f64,
 }
 
 impl Default for CisSpliceConfig {
@@ -668,6 +672,7 @@ impl Default for CisSpliceConfig {
             min_abs_dpsi: 0.15,
             fdr_cut: 0.05,
             max_pcr_mult: 3,
+            overdispersion_rho: 0.025,
         }
     }
 }
@@ -701,6 +706,34 @@ pub struct CisSpliceCall {
 #[inline]
 pub fn fisher_exact_2x2(a: u32, b: u32, c: u32, d: u32) -> f64 {
     genomics_core::stats::fisher_exact_2x2(a, b, c, d).clamp(1e-300, 1.0)
+}
+
+/// Overdispersion-moderated Beta-Binomial LRT comparing `psi_ref = ref_j1 / n_ref` vs
+/// `psi_alt = alt_j1 / n_alt` against pooled `psi_pool`, bounded below by exact Fisher's test.
+#[inline]
+pub fn betabinom_cis_splice_pvalue(
+    ref_j1: u32,
+    ref_j2: u32,
+    alt_j1: u32,
+    alt_j2: u32,
+    rho: f64,
+) -> f64 {
+    let p_fisher = fisher_exact_2x2(ref_j1, alt_j1, ref_j2, alt_j2);
+    let n_ref = ref_j1.saturating_add(ref_j2);
+    let n_alt = alt_j1.saturating_add(alt_j2);
+    if n_ref == 0 || n_alt == 0 || rho <= 0.0 {
+        return p_fisher;
+    }
+    let p_ref = ((ref_j1 as f64) / (n_ref as f64)).clamp(1e-6, 1.0 - 1e-6);
+    let p_alt = ((alt_j1 as f64) / (n_alt as f64)).clamp(1e-6, 1.0 - 1e-6);
+    let p_pool = (((ref_j1 + alt_j1) as f64) / ((n_ref + n_alt) as f64)).clamp(1e-6, 1.0 - 1e-6);
+    let ll1 = log_beta_binomial_pmf(ref_j1, n_ref, p_ref, rho)
+        + log_beta_binomial_pmf(alt_j1, n_alt, p_alt, rho);
+    let ll0 = log_beta_binomial_pmf(ref_j1, n_ref, p_pool, rho)
+        + log_beta_binomial_pmf(alt_j1, n_alt, p_pool, rho);
+    let lrt = (2.0 * (ll1 - ll0)).max(0.0);
+    let p_bb = core_chi2_sf(lrt, 1.0).clamp(1e-300, 1.0);
+    p_bb.max(p_fisher)
 }
 
 fn format_jnc_genomic(idx: &MmapIndex, jnc: SpliceJncKey) -> String {
@@ -810,6 +843,25 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
             .push((jnc, obs));
     }
 
+    // Also group exact WASP-verified matched REF-junction observations when tracked.
+    let mut ref_by_var: CisVarMap = FxHashMap::default();
+    for (key, obs) in profile.cis_ref_jnc.iter_summaries() {
+        let var_key = key.var_key();
+        if clustered_35bp.contains(&var_key) || adar_150bp.contains(&var_key) {
+            continue;
+        }
+        let jnc = key.jnc();
+        if !by_donor.contains_key(&(jnc.gene_id, jnc.src_node))
+            && !by_acceptor.contains_key(&(jnc.gene_id, jnc.dst_node))
+        {
+            continue;
+        }
+        ref_by_var
+            .entry((var_key, key.alt_2b(), jnc.gene_id))
+            .or_default()
+            .push((jnc, obs));
+    }
+
     let chroms = idx.chroms();
     let genes = idx.genes();
     let mut calls: Vec<CisSpliceCall> = Vec::new();
@@ -851,10 +903,16 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
             if a <= b { (a, b) } else { (b, a) }
         };
 
-        // Build lookup from jnc -> CisAltSummary for this variant
+        // Build lookup from jnc -> CisAltSummary for this variant (ALT + matched REF if tracked)
         let mut alt_map: FxHashMap<SpliceJncKey, CisAltSummary> = FxHashMap::default();
         for &(j, o) in hits {
             alt_map.insert(j, o);
+        }
+        let mut ref_map: FxHashMap<SpliceJncKey, CisAltSummary> = FxHashMap::default();
+        if let Some(rhits) = ref_by_var.get(&(var_key, alt_2b, gene_id)) {
+            for &(j, o) in rhits {
+                ref_map.insert(j, o);
+            }
         }
 
         for &(jnc_hit, obs_hit) in hits {
@@ -908,8 +966,8 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
                         continue;
                     }
 
-                    // PCR-soft-capped ALT counts using UniqueStartTracker
-                    let soft_cap = |o_opt: Option<&CisAltSummary>| -> (u32, u32) {
+                    // Symmetric PCR-soft-capped counts using UniqueStartTracker
+                    let soft_cap = |o_opt: Option<&CisAltSummary>| -> (u32, u32, u32) {
                         match o_opt {
                             Some(o) => {
                                 let u = o.unique_count;
@@ -918,40 +976,65 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
                                 } else {
                                     o.raw_frags.min(u.saturating_mul(cfg.max_pcr_mult))
                                 };
-                                (capped, u)
+                                (capped, u, o.raw_frags)
                             }
-                            None => (0, 0),
+                            None => (0, 0, 0),
                         }
                     };
 
-                    let (alt_j1, u1) = soft_cap(alt_map.get(&j1));
-                    let (alt_j2, u2) = soft_cap(alt_map.get(&j2));
+                    let (alt_j1, u1, raw_alt_j1) = soft_cap(alt_map.get(&j1));
+                    let (alt_j2, u2, raw_alt_j2) = soft_cap(alt_map.get(&j2));
                     if u1 + u2 < cfg.min_unique_alt_frags {
                         continue;
                     }
 
-                    let dist1 = alt_map
-                        .get(&j1)
-                        .map(|o| o.signed_dist)
-                        .unwrap_or(obs_hit.signed_dist);
-                    let dist2 = alt_map
-                        .get(&j2)
-                        .map(|o| o.signed_dist)
-                        .unwrap_or(obs_hit.signed_dist);
+                    // Prefer directly tracked, WASP-verified matched REF observations under identical
+                    // PCR-capping rules when available; otherwise fall back to ceiling-binned
+                    // `jnc_reach` with symmetric PCR-dedup scaling (never subtracting capped ALT from
+                    // uncapped totals).
+                    let (ref_j1, ref_j2) = if ref_map.contains_key(&j1) || ref_map.contains_key(&j2)
+                    {
+                        let (r1_cap, _, _) = soft_cap(ref_map.get(&j1));
+                        let (r2_cap, _, _) = soft_cap(ref_map.get(&j2));
+                        if r1_cap + r2_cap + alt_j1 + alt_j2 < cfg.min_total_jnc_frags {
+                            continue;
+                        }
+                        (r1_cap, r2_cap)
+                    } else {
+                        let dist1 = alt_map
+                            .get(&j1)
+                            .map(|o| o.signed_dist)
+                            .unwrap_or(obs_hit.signed_dist);
+                        let dist2 = alt_map
+                            .get(&j2)
+                            .map(|o| o.signed_dist)
+                            .unwrap_or(obs_hit.signed_dist);
 
-                    let Some(r1) = jnc_reach.reach_at_dist(&j1, dist1) else {
-                        continue;
+                        let Some(r1) = jnc_reach.reach_at_dist(&j1, dist1) else {
+                            continue;
+                        };
+                        let Some(r2) = jnc_reach.reach_at_dist(&j2, dist2) else {
+                            continue;
+                        };
+                        let tot_j1 = r1.max(raw_alt_j1);
+                        let tot_j2 = r2.max(raw_alt_j2);
+                        if tot_j1 + tot_j2 < cfg.min_total_jnc_frags {
+                            continue;
+                        }
+                        let raw_ref_j1 = tot_j1.saturating_sub(raw_alt_j1);
+                        let raw_ref_j2 = tot_j2.saturating_sub(raw_alt_j2);
+                        let raw_alt_tot = raw_alt_j1.saturating_add(raw_alt_j2);
+                        let cap_alt_tot = alt_j1.saturating_add(alt_j2);
+                        if raw_alt_tot > cap_alt_tot && raw_alt_tot > 0 {
+                            let scale = (cap_alt_tot as f64) / (raw_alt_tot as f64);
+                            (
+                                ((raw_ref_j1 as f64) * scale).round() as u32,
+                                ((raw_ref_j2 as f64) * scale).round() as u32,
+                            )
+                        } else {
+                            (raw_ref_j1, raw_ref_j2)
+                        }
                     };
-                    let Some(r2) = jnc_reach.reach_at_dist(&j2, dist2) else {
-                        continue;
-                    };
-                    let tot_j1 = r1.max(alt_j1);
-                    let tot_j2 = r2.max(alt_j2);
-                    if tot_j1 + tot_j2 < cfg.min_total_jnc_frags {
-                        continue;
-                    }
-                    let ref_j1 = tot_j1.saturating_sub(alt_j1);
-                    let ref_j2 = tot_j2.saturating_sub(alt_j2);
                     if ref_j1 + ref_j2 < 5 {
                         continue;
                     }
@@ -959,7 +1042,13 @@ pub fn call_cis_splice_variants_with_jnc<A: AlleleObsStore, J: JncReachLookup>(
                     let psi_ref = (ref_j1 as f64) / ((ref_j1 + ref_j2) as f64);
                     let psi_alt = (alt_j1 as f64) / ((alt_j1 + alt_j2) as f64);
                     let delta_psi = psi_alt - psi_ref;
-                    let pval = fisher_exact_2x2(ref_j1, alt_j1, ref_j2, alt_j2);
+                    let pval = betabinom_cis_splice_pvalue(
+                        ref_j1,
+                        ref_j2,
+                        alt_j1,
+                        alt_j2,
+                        cfg.overdispersion_rho,
+                    );
 
                     calls.push(CisSpliceCall {
                         chrom: cname.to_owned(),

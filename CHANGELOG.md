@@ -4,6 +4,21 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-18
+
+### Added & Improved
+- **Single-pass CSG-WASP flip verification, Simes gene-level ASE, and matched Beta-Binomial `cis_splice`:**
+  - Wired zero-allocation single-pass CSG-WASP allele-flip verification directly into `pileup.rs` for common-BAF / fingerprint het SNPs, eliminating REF-mapping bias on diploid `GM12878` (`median Alt_Frac = 0.5000`) and cutting false ASE SNPs by `−52.9%` and false ASE genes by `−49.5%`.
+  - Replaced correlated per-SNP LRT summation with Simes' method at gene level, calibrated `rho_hat` on untruncated `[0.05, 0.95]` autosomal het SNPs, tracked matched WASP-verified `cis_ref_jnc` alongside `cis_alt_jnc` under identical PCR-capping rules, and added Beta-Binomial overdispersion (`overdispersion_rho = 0.025`) to `cis-ASTS`.
+- **Major RNA-seq Indel & SNV accuracy upgrades:**
+  - Added `.lidx v2` internal splice-boundary `SPLICE_EDGE_INDEL` filtering (`dist <= 5 bp & VAF < 0.25` or `dist <= 2 bp & VAF < 0.45`), separated curated somatic cancer hotspots (`CancerHotspots`/`CIViC`) from Mendelian ClinVar entries so poly-A/T RT stutter no longer bypasses homopolymer/low-VAF gates, replaced coarse `HP >= 4` cutoffs with a length-calibrated Beta-Binomial stutter model, added `SPLICE_ARTIFACT` filtering for low-VAF `>= 10 bp` `GT..AG`/`CT..AC` deletions, broadened Gotoh realignment triggers (`soft_clip >= 5` / `mm >= 3`), and added tiered `< 20%` / `< 10%` indel escalation — boosting `GM12878 10M PE` GIAB all-VAF indel precision from `74.69% → 89.62%` (`−66.4%` FPs) and `VAF >= 20%` indel precision from `87.07% → 90.19%`.
+  - Added VAF-tiered low-VAF SNV escalation (including `< 18%` cross-contamination gating at polymorphic gnomAD sites), clonal balanced-het `CLUSTERED_SNV` / coding `RNA_EDIT_CLUSTER` exemptions, and a zero-GTF `.lidx v2` 3'-terminal / single-exon fallback — boosting `GM12878 10M PE` SNV precision to `92.45%` without `--gtf` (`93.13%` with `--gtf`).
+- **RNA-derived CNV, FFPE LOH calibration & sex-aware `chrX` (`AR` amplicon):**
+  - Replaced the fixed `HomAlt` LOH bonus with depth- and dropout-damped empirical diploid calibration (fixing FFPE LOH specificity collapse), enabled sex-aware `chrX` (`Xp`/`Xq`) CNV + male `Xq12` `AR` focal amplicon calling, expanded housekeeping/immune exclusions, and vetoed balanced-diploid tumor-only clusters (`17 → 0` false diploid amplicons on `GM12878`).
+- **`GnomadIndels` support (`genomics-anno 0.1.7`):**
+  - Wired `MmapAnn::find_gnomad_variant_af` in `variants.rs` so germline indels and MNVs compiled into `.gann` are tagged with `gnomAD_AF` / `LikelyGermline` identically to SNVs (backwards-compatible with 13-section `.gann`/`.lann`/`.sann`), and printed `gnomad_indels={}` in `build-db` and `inspect-db`.
+- Upgraded to `genomics-core` / `genomics-qc` / `genomics-anno` `0.1.7` and `langur-core` `1.8.0` (`default-features = false`).
+
 ## [0.3.7] - 2026-12-18
 
 ### Changed

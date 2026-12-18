@@ -18,6 +18,9 @@ use crate::align_filter::{
     filter_paired_for_variants, filter_single_for_variants, DecoyNodeMask, VariantFilterOutcome,
     DEFAULT_PARALOG_MARGIN,
 };
+use crate::ase::{
+    wasp_verify_paired_flips_strict, wasp_verify_single_flips_strict, WaspFlipScratch,
+};
 use crate::cis_splice::{
     CisAltKey, CisAltObs, CompactCisAltMap, CompactJncReachMap, JncReachHist, JncReachLookup,
     NarrowJncReach, SpliceJncKey,
@@ -36,7 +39,10 @@ use crate::io::{
     recommended_pool_capacity, BoundedWorkQueue, PairedQualFastqReader, QualFastqChunk,
     QualFastqReader, DEFAULT_CHUNK_SIZE,
 };
-use crate::lann::format::{complement_base, decode_base_2bit, encode_base_2bit, LannBinding, MmapAnn};
+use crate::lann::format::{
+    complement_base, decode_base_2bit, encode_base_2bit, LannBinding, MmapAnn,
+    GNOMAD_FLAG_COMMON_BAF,
+};
 use crate::microbial::{collect_sampled_k25_with_pos, MicrobialAccum, MicrobialScreenIndex};
 use crate::rescue::{
     record_seeded_unmapped_clip, ClipBreakKey, ClipCluster, MAX_BOUNDARY_BLEED_BP,
@@ -1030,10 +1036,28 @@ struct GeneTrackedSite {
     alt_base: u8,
 }
 
-/// Precomputed lookup table mapping `.lann` fingerprint SNPs onto `.lidx` gene CSG coordinates.
+/// Per-gene CSG-coordinate entry for a common-BAF / FP SNP tracked by single-pass CSG-WASP.
+#[derive(Copy, Clone, Debug)]
+struct GeneWaspSite {
+    /// 0-based offset inside `idx.gene_seq(gene_id)`.
+    csg_off: u32,
+    /// Index into `TrackedSiteIndex::wasp_meta` and `GeneDepthStore::wasp_counts`.
+    wasp_idx: u32,
+    /// Gene 5'->3' CSG-strand REF base (`A/C/G/T`).
+    ref_csg_base: u8,
+    /// Gene 5'->3' CSG-strand ALT base (`A/C/G/T`).
+    alt_csg_base: u8,
+}
+
+/// Precomputed lookup table mapping `.lann` fingerprint SNPs and common-BAF WASP SNPs onto `.lidx`
+/// gene CSG coordinates.
 pub struct TrackedSiteIndex {
     /// Per-gene sorted slices of `GeneTrackedSite` (sorted by `csg_off`).
     per_gene: Vec<Vec<GeneTrackedSite>>,
+    /// Per-gene sorted slices of `GeneWaspSite` (sorted by `csg_off`) for single-pass CSG-WASP.
+    wasp_per_gene: Vec<Vec<GeneWaspSite>>,
+    /// Metadata per `wasp_idx`: `(genomic_key, canonical_ref_base, canonical_alt_2b)`.
+    wasp_meta: Vec<(u64, u8, u8)>,
     pub num_fp_snps: usize,
     pub num_mapped_fp_snps: usize,
 }
@@ -1042,15 +1066,21 @@ impl TrackedSiteIndex {
     pub fn empty() -> Self {
         Self {
             per_gene: Vec::new(),
+            wasp_per_gene: Vec::new(),
+            wasp_meta: Vec::new(),
             num_fp_snps: 0,
             num_mapped_fp_snps: 0,
         }
     }
 
-    /// Map every `.gann`/`.lann`/`.sann` `FpSnp` onto all covering `.lidx` genes' CSG coordinates.
+    /// Map every `.gann`/`.lann`/`.sann` `FpSnp` and `GNOMAD_FLAG_COMMON_BAF` SNP onto all covering
+    /// `.lidx` genes' CSG coordinates for exact overlap-deduplicated fingerprinting and CSG-WASP.
     pub fn build(idx: &MmapIndex, ann: &MmapAnn, binding: &LannBinding) -> Self {
         let n_genes = idx.genes().len();
         let mut per_gene: Vec<Vec<GeneTrackedSite>> = vec![Vec::new(); n_genes];
+        let mut wasp_per_gene: Vec<Vec<GeneWaspSite>> = vec![Vec::new(); n_genes];
+        let mut wasp_meta: Vec<(u64, u8, u8)> = Vec::new();
+        let mut seen_wasp: FxHashSet<(u64, u8)> = FxHashSet::default();
         let fp_snps = ann.fp_snps();
         let mut mapped_count = 0usize;
 
@@ -1058,25 +1088,87 @@ impl TrackedSiteIndex {
             let Some(lidx_cid) = binding.ann_to_lidx_chrom[fp.chrom_id as usize] else {
                 continue;
             };
+            let ref_b = fp.ref_base();
+            let alt_b = fp.alt_base();
             if Self::map_site_into_per_gene(
                 idx,
                 lidx_cid,
                 fp.pos,
                 fp_idx as u32,
-                fp.ref_base(),
-                fp.alt_base(),
+                ref_b,
+                alt_b,
                 &mut per_gene,
             ) {
                 mapped_count += 1;
+                if let Some(alt_2b) = encode_base_2bit(alt_b) {
+                    let gkey = pack_genomic_key(lidx_cid, fp.pos);
+                    if seen_wasp.insert((gkey, alt_2b)) {
+                        let widx = wasp_meta.len() as u32;
+                        if Self::map_wasp_site_into_per_gene(
+                            idx,
+                            lidx_cid,
+                            fp.pos,
+                            widx,
+                            ref_b,
+                            alt_b,
+                            &mut wasp_per_gene,
+                        ) {
+                            wasp_meta.push((gkey, ref_b, alt_2b));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Index all `GNOMAD_FLAG_COMMON_BAF` SNPs from `.gann`/`.lann` for single-pass CSG-WASP
+        // allele-flip verification on both ASE and cis-ASTS.
+        for (aid, &lidx_opt) in binding.ann_to_lidx_chrom.iter().enumerate() {
+            let Some(lidx_cid) = lidx_opt else {
+                continue;
+            };
+            let gsnps = ann.chrom_gnomad_snps(aid as u32);
+            for rec in gsnps {
+                if (rec.alleles_flags & GNOMAD_FLAG_COMMON_BAF) == 0 {
+                    continue;
+                }
+                let ref_b = rec.ref_base();
+                let alt_b = rec.alt_base();
+                if ref_b == alt_b || ann.lookup_redi(aid as u32, rec.pos, alt_b).is_some() {
+                    continue;
+                }
+                let Some(alt_2b) = encode_base_2bit(alt_b) else {
+                    continue;
+                };
+                let gkey = pack_genomic_key(lidx_cid, rec.pos);
+                if !seen_wasp.insert((gkey, alt_2b)) {
+                    continue;
+                }
+                let widx = wasp_meta.len() as u32;
+                if Self::map_wasp_site_into_per_gene(
+                    idx,
+                    lidx_cid,
+                    rec.pos,
+                    widx,
+                    ref_b,
+                    alt_b,
+                    &mut wasp_per_gene,
+                ) {
+                    wasp_meta.push((gkey, ref_b, alt_2b));
+                }
             }
         }
 
         for list in &mut per_gene {
             list.sort_unstable_by_key(|s| (s.csg_off, s.fp_idx));
         }
+        for list in &mut wasp_per_gene {
+            list.sort_unstable_by_key(|s| (s.csg_off, s.wasp_idx));
+        }
 
         Self {
             per_gene,
+            wasp_per_gene,
+            wasp_meta,
             num_fp_snps: fp_snps.len(),
             num_mapped_fp_snps: mapped_count,
         }
@@ -1100,6 +1192,9 @@ impl TrackedSiteIndex {
 
         let n_genes = idx.genes().len();
         let mut per_gene: Vec<Vec<GeneTrackedSite>> = vec![Vec::new(); n_genes];
+        let mut wasp_per_gene: Vec<Vec<GeneWaspSite>> = vec![Vec::new(); n_genes];
+        let mut wasp_meta: Vec<(u64, u8, u8)> = Vec::new();
+        let mut seen_wasp: FxHashSet<(u64, u8)> = FxHashSet::default();
         let fp_snps = panel.fp_snps();
         let mut mapped_count = 0usize;
 
@@ -1108,25 +1203,49 @@ impl TrackedSiteIndex {
             let Some(&lidx_cid) = lidx_by_canon.get(canon) else {
                 continue;
             };
+            let ref_b = fp.ref_base();
+            let alt_b = fp.alt_base();
             if Self::map_site_into_per_gene(
                 idx,
                 lidx_cid,
                 fp.pos,
                 fp_idx as u32,
-                fp.ref_base(),
-                fp.alt_base(),
+                ref_b,
+                alt_b,
                 &mut per_gene,
             ) {
                 mapped_count += 1;
+                if let Some(alt_2b) = encode_base_2bit(alt_b) {
+                    let gkey = pack_genomic_key(lidx_cid, fp.pos);
+                    if seen_wasp.insert((gkey, alt_2b)) {
+                        let widx = wasp_meta.len() as u32;
+                        if Self::map_wasp_site_into_per_gene(
+                            idx,
+                            lidx_cid,
+                            fp.pos,
+                            widx,
+                            ref_b,
+                            alt_b,
+                            &mut wasp_per_gene,
+                        ) {
+                            wasp_meta.push((gkey, ref_b, alt_2b));
+                        }
+                    }
+                }
             }
         }
 
         for list in &mut per_gene {
             list.sort_unstable_by_key(|s| (s.csg_off, s.fp_idx));
         }
+        for list in &mut wasp_per_gene {
+            list.sort_unstable_by_key(|s| (s.csg_off, s.wasp_idx));
+        }
 
         Self {
             per_gene,
+            wasp_per_gene,
+            wasp_meta,
             num_fp_snps: fp_snps.len(),
             num_mapped_fp_snps: mapped_count,
         }
@@ -1135,6 +1254,94 @@ impl TrackedSiteIndex {
     /// Map the lazy-loaded built-in GRCh38 DepMap/CCLE 180-SNP panel onto `.lidx` CSG coordinates.
     pub fn build_from_builtin_depmap(idx: &MmapIndex) -> Self {
         Self::build_from_owned_panel(idx, genomics_qc::fingerprint::builtin_depmap_panel())
+    }
+
+    /// Number of unique common-BAF / FP SNPs indexed for single-pass CSG-WASP flip verification.
+    #[inline]
+    pub fn num_wasp_snps(&self) -> usize {
+        self.wasp_meta.len()
+    }
+
+    #[inline]
+    fn gene_wasp_sites(&self, gene_id: u32) -> &[GeneWaspSite] {
+        self.wasp_per_gene
+            .get(gene_id as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn map_wasp_site_into_per_gene(
+        idx: &MmapIndex,
+        lidx_cid: u32,
+        pos: u32,
+        wasp_idx: u32,
+        ref_base: u8,
+        alt_base: u8,
+        wasp_per_gene: &mut [Vec<GeneWaspSite>],
+    ) -> bool {
+        let genes = idx.genes();
+        let pmax = idx.gene_prefix_max_end();
+        let chrom = &idx.chroms()[lidx_cid as usize];
+        let g_start = chrom.first_gene as usize;
+        let g_end = g_start + chrom.num_genes as usize;
+
+        let mut lo = g_start;
+        let mut hi = g_end;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pmax[mid] < pos {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        let mut hit_any = false;
+        for (gid, g) in genes.iter().enumerate().take(g_end).skip(lo) {
+            if g.genomic_start > pos {
+                break;
+            }
+            if g.genomic_end < pos {
+                continue;
+            }
+            let is_pos = g.is_pos_strand();
+            let ref_csg = if is_pos {
+                ref_base
+            } else {
+                complement_base(ref_base)
+            };
+            let alt_csg = if is_pos {
+                alt_base
+            } else {
+                complement_base(alt_base)
+            };
+            let gseq = idx.gene_seq(gid as u32);
+            for nd in idx.gene_nodes(gid as u32) {
+                if nd.len == 0 {
+                    continue;
+                }
+                let nd_end = nd.genomic_coord + nd.len - 1;
+                if pos >= nd.genomic_coord && pos <= nd_end {
+                    let off = if is_pos {
+                        pos - nd.genomic_coord
+                    } else {
+                        nd_end - pos
+                    };
+                    let csg_off = nd.gene_seq_offset + off;
+                    if (csg_off as usize) < gseq.len() && gseq[csg_off as usize] == ref_csg {
+                        wasp_per_gene[gid].push(GeneWaspSite {
+                            csg_off,
+                            wasp_idx,
+                            ref_csg_base: ref_csg,
+                            alt_csg_base: alt_csg,
+                        });
+                        hit_any = true;
+                    }
+                    break;
+                }
+            }
+        }
+        hit_any
     }
 
     fn map_site_into_per_gene(
@@ -1561,10 +1768,16 @@ impl<'a> GeneDepthView<'a> {
 pub struct GeneDepthStore {
     gene_blocks: Vec<OnceLock<Box<[DepthBlockSlot]>>>,
     gene_seq_lens: Vec<u32>,
+    /// Lock-free WASP-verified `(ref_cnt, alt_cnt)` pairs (`2 * num_wasp_snps`, 8 B/site).
+    wasp_counts: Vec<AtomicU32>,
 }
 
 impl GeneDepthStore {
     pub fn new(idx: &MmapIndex) -> Self {
+        Self::new_with_wasp(idx, 0)
+    }
+
+    pub fn new_with_wasp(idx: &MmapIndex, num_wasp_snps: usize) -> Self {
         let genes = idx.genes();
         let n = genes.len();
         let mut gene_blocks = Vec::with_capacity(n);
@@ -1573,10 +1786,42 @@ impl GeneDepthStore {
             gene_blocks.push(OnceLock::new());
             gene_seq_lens.push(g.seq_len);
         }
+        let wasp_counts = (0..num_wasp_snps.saturating_mul(2))
+            .map(|_| AtomicU32::new(0))
+            .collect();
         Self {
             gene_blocks,
             gene_seq_lens,
+            wasp_counts,
         }
+    }
+
+    #[inline]
+    pub(crate) fn record_wasp(&self, wasp_idx: u32, is_alt: bool) {
+        let slot = (wasp_idx as usize) * 2 + (is_alt as usize);
+        if let Some(a) = self.wasp_counts.get(slot) {
+            a.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Collect all non-trivial WASP-verified `(ref_cnt, alt_cnt)` counts keyed by `(gkey, alt_2b)`.
+    pub(crate) fn finalize_wasp_counts(
+        &self,
+        tracked: &TrackedSiteIndex,
+    ) -> FxHashMap<(u64, u8), (u32, u32)> {
+        let mut out: FxHashMap<(u64, u8), (u32, u32)> = FxHashMap::default();
+        for (i, &(gkey, _ref_c, alt_2b)) in tracked.wasp_meta.iter().enumerate() {
+            let slot = i * 2;
+            if slot + 1 >= self.wasp_counts.len() {
+                break;
+            }
+            let r = self.wasp_counts[slot].load(Ordering::Relaxed);
+            let a = self.wasp_counts[slot + 1].load(Ordering::Relaxed);
+            if r >= 1 && a >= 1 {
+                out.insert((gkey, alt_2b), (r, a));
+            }
+        }
+        out
     }
 
     /// Return `gene_id`'s paged block directory, allocating lazily on first access.
@@ -1946,6 +2191,11 @@ pub struct ProfileResult<A = FxHashMap<u64, AlleleObs>> {
     pub jnc_reach: FxHashMap<SpliceJncKey, JncReachHist>,
     /// Single-pass cis-phased ALT allele × splice-junction fragment observations.
     pub cis_alt_jnc: CompactCisAltMap,
+    /// Single-pass WASP-verified matched REF allele × splice-junction fragment observations.
+    pub cis_ref_jnc: CompactCisAltMap,
+    /// Single-pass CSG-WASP flip-verified `(ref_cnt, alt_cnt)` counts for common-BAF / FP SNPs
+    /// keyed by `(genomic_key, canonical_alt_2b)`.
+    pub wasp_counts: FxHashMap<(u64, u8), (u32, u32)>,
     /// Soft-clip consensus clusters (`>= 15 bp` clips) for long ITD (`24–180 bp`) & `±20 bp` splice-flank rescue.
     pub clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
     /// Exact overlap-deduplicated REF/ALT counts for every `.lann` fingerprint SNP (`len == num_fp_snps`).
@@ -2058,6 +2308,7 @@ pub(crate) struct ChunkAccum {
     indel_obs: FxHashMap<IndelKey, IndelObs>,
     jnc_reach: CompactJncReachMap,
     cis_alt_jnc: CompactCisAltMap,
+    cis_ref_jnc: CompactCisAltMap,
     clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
     fp_counts: Vec<TrackedSiteCounts>,
     microbial: MicrobialAccum,
@@ -2081,6 +2332,7 @@ impl ChunkAccum {
             indel_obs: FxHashMap::default(),
             jnc_reach: CompactJncReachMap::default(),
             cis_alt_jnc: CompactCisAltMap::default(),
+            cis_ref_jnc: CompactCisAltMap::default(),
             clip_clusters: FxHashMap::default(),
             fp_counts: vec![TrackedSiteCounts::default(); num_fp_snps],
             microbial: MicrobialAccum::new(num_microbial_taxa),
@@ -2097,6 +2349,7 @@ struct AccumShard {
     indel_obs: FxHashMap<IndelKey, IndelObs>,
     jnc_reach: CompactJncReachMap,
     cis_alt_jnc: CompactCisAltMap,
+    cis_ref_jnc: CompactCisAltMap,
     clip_clusters: FxHashMap<ClipBreakKey, ClipCluster>,
     fusion_spanning: FxHashMap<(u32, u32), FusionSpanObs>,
     fusion_splits: FxHashMap<FusionSplitKey, FusionSplitObs>,
@@ -2254,11 +2507,12 @@ fn flush_allele_obs_to_shards(
     }
 }
 
-fn flush_cis_alt_to_shards(
+fn flush_cis_map_to_shards(
     local: &mut CompactCisAltMap,
     keep_cap: bool,
     worker_id: usize,
     shards: &[Mutex<AccumShard>; NUM_ACCUM_SHARDS],
+    get_dst: fn(&mut AccumShard) -> &mut CompactCisAltMap,
 ) {
     if local.is_empty() {
         return;
@@ -2308,11 +2562,12 @@ fn flush_cis_alt_to_shards(
             continue;
         }
         let mut guard = shards[sh].lock().unwrap();
+        let dst = get_dst(&mut guard);
         for (k, v) in singles {
-            guard.cis_alt_jnc.merge_one_start(k, v);
+            dst.merge_one_start(k, v);
         }
         for (k, m) in multis {
-            guard.cis_alt_jnc.merge_multi(k, m);
+            dst.merge_multi(k, m);
         }
     }
 }
@@ -2419,7 +2674,22 @@ impl ShardedGlobalAccum {
             flush_allele_obs_to_shards(&mut acc.allele_obs, true, worker_id, &self.shards);
         }
         if acc.cis_alt_jnc.len() >= CIS_FLUSH_THRESHOLD {
-            flush_cis_alt_to_shards(&mut acc.cis_alt_jnc, true, worker_id, &self.shards);
+            flush_cis_map_to_shards(
+                &mut acc.cis_alt_jnc,
+                true,
+                worker_id,
+                &self.shards,
+                |s| &mut s.cis_alt_jnc,
+            );
+        }
+        if acc.cis_ref_jnc.len() >= CIS_FLUSH_THRESHOLD {
+            flush_cis_map_to_shards(
+                &mut acc.cis_ref_jnc,
+                true,
+                worker_id,
+                &self.shards,
+                |s| &mut s.cis_ref_jnc,
+            );
         }
         if acc.indel_obs.len() >= INDEL_FLUSH_THRESHOLD {
             flush_fxmap_to_shards(
@@ -2499,7 +2769,20 @@ impl ShardedGlobalAccum {
             |e, v| *e += v,
         );
         flush_allele_obs_to_shards(&mut acc.allele_obs, false, worker_id, &self.shards);
-        flush_cis_alt_to_shards(&mut acc.cis_alt_jnc, false, worker_id, &self.shards);
+        flush_cis_map_to_shards(
+            &mut acc.cis_alt_jnc,
+            false,
+            worker_id,
+            &self.shards,
+            |s| &mut s.cis_alt_jnc,
+        );
+        flush_cis_map_to_shards(
+            &mut acc.cis_ref_jnc,
+            false,
+            worker_id,
+            &self.shards,
+            |s| &mut s.cis_ref_jnc,
+        );
         flush_fxmap_to_shards(
             &mut acc.indel_obs,
             0,
@@ -3951,15 +4234,345 @@ fn nodes_contiguous_cis(
 
 /// Record per-junction fragment reach histograms AND cis-phased ALT allele × splice-junction
 /// observations directly from an aligned PE pair (runs only when at least one mate is spliced!).
+/// Look up a read's oriented base and Phred quality at CSG offset `target_csg` inside `aln`'s
+/// ungapped aligned segments, returning `(raw_pos, csg_base, phred_q)`.
+#[inline]
+fn lookup_mate_base_at_csg(
+    nodes: &[langur_core::index::NodeRecord],
+    aln: &ReadAlignment,
+    raw_seq: &[u8],
+    raw_qual: &[u8],
+    target_csg: u32,
+) -> Option<(usize, u8, u8)> {
+    let mut rpos = aln.soft_left as usize;
+    let raw_len = raw_seq.len();
+    for seg in &aln.segs {
+        if seg.indels == 0 && seg.ref_len == seg.read_len {
+            let nd = &nodes[seg.node_id as usize];
+            let s0 = nd.gene_seq_offset + seg.node_offset;
+            let s1 = s0 + seg.ref_len;
+            if target_csg >= s0 && target_csg < s1 {
+                let op = rpos + (target_csg - s0) as usize;
+                let raw_pos = if aln.read_is_sense {
+                    op
+                } else {
+                    raw_len.checked_sub(1 + op)?
+                };
+                if raw_pos >= raw_len || raw_pos >= raw_qual.len() {
+                    return None;
+                }
+                let raw_b = raw_seq[raw_pos].to_ascii_uppercase();
+                let csg_b = if aln.read_is_sense {
+                    raw_b
+                } else {
+                    complement_base(raw_b)
+                };
+                let q = raw_qual[raw_pos].saturating_sub(33);
+                return Some((raw_pos, csg_b, q));
+            }
+        }
+        rpos += seg.read_len as usize;
+    }
+    None
+}
+
+/// Single-pass CSG-WASP allele-flip verification for paired-end alignments overlapping tracked
+/// common-BAF / FP SNPs. Records overlap-deduplicated WASP-verified `(ref, alt)` counts directly
+/// into `depths` (lock-free, bitwise-deterministic) and returns any `gkey`s that failed WASP so
+/// downstream `record_cis_junctions_for_pair` excludes them cleanly.
+#[allow(clippy::too_many_arguments)]
+fn verify_and_record_paired_wasp(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    depths: &GeneDepthStore,
+    pa: &PairedAlignment,
+    wasp_risky_competitor: bool,
+    r1_raw: &[u8],
+    r1_qual: &[u8],
+    r2_raw: &[u8],
+    r2_qual: &[u8],
+    align_cfg: &AlignConfig,
+    paralog_margin: i32,
+    decoy_margin: i32,
+    min_bq: u8,
+    min_overlap_diff_q: u8,
+    align_scratch: &mut AlignScratch,
+    wasp_scratch: &mut WaspFlipScratch,
+) -> SmallVec<[u64; 4]> {
+    let mut failed: SmallVec<[u64; 4]> = SmallVec::new();
+    let gene_wasp = tracked.gene_wasp_sites(pa.gene_id);
+    if gene_wasp.is_empty() || pa.mate_5p.segs.is_empty() || pa.mate_3p.segs.is_empty() {
+        return failed;
+    }
+    let nodes = idx.gene_nodes(pa.gene_id);
+    let csg_min = {
+        let s5 = &pa.mate_5p.segs[0];
+        let s3 = &pa.mate_3p.segs[0];
+        let c5 = nodes[s5.node_id as usize].gene_seq_offset + s5.node_offset;
+        let c3 = nodes[s3.node_id as usize].gene_seq_offset + s3.node_offset;
+        c5.min(c3)
+    };
+    let csg_max = {
+        let s5 = pa.mate_5p.segs.last().unwrap();
+        let s3 = pa.mate_3p.segs.last().unwrap();
+        let c5 = nodes[s5.node_id as usize].gene_seq_offset + s5.node_offset + s5.ref_len;
+        let c3 = nodes[s3.node_id as usize].gene_seq_offset + s3.node_offset + s3.ref_len;
+        c5.max(c3)
+    };
+    let lo = gene_wasp.partition_point(|s| s.csg_off < csg_min);
+    if lo >= gene_wasp.len() || gene_wasp[lo].csg_off >= csg_max {
+        return failed;
+    }
+
+    let (aln_r1, aln_r2) = if pa.r1_is_5p {
+        (&pa.mate_5p, &pa.mate_3p)
+    } else {
+        (&pa.mate_3p, &pa.mate_5p)
+    };
+
+    // Collect up to 4 covered biallelic sites and their R1/R2 flip positions.
+    // (wasp_idx, gkey, is_alt)
+    let mut covered: SmallVec<[(u32, u64, bool); 4]> = SmallVec::new();
+    let mut r1_flips: SmallVec<[(usize, u8); 4]> = SmallVec::new();
+    let mut r2_flips: SmallVec<[(usize, u8); 4]> = SmallVec::new();
+    let mut overflow = false;
+
+    for site in &gene_wasp[lo..] {
+        if site.csg_off >= csg_max {
+            break;
+        }
+        let m1 = lookup_mate_base_at_csg(nodes, aln_r1, r1_raw, r1_qual, site.csg_off);
+        let m2 = lookup_mate_base_at_csg(nodes, aln_r2, r2_raw, r2_qual, site.csg_off);
+        let obs_b = match (m1, m2) {
+            (Some((_, b1, q1)), None) => {
+                if q1 < min_bq {
+                    continue;
+                }
+                b1
+            }
+            (None, Some((_, b2, q2))) => {
+                if q2 < min_bq {
+                    continue;
+                }
+                b2
+            }
+            (Some((_, b1, q1)), Some((_, b2, q2))) => {
+                if b1 == b2 {
+                    if q1.max(q2) < min_bq {
+                        continue;
+                    }
+                    b1
+                } else if q1 >= q2.saturating_add(min_overlap_diff_q) && q1.saturating_sub(q2) >= min_bq {
+                    b1
+                } else if q2 >= q1.saturating_add(min_overlap_diff_q) && q2.saturating_sub(q1) >= min_bq {
+                    b2
+                } else {
+                    continue;
+                }
+            }
+            (None, None) => continue,
+        };
+
+        let (is_alt, target_csg) = if obs_b == site.ref_csg_base {
+            (false, site.alt_csg_base)
+        } else if obs_b == site.alt_csg_base {
+            (true, site.ref_csg_base)
+        } else {
+            continue;
+        };
+
+        let gkey = tracked.wasp_meta[site.wasp_idx as usize].0;
+        if covered.len() >= 4 {
+            overflow = true;
+            if !failed.contains(&gkey) {
+                failed.push(gkey);
+            }
+            continue;
+        }
+        covered.push((site.wasp_idx, gkey, is_alt));
+        if let Some((rp1, _, _)) = m1 {
+            let flip_b = if aln_r1.read_is_sense {
+                target_csg
+            } else {
+                complement_base(target_csg)
+            };
+            r1_flips.push((rp1, flip_b));
+        }
+        if let Some((rp2, _, _)) = m2 {
+            let flip_b = if aln_r2.read_is_sense {
+                target_csg
+            } else {
+                complement_base(target_csg)
+            };
+            r2_flips.push((rp2, flip_b));
+        }
+    }
+
+    if covered.is_empty() {
+        return failed;
+    }
+    if overflow {
+        for &(_, gkey, _) in &covered {
+            if !failed.contains(&gkey) {
+                failed.push(gkey);
+            }
+        }
+        return failed;
+    }
+
+    let ok = wasp_verify_paired_flips_strict(
+        idx,
+        decoy_mask,
+        pa,
+        r1_raw,
+        r2_raw,
+        &r1_flips,
+        &r2_flips,
+        wasp_risky_competitor,
+        align_cfg,
+        paralog_margin,
+        decoy_margin,
+        align_scratch,
+        wasp_scratch,
+    );
+    if ok {
+        for &(widx, _, is_alt) in &covered {
+            depths.record_wasp(widx, is_alt);
+        }
+    } else {
+        for &(_, gkey, _) in &covered {
+            if !failed.contains(&gkey) {
+                failed.push(gkey);
+            }
+        }
+    }
+    failed
+}
+
+/// Single-pass CSG-WASP allele-flip verification for single-end alignments overlapping tracked
+/// common-BAF / FP SNPs.
+#[allow(clippy::too_many_arguments)]
+fn verify_and_record_single_wasp(
+    idx: &MmapIndex,
+    decoy_mask: &DecoyNodeMask,
+    tracked: &TrackedSiteIndex,
+    depths: &GeneDepthStore,
+    aln: &ReadAlignment,
+    wasp_risky_competitor: bool,
+    raw_seq: &[u8],
+    raw_qual: &[u8],
+    align_cfg: &AlignConfig,
+    paralog_margin: i32,
+    decoy_margin: i32,
+    min_bq: u8,
+    align_scratch: &mut AlignScratch,
+    wasp_scratch: &mut WaspFlipScratch,
+) -> SmallVec<[u64; 4]> {
+    let mut failed: SmallVec<[u64; 4]> = SmallVec::new();
+    let gene_wasp = tracked.gene_wasp_sites(aln.gene_id);
+    if gene_wasp.is_empty() || aln.segs.is_empty() {
+        return failed;
+    }
+    let nodes = idx.gene_nodes(aln.gene_id);
+    let first = &aln.segs[0];
+    let last = aln.segs.last().unwrap();
+    let csg_min = nodes[first.node_id as usize].gene_seq_offset + first.node_offset;
+    let csg_max = nodes[last.node_id as usize].gene_seq_offset + last.node_offset + last.ref_len;
+    let lo = gene_wasp.partition_point(|s| s.csg_off < csg_min);
+    if lo >= gene_wasp.len() || gene_wasp[lo].csg_off >= csg_max {
+        return failed;
+    }
+
+    let mut covered: SmallVec<[(u32, u64, bool); 4]> = SmallVec::new();
+    let mut flips: SmallVec<[(usize, u8); 4]> = SmallVec::new();
+    let mut overflow = false;
+
+    for site in &gene_wasp[lo..] {
+        if site.csg_off >= csg_max {
+            break;
+        }
+        let Some((rp, obs_b, q)) = lookup_mate_base_at_csg(nodes, aln, raw_seq, raw_qual, site.csg_off) else {
+            continue;
+        };
+        if q < min_bq {
+            continue;
+        }
+        let (is_alt, target_csg) = if obs_b == site.ref_csg_base {
+            (false, site.alt_csg_base)
+        } else if obs_b == site.alt_csg_base {
+            (true, site.ref_csg_base)
+        } else {
+            continue;
+        };
+        let gkey = tracked.wasp_meta[site.wasp_idx as usize].0;
+        if covered.len() >= 4 {
+            overflow = true;
+            if !failed.contains(&gkey) {
+                failed.push(gkey);
+            }
+            continue;
+        }
+        covered.push((site.wasp_idx, gkey, is_alt));
+        let flip_b = if aln.read_is_sense {
+            target_csg
+        } else {
+            complement_base(target_csg)
+        };
+        flips.push((rp, flip_b));
+    }
+
+    if covered.is_empty() {
+        return failed;
+    }
+    if overflow {
+        for &(_, gkey, _) in &covered {
+            if !failed.contains(&gkey) {
+                failed.push(gkey);
+            }
+        }
+        return failed;
+    }
+
+    let ok = wasp_verify_single_flips_strict(
+        idx,
+        decoy_mask,
+        aln,
+        raw_seq,
+        &flips,
+        wasp_risky_competitor,
+        align_cfg,
+        paralog_margin,
+        decoy_margin,
+        align_scratch,
+        wasp_scratch,
+    );
+    if ok {
+        for &(widx, _, is_alt) in &covered {
+            depths.record_wasp(widx, is_alt);
+        }
+    } else {
+        for &(_, gkey, _) in &covered {
+            if !failed.contains(&gkey) {
+                failed.push(gkey);
+            }
+        }
+    }
+    failed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_cis_junctions_for_pair(
     idx: &MmapIndex,
+    tracked: &TrackedSiteIndex,
+    wasp_failed: &[u64],
     pa: &PairedAlignment,
     r1_raw: &[u8],
     r1_qual: &[u8],
     r2_raw: &[u8],
     r2_qual: &[u8],
     min_bq: u8,
+    min_overlap_diff_q: u8,
     acc: &mut ChunkAccum,
     buf_5p: &mut Vec<u8>,
     buf_3p: &mut Vec<u8>,
@@ -4021,13 +4634,78 @@ fn record_cis_junctions_for_pair(
         acc.jnc_reach.record_reach(jk, left_bp, right_bp);
     }
 
+    let frag_hash = frag_csg_min.wrapping_mul(0x9E37_79B1) ^ frag_csg_max.rotate_left(16);
+
+    // Track exact WASP-verified matched REF observations on spliced fragments overlapping common-BAF SNPs
+    let gene_wasp = tracked.gene_wasp_sites(gene_id);
+    if !gene_wasp.is_empty() {
+        let lo = gene_wasp.partition_point(|s| s.csg_off < frag_csg_min);
+        if lo < gene_wasp.len() && gene_wasp[lo].csg_off < frag_csg_max {
+            let (aln_r1, aln_r2) = if pa.r1_is_5p {
+                (&pa.mate_5p, &pa.mate_3p)
+            } else {
+                (&pa.mate_3p, &pa.mate_5p)
+            };
+            for site in &gene_wasp[lo..] {
+                if site.csg_off >= frag_csg_max {
+                    break;
+                }
+                let (gkey, ref_canon, alt_2b) = tracked.wasp_meta[site.wasp_idx as usize];
+                if wasp_failed.contains(&gkey) {
+                    continue;
+                }
+                let m1 = lookup_mate_base_at_csg(nodes, aln_r1, r1_raw, r1_qual, site.csg_off);
+                let m2 = lookup_mate_base_at_csg(nodes, aln_r2, r2_raw, r2_qual, site.csg_off);
+                let obs_b = match (m1, m2) {
+                    (Some((_, b1, q1)), None) if q1 >= min_bq => b1,
+                    (None, Some((_, b2, q2))) if q2 >= min_bq => b2,
+                    (Some((_, b1, q1)), Some((_, b2, q2))) => {
+                        if (b1 == b2 && q1.max(q2) >= min_bq)
+                            || (q1 >= q2.saturating_add(min_overlap_diff_q)
+                                && q1.saturating_sub(q2) >= min_bq)
+                        {
+                            b1
+                        } else if q2 >= q1.saturating_add(min_overlap_diff_q)
+                            && q2.saturating_sub(q1) >= min_bq
+                        {
+                            b2
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                if obs_b == site.ref_csg_base {
+                    for &jk in &jncs {
+                        let src_nd = &nodes[jk.src_node as usize];
+                        let dst_nd = &nodes[jk.dst_node as usize];
+                        let src_end = src_nd.gene_seq_offset + src_nd.len;
+                        let dst_start = dst_nd.gene_seq_offset;
+                        let signed_dist: i16 = if site.csg_off < src_end {
+                            -((src_end - site.csg_off).min(300) as i16)
+                        } else if site.csg_off >= dst_start {
+                            (site.csg_off - dst_start).min(300) as i16
+                        } else {
+                            continue;
+                        };
+                        acc.cis_ref_jnc.record(
+                            CisAltKey::new(gkey, alt_2b, jk),
+                            signed_dist,
+                            ref_canon,
+                            frag_hash,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // Fast exit: only ~2-3% of spliced pairs also carry a mismatch on the fragment!
     if pa.mate_5p.total_mismatches() == 0 && pa.mate_3p.total_mismatches() == 0 {
         return;
     }
 
     let gene_seq = idx.gene_seq(gene_id);
-    let frag_hash = frag_csg_min.wrapping_mul(0x9E37_79B1) ^ frag_csg_max.rotate_left(16);
     let (raw_5p, qual_5p, raw_3p, qual_3p) = if pa.r1_is_5p {
         (r1_raw, r1_qual, r2_raw, r2_qual)
     } else {
@@ -4080,6 +4758,9 @@ fn record_cis_junctions_for_pair(
                     };
                     let gpos = csg_to_genomic(nd, seg.node_offset + (i as u32), is_pos);
                     let gkey = pack_genomic_key(chrom_id, gpos);
+                    if wasp_failed.contains(&gkey) {
+                        continue;
+                    }
                     let csg_pos = (csg0 + i) as u32;
                     if !seen_vars.iter().any(|&(k, a, _)| k == gkey && a == alt_2b) {
                         seen_vars.push((gkey, alt_2b, csg_pos));
@@ -4113,6 +4794,8 @@ fn record_cis_junctions_for_pair(
 #[allow(clippy::too_many_arguments)]
 fn record_cis_junctions_for_single(
     idx: &MmapIndex,
+    tracked: &TrackedSiteIndex,
+    wasp_failed: &[u64],
     aln: &ReadAlignment,
     raw_s: &[u8],
     raw_q: &[u8],
@@ -4161,12 +4844,54 @@ fn record_cis_junctions_for_single(
         acc.jnc_reach.record_reach(jk, left_bp, right_bp);
     }
 
+    let frag_hash = frag_csg_min.wrapping_mul(0x9E37_79B1) ^ frag_csg_max.rotate_left(16);
+
+    let gene_wasp = tracked.gene_wasp_sites(gene_id);
+    if !gene_wasp.is_empty() {
+        let lo = gene_wasp.partition_point(|s| s.csg_off < frag_csg_min);
+        if lo < gene_wasp.len() && gene_wasp[lo].csg_off < frag_csg_max {
+            for site in &gene_wasp[lo..] {
+                if site.csg_off >= frag_csg_max {
+                    break;
+                }
+                let (gkey, ref_canon, alt_2b) = tracked.wasp_meta[site.wasp_idx as usize];
+                if wasp_failed.contains(&gkey) {
+                    continue;
+                }
+                if let Some((_, obs_b, q)) =
+                    lookup_mate_base_at_csg(nodes, aln, raw_s, raw_q, site.csg_off)
+                {
+                    if q >= min_bq && obs_b == site.ref_csg_base {
+                        for &jk in &jncs {
+                            let src_nd = &nodes[jk.src_node as usize];
+                            let dst_nd = &nodes[jk.dst_node as usize];
+                            let src_end = src_nd.gene_seq_offset + src_nd.len;
+                            let dst_start = dst_nd.gene_seq_offset;
+                            let signed_dist: i16 = if site.csg_off < src_end {
+                                -((src_end - site.csg_off).min(300) as i16)
+                            } else if site.csg_off >= dst_start {
+                                (site.csg_off - dst_start).min(300) as i16
+                            } else {
+                                continue;
+                            };
+                            acc.cis_ref_jnc.record(
+                                CisAltKey::new(gkey, alt_2b, jk),
+                                signed_dist,
+                                ref_canon,
+                                frag_hash,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if aln.total_mismatches() == 0 {
         return;
     }
 
     let gene_seq = idx.gene_seq(gene_id);
-    let frag_hash = frag_csg_min.wrapping_mul(0x9E37_79B1) ^ frag_csg_max.rotate_left(16);
     let seq: &[u8] = if aln.read_is_sense {
         if is_clean_upper_acgt(raw_s) {
             raw_s
@@ -4204,6 +4929,9 @@ fn record_cis_junctions_for_single(
                 };
                 let gpos = csg_to_genomic(nd, seg.node_offset + (i as u32), is_pos);
                 let gkey = pack_genomic_key(chrom_id, gpos);
+                if wasp_failed.contains(&gkey) {
+                    continue;
+                }
                 let csg_pos = (csg0 + i) as u32;
                 for &jk in &jncs {
                     let src_nd = &nodes[jk.src_node as usize];
@@ -5009,6 +5737,7 @@ pub(crate) struct WorkerState {
     chunk_clips: FxHashMap<ClipBreakKey, ClipCluster>,
     scratch: AlignScratch,
     indel_scratch: IndelScratch,
+    wasp_scratch: WaspFlipScratch,
     buf_a: Vec<u8>,
     buf_b: Vec<u8>,
     xspec_k25_buf: Vec<(u64, u64, u32)>,
@@ -5026,6 +5755,7 @@ impl WorkerState {
             chunk_clips: FxHashMap::default(),
             scratch: AlignScratch::new(align_cfg),
             indel_scratch: IndelScratch::default(),
+            wasp_scratch: WaspFlipScratch::default(),
             buf_a: Vec::with_capacity(256),
             buf_b: Vec::with_capacity(256),
             xspec_k25_buf: Vec::with_capacity(64),
@@ -5301,6 +6031,7 @@ pub(crate) fn process_paired_chunk_with_joint(
             VariantFilterOutcome::Pass {
                 primary,
                 overlapping_gene_tie,
+                wasp_risky_competitor,
             } => {
                 ws.acc.variant_pass_reads += 1;
                 if overlapping_gene_tie {
@@ -5322,14 +6053,36 @@ pub(crate) fn process_paired_chunk_with_joint(
                     &mut ws.buf_a,
                     &mut ws.buf_b,
                 );
+                let wasp_failed = verify_and_record_paired_wasp(
+                    idx,
+                    decoy_mask,
+                    tracked,
+                    depths,
+                    &primary,
+                    wasp_risky_competitor,
+                    s1,
+                    q1,
+                    s2,
+                    q2,
+                    align_cfg,
+                    cfg.paralog_margin,
+                    cfg.decoy_margin,
+                    cfg.min_bq,
+                    cfg.min_overlap_diff_q,
+                    &mut ws.scratch,
+                    &mut ws.wasp_scratch,
+                );
                 record_cis_junctions_for_pair(
                     idx,
+                    tracked,
+                    &wasp_failed,
                     &primary,
                     s1,
                     q1,
                     s2,
                     q2,
                     cfg.min_bq,
+                    cfg.min_overlap_diff_q,
                     &mut ws.acc,
                     &mut ws.buf_a,
                     &mut ws.buf_b,
@@ -5655,6 +6408,7 @@ pub(crate) fn process_single_chunk_with_joint(
             VariantFilterOutcome::Pass {
                 primary,
                 overlapping_gene_tie,
+                wasp_risky_competitor,
             } => {
                 ws.acc.variant_pass_reads += 1;
                 if overlapping_gene_tie {
@@ -5672,8 +6426,26 @@ pub(crate) fn process_single_chunk_with_joint(
                     &mut ws.acc,
                     &mut ws.buf_a,
                 );
+                let wasp_failed = verify_and_record_single_wasp(
+                    idx,
+                    decoy_mask,
+                    tracked,
+                    depths,
+                    &primary,
+                    wasp_risky_competitor,
+                    s,
+                    q,
+                    align_cfg,
+                    cfg.paralog_margin,
+                    cfg.decoy_margin,
+                    cfg.min_bq,
+                    &mut ws.scratch,
+                    &mut ws.wasp_scratch,
+                );
                 record_cis_junctions_for_single(
                     idx,
+                    tracked,
+                    &wasp_failed,
                     &primary,
                     s,
                     q,
@@ -5792,6 +6564,8 @@ pub fn run_single_pass_profile_with_screen(
         indel_obs: compact.indel_obs,
         jnc_reach: compact.jnc_reach,
         cis_alt_jnc: compact.cis_alt_jnc,
+        cis_ref_jnc: compact.cis_ref_jnc,
+        wasp_counts: compact.wasp_counts,
         clip_clusters: compact.clip_clusters,
         fp_counts: compact.fp_counts,
         microbial: compact.microbial,
@@ -5899,6 +6673,7 @@ pub struct PendingPostPass {
     fusion_spanning_shards: Vec<FxHashMap<(u32, u32), FusionSpanObs>>,
     fusion_splits_shards: Vec<FxHashMap<FusionSplitKey, FusionSplitObs>>,
     cis_alt_shards: Vec<CompactCisAltMap>,
+    cis_ref_shards: Vec<CompactCisAltMap>,
     jnc_reach_shards: Vec<CompactJncReachMap>,
     allele_obs_shards: Vec<CompactAlleleObsMap>,
     indel_obs_shards: Vec<FxHashMap<IndelKey, IndelObs>>,
@@ -5922,6 +6697,10 @@ impl PendingPostPass {
 
     pub fn take_cis_alt(&mut self) -> CompactCisAltMap {
         assemble_cis_alt_vec(std::mem::take(&mut self.cis_alt_shards))
+    }
+
+    pub fn take_cis_ref(&mut self) -> CompactCisAltMap {
+        assemble_cis_alt_vec(std::mem::take(&mut self.cis_ref_shards))
     }
 
     pub fn jnc_reach_lookup(&self) -> ShardedJncReach<'_> {
@@ -5980,35 +6759,43 @@ impl PendingPostPass {
         let fusion_splits_shards = std::mem::take(&mut self.fusion_splits_shards);
         let allele_obs_shards = std::mem::take(&mut self.allele_obs_shards);
         let cis_alt_shards = std::mem::take(&mut self.cis_alt_shards);
+        let cis_ref_shards = std::mem::take(&mut self.cis_ref_shards);
         let indel_obs_shards = std::mem::take(&mut self.indel_obs_shards);
         let clip_clusters_shards = std::mem::take(&mut self.clip_clusters_shards);
 
-        let ((clip_clusters, indel_obs), (allele_obs, (cis_alt_jnc, fusions))) = rayon::join(
-            || {
-                rayon::join(
-                    || assemble_disjoint_vec(clip_clusters_shards),
-                    || assemble_disjoint_vec(indel_obs_shards),
-                )
-            },
-            || {
-                rayon::join(
-                    || assemble_allele_obs_vec(allele_obs_shards),
-                    || {
-                        rayon::join(
-                            || assemble_cis_alt_vec(cis_alt_shards),
-                            || FusionAccum {
-                                spanning: assemble_disjoint_vec(fusion_spanning_shards),
-                                splits: assemble_disjoint_vec(fusion_splits_shards),
-                            },
-                        )
-                    },
-                )
-            },
-        );
+        let ((clip_clusters, indel_obs), (allele_obs, ((cis_alt_jnc, cis_ref_jnc), fusions))) =
+            rayon::join(
+                || {
+                    rayon::join(
+                        || assemble_disjoint_vec(clip_clusters_shards),
+                        || assemble_disjoint_vec(indel_obs_shards),
+                    )
+                },
+                || {
+                    rayon::join(
+                        || assemble_allele_obs_vec(allele_obs_shards),
+                        || {
+                            rayon::join(
+                                || {
+                                    rayon::join(
+                                        || assemble_cis_alt_vec(cis_alt_shards),
+                                        || assemble_cis_alt_vec(cis_ref_shards),
+                                    )
+                                },
+                                || FusionAccum {
+                                    spanning: assemble_disjoint_vec(fusion_spanning_shards),
+                                    splits: assemble_disjoint_vec(fusion_splits_shards),
+                                },
+                            )
+                        },
+                    )
+                },
+            );
         profile.clip_clusters = clip_clusters;
         profile.indel_obs = indel_obs;
         profile.allele_obs = allele_obs;
         profile.cis_alt_jnc = cis_alt_jnc;
+        profile.cis_ref_jnc = cis_ref_jnc;
         profile.fusions = fusions;
     }
 
@@ -6017,6 +6804,7 @@ impl PendingPostPass {
         profile.fusions = self.take_fusions();
         profile.indel_obs = self.take_indel_obs();
         profile.cis_alt_jnc = self.take_cis_alt();
+        profile.cis_ref_jnc = self.take_cis_ref();
         profile.allele_obs = self.take_allele_obs();
         let jnc_shards = std::mem::take(&mut self.jnc_reach_shards);
         let total_jnc: usize = jnc_shards.iter().map(CompactJncReachMap::len).sum();
@@ -6080,7 +6868,7 @@ pub fn run_single_pass_profile_compact_deferred(
         ));
     }
 
-    let depths = GeneDepthStore::new(idx);
+    let depths = GeneDepthStore::new_with_wasp(idx, tracked.num_wasp_snps());
     let num_microbial_taxa = microbial.map(|m| m.num_taxa()).unwrap_or(0);
     let mut align_cfg = cfg.align.clone();
     align_cfg.allow_circ = false;
@@ -6458,7 +7246,7 @@ pub fn run_single_pass_profile_compact_deferred(
         sharded,
         worker_accs,
         depths,
-        tracked.num_fp_snps,
+        tracked,
         num_microbial_taxa,
         is_paired,
         align_cfg.strand_mode,
@@ -6472,13 +7260,15 @@ pub(crate) fn finalize_deferred_profile(
     sharded: Option<ShardedGlobalAccum>,
     worker_accs: Vec<ChunkAccum>,
     depths: GeneDepthStore,
-    num_fp_snps: usize,
+    tracked: &TrackedSiteIndex,
     num_microbial_taxa: usize,
     is_paired: bool,
     resolved_strand_mode: StrandMode,
     vbem_cfg: &VbemConfig,
     t0: Instant,
 ) -> (ProfileResult<CompactAlleleObsMap>, PendingPostPass) {
+    let num_fp_snps = tracked.num_fp_snps;
+    let wasp_counts = depths.finalize_wasp_counts(tracked);
     if let Some(sharded) = sharded {
         let scalars = sharded.scalars.into_inner().unwrap();
         let shards: Vec<AccumShard> = sharded
@@ -6509,6 +7299,7 @@ pub(crate) fn finalize_deferred_profile(
         let mut fusion_spanning_shards = Vec::with_capacity(shards.len());
         let mut fusion_splits_shards = Vec::with_capacity(shards.len());
         let mut cis_alt_shards = Vec::with_capacity(shards.len());
+        let mut cis_ref_shards = Vec::with_capacity(shards.len());
         let mut jnc_reach_shards = Vec::with_capacity(shards.len());
         let mut allele_obs_shards = Vec::with_capacity(shards.len());
         let mut indel_obs_shards = Vec::with_capacity(shards.len());
@@ -6518,6 +7309,7 @@ pub(crate) fn finalize_deferred_profile(
             fusion_spanning_shards.push(s.fusion_spanning);
             fusion_splits_shards.push(s.fusion_splits);
             cis_alt_shards.push(s.cis_alt_jnc);
+            cis_ref_shards.push(s.cis_ref_jnc);
             jnc_reach_shards.push(s.jnc_reach);
             allele_obs_shards.push(s.allele_obs);
             indel_obs_shards.push(s.indel_obs);
@@ -6528,6 +7320,7 @@ pub(crate) fn finalize_deferred_profile(
             fusion_spanning_shards,
             fusion_splits_shards,
             cis_alt_shards,
+            cis_ref_shards,
             jnc_reach_shards,
             allele_obs_shards,
             indel_obs_shards,
@@ -6555,6 +7348,8 @@ pub(crate) fn finalize_deferred_profile(
                 indel_obs: FxHashMap::default(),
                 jnc_reach: FxHashMap::default(),
                 cis_alt_jnc: CompactCisAltMap::default(),
+                cis_ref_jnc: CompactCisAltMap::default(),
+                wasp_counts,
                 clip_clusters: FxHashMap::default(),
                 fp_counts: scalars.fp_counts,
                 microbial: scalars.microbial,
@@ -6594,6 +7389,7 @@ pub(crate) fn finalize_deferred_profile(
         fusion_spanning_shards: vec![global_acc.fusions.spanning],
         fusion_splits_shards: vec![global_acc.fusions.splits],
         cis_alt_shards: vec![global_acc.cis_alt_jnc],
+        cis_ref_shards: vec![global_acc.cis_ref_jnc],
         jnc_reach_shards: vec![global_acc.jnc_reach],
         allele_obs_shards: vec![global_acc.allele_obs],
         indel_obs_shards: vec![global_acc.indel_obs],
@@ -6621,6 +7417,8 @@ pub(crate) fn finalize_deferred_profile(
             indel_obs: FxHashMap::default(),
             jnc_reach: FxHashMap::default(),
             cis_alt_jnc: CompactCisAltMap::default(),
+            cis_ref_jnc: CompactCisAltMap::default(),
+            wasp_counts,
             clip_clusters: FxHashMap::default(),
             fp_counts: global_acc.fp_counts,
             microbial: global_acc.microbial,

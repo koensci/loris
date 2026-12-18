@@ -331,6 +331,8 @@ fn cell_line_fingerprinting_loh_mixture_novel_and_kinship() {
             indel_obs: Default::default(),
             jnc_reach: Default::default(),
             cis_alt_jnc: Default::default(),
+            cis_ref_jnc: Default::default(),
+            wasp_counts: Default::default(),
             clip_clusters: Default::default(),
             fp_counts,
             microbial: Default::default(),

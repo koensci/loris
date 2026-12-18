@@ -36,11 +36,15 @@ const INDEL_SENTINEL_HALF_I8: i8 = -32;
 /// never terminates early.
 pub const INDEL_X_DROP: i32 = 100;
 
-/// Minimum aligned bases on EACH side of an indel anchor inside the read to emit a confident call.
-pub const MIN_INDEL_FLANK_BP: usize = 8;
+/// Minimum aligned bases on EACH side of a short (`1–5 bp`) indel anchor inside the read
+/// (relaxed to `6 bp` when flanking base quality is high and mismatch-free).
+pub const MIN_INDEL_FLANK_BP: usize = 6;
+/// Minimum aligned bases on EACH side of a `>5 bp` indel anchor inside the read to prevent
+/// read-edge Gotoh alignment-slippage artifacts.
+const MIN_LONG_INDEL_FLANK_BP: usize = 10;
 
 /// Minimum soft-clip length on a mapped read to trigger local indel realignment.
-pub const MIN_SOFTCLIP_FOR_INDEL_RESCUE: u32 = 8;
+pub const MIN_SOFTCLIP_FOR_INDEL_RESCUE: u32 = 5;
 
 const INLINE_ALLELE_CAP: usize = 14;
 
@@ -3543,11 +3547,11 @@ pub(crate) fn realign_oriented_read_for_indels_min_score(
     }
 
     // Also reject high-mismatch alignments outside the indel (> 5% mismatched aligned bases)
+    let mut total_mismatches = 0usize;
     {
         let mut qi_chk = 0usize;
         let mut rj_chk = ref_off0;
         let mut aligned_bases = 0usize;
-        let mut mismatches = 0usize;
         for op in &ops {
             match *op {
                 CigarOp::M(len) => {
@@ -3557,7 +3561,7 @@ pub(crate) fn realign_oriented_read_for_indels_min_score(
                         let rb = ref_slice[rj_chk + k];
                         aligned_bases += 1;
                         if qb != rb && qb != b'N' && rb != b'N' {
-                            mismatches += 1;
+                            total_mismatches += 1;
                         }
                     }
                     qi_chk += l;
@@ -3567,7 +3571,7 @@ pub(crate) fn realign_oriented_read_for_indels_min_score(
                 CigarOp::I(len) => qi_chk += len as usize,
             }
         }
-        if mismatches > (aligned_bases / 20).max(3) {
+        if total_mismatches > (aligned_bases / 20).max(3) {
             return None;
         }
     }
@@ -3603,6 +3607,31 @@ pub(crate) fn realign_oriented_read_for_indels_min_score(
     let mut qi = 0usize;
     let mut rj = ref_off0;
 
+    // Helper: count mismatches in the `win` bases immediately adjacent to an indel anchor
+    // (rejects noisy Gotoh gap-slippage / unannotated-splice overhangs on `>5 bp` indels).
+    let flank_mismatches = |q_left_end: usize, r_left_end: usize, q_right_start: usize, r_right_start: usize, win: usize| -> usize {
+        let mut mm = 0usize;
+        let l_len = win.min(q_left_end).min(r_left_end);
+        for k in 1..=l_len {
+            let qb = oriented_seq[q_left_end - k];
+            let rb = ref_slice[r_left_end - k];
+            if qb != rb && qb != b'N' && rb != b'N' {
+                mm += 1;
+            }
+        }
+        let r_len = win
+            .min(qlen.saturating_sub(q_right_start))
+            .min(ref_slice.len().saturating_sub(r_right_start));
+        for k in 0..r_len {
+            let qb = oriented_seq[q_right_start + k];
+            let rb = ref_slice[r_right_start + k];
+            if qb != rb && qb != b'N' && rb != b'N' {
+                mm += 1;
+            }
+        }
+        mm
+    };
+
     for op in &ops {
         match *op {
             CigarOp::M(len) => {
@@ -3613,58 +3642,34 @@ pub(crate) fn realign_oriented_read_for_indels_min_score(
                 let dlen = len as usize;
                 let left_flank = qi;
                 let right_flank = qlen.saturating_sub(qi);
-                if left_flank >= MIN_INDEL_FLANK_BP
-                    && right_flank >= MIN_INDEL_FLANK_BP
+                let min_flank = if dlen > 5 {
+                    MIN_LONG_INDEL_FLANK_BP
+                } else {
+                    MIN_INDEL_FLANK_BP
+                };
+                if left_flank >= min_flank
+                    && right_flank >= min_flank
                     && rj > 0
                     && rj + dlen < ref_slice.len()
                     && !del_spans_splice_seam(rj, rj + dlen)
                 {
-                    let (key, hlen) = canonicalize_transcript_indel(
-                        chrom_id,
-                        is_pos,
-                        ref_slice,
-                        gpos_slice,
-                        rj,
-                        dlen,
-                        &[],
-                    );
                     let bq_lo = qi.saturating_sub(3);
                     let bq_hi = (qi + 3).min(oriented_qual.len());
                     let mean_bq = mean_phred(&oriented_qual[bq_lo..bq_hi]);
-                    let end_dist = left_flank.min(right_flank) as u32;
-                    indels.push(ExtractedIndel {
-                        key,
-                        score,
-                        mean_bq,
-                        end_dist,
-                        homopolymer_len: hlen,
-                    });
-                }
-                rj += dlen;
-            }
-            CigarOp::I(len) => {
-                let ilen = len as usize;
-                let left_flank = qi;
-                let right_flank = qlen.saturating_sub(qi + ilen);
-                if left_flank >= MIN_INDEL_FLANK_BP
-                    && right_flank >= MIN_INDEL_FLANK_BP
-                    && rj > 0
-                    && rj < ref_slice.len()
-                {
-                    // Check anchor stays inside exon (not across an intron jump)
-                    let contiguous = gpos_slice[rj].abs_diff(gpos_slice[rj - 1]) == 1;
-                    if contiguous {
-                        let ins_seq = &oriented_seq[qi..qi + ilen];
+                    let short_flank_ok = left_flank.min(right_flank) >= 8
+                        || (mean_bq >= 28 && total_mismatches <= 2);
+                    let long_flank_clean = dlen <= 5
+                        || flank_mismatches(qi, rj, qi, rj + dlen, 8) <= 1;
+                    if short_flank_ok && long_flank_clean {
                         let (key, hlen) = canonicalize_transcript_indel(
                             chrom_id,
                             is_pos,
                             ref_slice,
                             gpos_slice,
                             rj,
-                            0,
-                            ins_seq,
+                            dlen,
+                            &[],
                         );
-                        let mean_bq = mean_phred(&oriented_qual[qi..qi + ilen]);
                         let end_dist = left_flank.min(right_flank) as u32;
                         indels.push(ExtractedIndel {
                             key,
@@ -3673,6 +3678,52 @@ pub(crate) fn realign_oriented_read_for_indels_min_score(
                             end_dist,
                             homopolymer_len: hlen,
                         });
+                    }
+                }
+                rj += dlen;
+            }
+            CigarOp::I(len) => {
+                let ilen = len as usize;
+                let left_flank = qi;
+                let right_flank = qlen.saturating_sub(qi + ilen);
+                let min_flank = if ilen > 5 {
+                    MIN_LONG_INDEL_FLANK_BP
+                } else {
+                    MIN_INDEL_FLANK_BP
+                };
+                if left_flank >= min_flank
+                    && right_flank >= min_flank
+                    && rj > 0
+                    && rj < ref_slice.len()
+                {
+                    // Check anchor stays inside exon (not across an intron jump)
+                    let contiguous = gpos_slice[rj].abs_diff(gpos_slice[rj - 1]) == 1;
+                    if contiguous {
+                        let mean_bq = mean_phred(&oriented_qual[qi..qi + ilen]);
+                        let short_flank_ok = left_flank.min(right_flank) >= 8
+                            || (mean_bq >= 28 && total_mismatches <= 2);
+                        let long_flank_clean = ilen <= 5
+                            || flank_mismatches(qi, rj, qi + ilen, rj, 8) <= 1;
+                        if short_flank_ok && long_flank_clean {
+                            let ins_seq = &oriented_seq[qi..qi + ilen];
+                            let (key, hlen) = canonicalize_transcript_indel(
+                                chrom_id,
+                                is_pos,
+                                ref_slice,
+                                gpos_slice,
+                                rj,
+                                0,
+                                ins_seq,
+                            );
+                            let end_dist = left_flank.min(right_flank) as u32;
+                            indels.push(ExtractedIndel {
+                                key,
+                                score,
+                                mean_bq,
+                                end_dist,
+                                homopolymer_len: hlen,
+                            });
+                        }
                     }
                 }
                 qi += ilen;
@@ -3791,7 +3842,7 @@ pub fn alignment_needs_indel_realign(aln: &ReadAlignment) -> bool {
         }
         mm = mm.saturating_add(s.mismatches);
     }
-    mm >= 5
+    mm >= 3
 }
 
 /// Extract a reliable anchor `(node_id, node_offset, oriented_read_pos)` from a mapped alignment.

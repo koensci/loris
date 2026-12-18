@@ -280,7 +280,7 @@ pub fn run_single_pass_joint_compact_deferred(
         dopt.config.validate()?;
     }
 
-    let depths = GeneDepthStore::new(idx);
+    let depths = GeneDepthStore::new_with_wasp(idx, tracked.num_wasp_snps());
     let num_microbial_taxa = microbial.map(|m| m.num_taxa()).unwrap_or(0);
     let mut align_cfg = cfg.align.clone();
     if let Some(ref qcfg) = active_quant {
@@ -1030,7 +1030,7 @@ pub fn run_single_pass_joint_compact_deferred(
         sharded,
         worker_accs,
         depths,
-        tracked.num_fp_snps,
+        tracked,
         num_microbial_taxa,
         is_paired,
         align_cfg.strand_mode,

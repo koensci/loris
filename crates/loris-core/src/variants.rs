@@ -1,7 +1,7 @@
 //! Beta-Binomial SNV/indel variant caller, artifact filtering, guarded `LOW_VAF_NMD_RESCUE`,
 //! `--normal`/`--pon` subtraction, honest tumor-only status tiering, and VCF v4.2 / TSV output.
 
-use crate::ase::find_clustered_and_editing_keys;
+use crate::ase::find_cluster_and_editing_context;
 use crate::error::{LorisError, Result};
 use crate::lann::format::{
     canonical_chrom, decode_base_2bit, LannBinding, MmapAnn, HOTSPOT_FLAG_CANCER_HOTSPOT,
@@ -17,6 +17,7 @@ use flate2::Compression;
 use genomics_core::io::bgzf::BgzfWriter;
 use genomics_core::stats::{betabinom_variant_qual_with_params, chi2_sf};
 use langur_core::align::StrandMode;
+use langur_core::graph::EdgeType;
 use langur_core::index::MmapIndex;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
@@ -274,6 +275,64 @@ fn unstranded_strand_bias_p(fwd: u32, rev: u32) -> f64 {
     chi2_sf(z * z, 1.0)
 }
 
+/// Smooth homopolymer-length-calibrated Beta-Binomial stutter error model `(p_stutter, rho_stutter)`.
+#[inline]
+pub(crate) fn homopolymer_stutter_params(hp: u8, indel_len: usize, base_err: f64, base_rho: f64) -> (f64, f64) {
+    if hp < 4 {
+        return (base_err, base_rho);
+    }
+    let p_1bp: f64 = match hp {
+        4 => 0.012,
+        5 => 0.022,
+        6 => 0.040,
+        7 => 0.055,
+        8 => 0.075,
+        9 => 0.095,
+        _ => 0.120,
+    };
+    let (p_stutter, rho_stutter) = if indel_len <= 1 {
+        let rho = (0.018 + 0.006 * (hp.saturating_sub(3).min(7) as f64)).min(0.060);
+        (p_1bp, rho)
+    } else {
+        let rho = (base_rho + 0.004 * (hp.saturating_sub(3).min(6) as f64)).min(0.040);
+        (p_1bp * 0.25, rho)
+    };
+    (p_stutter.max(base_err), rho_stutter.max(base_rho))
+}
+
+/// Detect canonical `GT..AG` / `GC..AG` (`+` strand) or `CT..AC` / `CT..GC` (`-` strand)
+/// cryptic intron deletion motifs on `>= 10 bp` RNA-seq deletions (allowing ±1 bp left-norm shift).
+#[inline]
+pub(crate) fn is_cryptic_splice_deletion(ref_seq: &str, alt_seq: &str) -> bool {
+    let rb = ref_seq.as_bytes();
+    let ab = alt_seq.as_bytes();
+    if rb.len() <= ab.len() || ab.len() != 1 {
+        return false;
+    }
+    let del_len = rb.len() - 1;
+    if del_len < 10 {
+        return false;
+    }
+    let check_motif = |s: &[u8]| -> bool {
+        if s.len() < 4 {
+            return false;
+        }
+        let f2 = &s[..2];
+        let l2 = &s[s.len() - 2..];
+        ((f2 == b"GT" || f2 == b"GC") && l2 == b"AG")
+            || (f2 == b"CT" && (l2 == b"AC" || l2 == b"GC"))
+    };
+    let del = &rb[1..];
+    if check_motif(del) {
+        return true;
+    }
+    // Check 1-bp right-shifted equivalent (left-normalization shifts `GT..AG` by 1 bp when anchor == last deleted base)
+    if rb[0] == rb[rb.len() - 1] && check_motif(&rb[..rb.len() - 1]) {
+        return true;
+    }
+    false
+}
+
 /// One raw SNV, indel, ITD, or splice-flank candidate extracted from `ProfileResult`
 /// prior to ORF/NMD annotation and final filtering.
 #[derive(Clone, Debug)]
@@ -295,7 +354,9 @@ struct RawVariantCandidate {
     homopolymer_len: u8,
     overlapping_gene_tie: bool,
     is_clustered_snv: bool,
+    is_dense_clustered_snv: bool,
     is_adar_cluster: bool,
+    is_dense_adar_cluster: bool,
     gnomad_af: Option<f32>,
     is_redi: bool,
     hotspot_label: Option<String>,
@@ -357,7 +418,9 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                            homopolymer_len: u8,
                            overlapping_gene_tie: bool,
                            is_clustered_snv: bool,
+                           is_dense_clustered_snv: bool,
                            is_adar_cluster: bool,
+                           is_dense_adar_cluster: bool,
                            splice_flank_gene_id: Option<u32>,
                            is_canonical_splice_flank: bool|
      -> RawVariantCandidate {
@@ -390,11 +453,10 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
 
         if let (Some(a), Some(b)) = (ann, binding) {
             if let Some(aid) = b.lidx_to_ann_chrom[chrom_id as usize] {
+                gnomad_af =
+                    a.find_gnomad_variant_af(aid, pos, ref_seq.as_bytes(), alt_seq.as_bytes());
                 if !is_indel && alt_seq.len() == 1 {
                     let ab = alt_seq.as_bytes()[0];
-                    if let Some(g) = a.lookup_gnomad(aid, pos, ab) {
-                        gnomad_af = Some(g.af_popmax);
-                    }
                     if a.lookup_redi(aid, pos, ab).is_some() {
                         is_redi = true;
                     }
@@ -444,7 +506,9 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
             homopolymer_len,
             overlapping_gene_tie,
             is_clustered_snv,
+            is_dense_clustered_snv,
             is_adar_cluster,
+            is_dense_adar_cluster,
             gnomad_af,
             is_redi,
             hotspot_label,
@@ -512,6 +576,8 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                     obs.overlapping_gene_obs > 0,
                     false,
                     false,
+                    false,
+                    false,
                     None,
                     false,
                 ));
@@ -549,6 +615,8 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                     false,
                     false,
                     false,
+                    false,
+                    false,
                     None,
                     false,
                 ));
@@ -572,7 +640,7 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
         });
 
         // 1. Call SNVs from sparse canonical genomic allele_obs (runs on calling thread)
-        let (clustered_35bp, adar_150bp) = find_clustered_and_editing_keys(idx, profile);
+        let cluster_ctx = find_cluster_and_editing_context(idx, profile);
         profile.allele_obs.for_each_summary(cfg.min_alt, |key, obs| {
             let (cid, pos) = unpack_genomic_key(key);
             let best_cnt = obs.best_cnt;
@@ -600,8 +668,10 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                 obs.best_uniq_starts,
                 1,
                 obs.overlapping_gene_obs > 0,
-                clustered_35bp.contains(&key),
-                adar_150bp.contains(&key),
+                cluster_ctx.clustered_35bp.contains(&key),
+                cluster_ctx.dense_clustered_35bp.contains(&key),
+                cluster_ctx.adar_150bp.contains(&key),
+                cluster_ctx.dense_adar_150bp.contains(&key),
                 None,
                 false,
             ));
@@ -654,6 +724,8 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
                 false,
                 false,
                 false,
+                false,
+                false,
                 Some(sf.gene_id),
                 sf.is_canonical_gt_ag,
             ));
@@ -667,6 +739,117 @@ pub fn extract_variant_candidates<A: AlleleObsStore>(
     }
 }
 
+/// Build per-chromosome sorted 1-based genomic coordinates of all internal annotated splice
+/// boundaries (`left_edge != SL` or `right_edge != RS`) from `.lidx v2`.
+fn build_lidx_splice_boundaries(idx: &MmapIndex) -> Vec<Vec<u32>> {
+    let chroms = idx.chroms();
+    let genes = idx.genes();
+    let mut by_chrom: Vec<Vec<u32>> = vec![Vec::new(); chroms.len()];
+    for (cid, c) in chroms.iter().enumerate() {
+        let g_start = c.first_gene as usize;
+        let g_end = g_start + c.num_genes as usize;
+        let out = &mut by_chrom[cid];
+        for (gid, g) in genes[g_start..g_end].iter().enumerate() {
+            let gid = (g_start + gid) as u32;
+            let is_pos = g.is_pos_strand();
+            for nd in idx.gene_nodes(gid) {
+                if nd.len == 0 {
+                    continue;
+                }
+                let nd_start = nd.genomic_coord;
+                let nd_end = nd.genomic_coord + nd.len - 1;
+                let left_is_splice = nd.left_edge() != EdgeType::SL;
+                let right_is_splice = nd.right_edge() != EdgeType::RS;
+                if is_pos {
+                    if left_is_splice {
+                        out.push(nd_start);
+                    }
+                    if right_is_splice {
+                        out.push(nd_end);
+                    }
+                } else {
+                    if left_is_splice {
+                        out.push(nd_end);
+                    }
+                    if right_is_splice {
+                        out.push(nd_start);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+    by_chrom
+}
+
+/// Minimum genomic distance from `[pos, end_pos]` (1-based inclusive) to any sorted splice boundary.
+#[inline]
+fn min_dist_to_splice_boundary(bounds: &[u32], pos: u32, end_pos: u32) -> u32 {
+    if bounds.is_empty() {
+        return u32::MAX;
+    }
+    let i = bounds.partition_point(|&b| b < pos);
+    if i < bounds.len() && bounds[i] <= end_pos {
+        return 0;
+    }
+    let mut best = u32::MAX;
+    if i < bounds.len() {
+        best = best.min(bounds[i].saturating_sub(end_pos));
+    }
+    if i > 0 {
+        best = best.min(pos.saturating_sub(bounds[i - 1]));
+    }
+    best
+}
+
+/// Build merged per-chromosome 1-based intervals of `.lidx v2` 3'-terminal / single-exon nodes
+/// (`gene.num_nodes == 1 || right_edge in {RS, SR}`) used as a zero-GTF proxy for 3'-UTR / non-coding
+/// exons when `--gtf` is omitted.
+fn build_lidx_terminal_exon_intervals(idx: &MmapIndex) -> Vec<Vec<(u32, u32)>> {
+    let chroms = idx.chroms();
+    let genes = idx.genes();
+    let mut by_chrom: Vec<Vec<(u32, u32)>> = vec![Vec::new(); chroms.len()];
+    for (cid, c) in chroms.iter().enumerate() {
+        let g_start = c.first_gene as usize;
+        let g_end = g_start + c.num_genes as usize;
+        let mut ivs: Vec<(u32, u32)> = Vec::new();
+        for (gid, g) in genes[g_start..g_end].iter().enumerate() {
+            let gid = (g_start + gid) as u32;
+            let single_exon = g.num_nodes <= 1;
+            for nd in idx.gene_nodes(gid) {
+                if nd.len == 0 {
+                    continue;
+                }
+                if single_exon || matches!(nd.right_edge(), EdgeType::RS | EdgeType::SR) {
+                    ivs.push((nd.genomic_coord, nd.genomic_coord + nd.len - 1));
+                }
+            }
+        }
+        ivs.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ivs.len());
+        for (s, e) in ivs {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(1) {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        by_chrom[cid] = merged;
+    }
+    by_chrom
+}
+
+#[inline]
+fn pos_in_intervals(ivs: &[(u32, u32)], pos: u32) -> bool {
+    let i = ivs.partition_point(|&(s, _)| s <= pos);
+    i > 0 && pos <= ivs[i - 1].1
+}
+
 /// Annotate staged variant candidates with `OrfAnnotator`, evaluate filters and status tiers,
 /// sort deterministically, and apply the clustered-indel filter.
 pub fn finalize_variant_candidates(
@@ -678,6 +861,12 @@ pub fn finalize_variant_candidates(
     let chroms = idx.chroms();
     let is_unstranded = staged.is_unstranded;
     let has_normal_set = staged.has_normal_set;
+    let splice_bounds = build_lidx_splice_boundaries(idx);
+    let terminal_exon_ivs = if orf.is_none() {
+        Some(build_lidx_terminal_exon_intervals(idx))
+    } else {
+        None
+    };
 
     let finalize_one = |cand: RawVariantCandidate| -> VariantCall {
         let cname = idx.get_str(chroms[cand.chrom_id as usize].name).to_owned();
@@ -716,63 +905,273 @@ pub fn finalize_variant_candidates(
             && !cand.in_normal
             && cand.gnomad_af.is_none_or(|af| af < cfg.germline_gnomad_af);
 
-        let is_hotspot = (cand.hotspot_flags
-            & (HOTSPOT_FLAG_CANCER_HOTSPOT | HOTSPOT_FLAG_CLINVAR_PATH | HOTSPOT_FLAG_CIVIC))
-            != 0;
+        // Separate curated somatic cancer hotspots (CancerHotspots / CIViC) from Mendelian ClinVar
+        // pathogenic entries so poly-A/T RT stutter at ClinVar homopolymer frameshift loci never
+        // bypasses HOMOPOLYMER_INDEL / SPLICE_EDGE_INDEL / low-VAF artifact gates.
+        let is_cancer_hotspot =
+            (cand.hotspot_flags & (HOTSPOT_FLAG_CANCER_HOTSPOT | HOTSPOT_FLAG_CIVIC)) != 0;
+        let is_clinvar_path = (cand.hotspot_flags & HOTSPOT_FLAG_CLINVAR_PATH) != 0;
+        let is_hotspot = is_cancer_hotspot || is_clinvar_path;
         let is_common_gnomad = cand
             .gnomad_af
             .is_some_and(|af| af >= cfg.germline_gnomad_af);
 
         let mut filters: Vec<&'static str> = Vec::new();
+        let push_filter = |filters: &mut Vec<&'static str>, tag: &'static str| {
+            if !filters.contains(&tag) {
+                filters.push(tag);
+            }
+        };
         let min_dp_req = if cand.is_canonical_splice_flank {
             cfg.min_dp.min(5).max(cfg.min_alt)
         } else {
             cfg.min_dp
         };
         if cand.dp < min_dp_req {
-            filters.push("LOW_DP");
+            push_filter(&mut filters, "LOW_DP");
         }
         if cand.alt_count < cfg.min_alt
             || (cand.is_indel
-                && !is_hotspot
+                && !is_cancer_hotspot
                 && cand.vaf < 0.15
                 && (cand.alt_count < cfg.min_low_vaf_indel_alt || cand.unique_starts < 3))
         {
-            filters.push("LOW_ALT");
+            push_filter(&mut filters, "LOW_ALT");
         }
         if cand.vaf < cfg.min_vaf && !qualifies_nmd_rescue {
-            filters.push("LOW_VAF");
+            push_filter(&mut filters, "LOW_VAF");
         }
         if cand.qual < cfg.min_qual {
-            filters.push("LOW_QUAL");
+            push_filter(&mut filters, "LOW_QUAL");
         }
         if cand.mean_bq < cfg.min_mean_bq {
-            filters.push("LOW_BQ");
+            push_filter(&mut filters, "LOW_BQ");
         }
         if cand.mean_end_dist < cfg.min_mean_end_dist {
-            filters.push("END_BIAS");
+            push_filter(&mut filters, "END_BIAS");
         }
         if cand.unique_starts < cfg.min_unique_starts {
-            filters.push("PCR_STACK");
+            push_filter(&mut filters, "PCR_STACK");
         }
+
+        // Determine whether the site is in 3'-UTR / non-coding (exact when --gtf is provided;
+        // .lidx v2 3'-terminal / single-exon fallback when --gtf is omitted).
+        let is_noncoding_or_3utr = if orf.is_some() {
+            matches!(
+                orf_ann.consequence,
+                CodingConsequence::Utr3
+                    | CodingConsequence::NonCoding
+                    | CodingConsequence::Intronic
+                    | CodingConsequence::Intergenic
+            )
+        } else {
+            terminal_exon_ivs
+                .as_ref()
+                .and_then(|v| v.get(cand.chrom_id as usize))
+                .is_some_and(|ivs| pos_in_intervals(ivs, cand.pos))
+        };
+
+        // VAF-tiered escalation for low-VAF non-cancer-hotspot SNVs to suppress 5-20% VAF
+        // RT/deamination/cross-contamination noise while preserving high-VAF & hotspot recall.
+        // Note: VAF < 0.18 low-support gates apply even at common gnomAD loci because a VAF < 0.10
+        // alt=3-5 call at a polymorphic site is overwhelmingly cross-sample bleed-through.
+        if !cand.is_indel
+            && !is_cancer_hotspot
+            && !qualifies_nmd_rescue
+            && !cand.is_canonical_splice_flank
+        {
+            if cand.vaf < 0.10 {
+                if cand.alt_count < 6 {
+                    push_filter(&mut filters, "LOW_ALT");
+                }
+                if cand.unique_starts < 5 {
+                    push_filter(&mut filters, "PCR_STACK");
+                }
+                if cand.qual < 30.0 {
+                    push_filter(&mut filters, "LOW_QUAL");
+                }
+                if cand.mean_end_dist < 12.0 {
+                    push_filter(&mut filters, "END_BIAS");
+                }
+                if cand.mean_bq < 28.0 {
+                    push_filter(&mut filters, "LOW_BQ");
+                }
+                if is_unstranded && cand.alt_count >= 5 && (cand.alt_fwd == 0 || cand.alt_rev == 0)
+                {
+                    push_filter(&mut filters, "STRAND_BIAS");
+                }
+            } else if cand.vaf < 0.18 {
+                if cand.alt_count < 4 {
+                    push_filter(&mut filters, "LOW_ALT");
+                }
+                if cand.unique_starts < 3 {
+                    push_filter(&mut filters, "PCR_STACK");
+                }
+                if cand.mean_end_dist < 10.0 {
+                    push_filter(&mut filters, "END_BIAS");
+                }
+            }
+            // Non-coding / 3'UTR (or .lidx 3'-terminal/single-exon) low-VAF (< 20%) sites carry
+            // the majority of unannotated editing & RT FPs.
+            if !is_common_gnomad && is_noncoding_or_3utr && cand.vaf < 0.20 {
+                if cand.alt_count < 5 {
+                    push_filter(&mut filters, "LOW_ALT");
+                }
+                if cand.unique_starts < 4 {
+                    push_filter(&mut filters, "PCR_STACK");
+                }
+                if cand.mean_end_dist < 12.0 {
+                    push_filter(&mut filters, "END_BIAS");
+                }
+            }
+        }
+
         let indel_len = cand.ref_seq.len().abs_diff(cand.alt_seq.len());
-        let fails_homopolymer = cand.is_indel
-            && ((cand.homopolymer_len >= 4 && cand.vaf < 0.25)
-                || (indel_len == 1
-                    && cand.homopolymer_len >= 6
-                    && cand.vaf < 0.40
-                    && !is_hotspot
-                    && !is_common_gnomad));
+        // Calibrated Beta-Binomial homopolymer stutter error model scaling smoothly with HP run length:
+        // recovers clean HP=4..5 het indels while rejecting HP>=6..16 poly-A/T slippage artifacts.
+        let fails_homopolymer = if cand.is_indel
+            && cand.homopolymer_len >= 4
+            && !is_cancer_hotspot
+            && !is_common_gnomad
+        {
+            let (p_stutter, rho_stutter) = homopolymer_stutter_params(
+                cand.homopolymer_len,
+                indel_len,
+                cfg.indel_err_rate,
+                cfg.err_rho,
+            );
+            let hp_qual = betabinom_variant_qual(cand.alt_count, cand.dp, p_stutter, rho_stutter);
+            hp_qual < cfg.min_qual
+                || cand.vaf < (p_stutter * 2.2).max(0.16)
+                || (cand.homopolymer_len >= 6 && indel_len == 1 && cand.vaf < 0.38)
+                || (cand.homopolymer_len >= 9
+                    && indel_len == 1
+                    && (cand.vaf < 0.42 || cand.unique_starts < 4))
+        } else {
+            false
+        };
         if fails_homopolymer {
-            filters.push("HOMOPOLYMER_INDEL");
+            push_filter(&mut filters, "HOMOPOLYMER_INDEL");
         }
+
+        // Splice-edge indel artifact filter: alternative 3'/5' splice sites (NAGNAG / A3SS / A5SS)
+        // frequently realign as 1-15 bp indels within <= 5 bp of an annotated exon boundary.
+        if cand.is_indel
+            && !is_cancer_hotspot
+            && !is_common_gnomad
+            && !cand.is_canonical_splice_flank
+        {
+            let end_pos = cand
+                .pos
+                .saturating_add(cand.ref_seq.len().saturating_sub(1) as u32);
+            let splice_dist = splice_bounds
+                .get(cand.chrom_id as usize)
+                .map_or(u32::MAX, |b| min_dist_to_splice_boundary(b, cand.pos, end_pos));
+            if (splice_dist <= 5 && cand.vaf < 0.25) || (splice_dist <= 2 && cand.vaf < 0.45) {
+                push_filter(&mut filters, "SPLICE_EDGE_INDEL");
+            }
+        }
+
+        // VAF-tiered low-VAF (< 20%) RNA indel quality escalation (cuts alignment-slippage and
+        // low-support artifacts while preserving clean deep somatic indels and hotspots).
+        if cand.is_indel
+            && !is_cancer_hotspot
+            && !is_common_gnomad
+            && !qualifies_nmd_rescue
+            && !cand.is_canonical_splice_flank
+            && cand.vaf < 0.20
+        {
+            if cand.vaf < 0.10 {
+                if cand.alt_count < 8 {
+                    push_filter(&mut filters, "LOW_ALT");
+                }
+                if cand.unique_starts < 6 {
+                    push_filter(&mut filters, "PCR_STACK");
+                }
+                if cand.qual < 40.0 {
+                    push_filter(&mut filters, "LOW_QUAL");
+                }
+            } else {
+                if cand.alt_count < 5 {
+                    push_filter(&mut filters, "LOW_ALT");
+                }
+                if cand.unique_starts < 4 {
+                    push_filter(&mut filters, "PCR_STACK");
+                }
+            }
+            if cand.mean_end_dist < 12.0 {
+                push_filter(&mut filters, "END_BIAS");
+            }
+            if is_unstranded && (cand.alt_fwd == 0 || cand.alt_rev == 0) {
+                push_filter(&mut filters, "STRAND_BIAS");
+            }
+        }
+
+        // >5 bp indel verification: reject cryptic canonical GT..AG / CT..AC intron deletions and
+        // weakly supported / edge-biased >5 bp alignment-slippage artifacts.
+        if cand.is_indel && indel_len > 5 && !is_cancer_hotspot && !is_common_gnomad {
+            if is_cryptic_splice_deletion(&cand.ref_seq, &cand.alt_seq) && cand.vaf < 0.35 {
+                push_filter(&mut filters, "SPLICE_ARTIFACT");
+            }
+            if cand.mean_end_dist < 12.0 {
+                push_filter(&mut filters, "END_BIAS");
+            }
+            if cand.vaf < 0.20 {
+                if cand.alt_count < 6 {
+                    push_filter(&mut filters, "LOW_ALT");
+                }
+                if cand.unique_starts < 4 {
+                    push_filter(&mut filters, "PCR_STACK");
+                }
+                if cand.mean_end_dist < 15.0 {
+                    push_filter(&mut filters, "END_BIAS");
+                }
+                if is_unstranded && (cand.alt_fwd == 0 || cand.alt_rev == 0) {
+                    push_filter(&mut filters, "STRAND_BIAS");
+                }
+            }
+        }
+
+        // Exempt high-confidence clonal SNVs (true germline/somatic haplotypes) from blind
+        // geometric clustering unless they sit inside a dense repeat/Alu hyper-editing island
+        // or high-VAF (>= 65%) non-coding/3'-terminal paralog/Alu cross-mapping artifact.
+        // Note: without `--gtf`, multi-exon lncRNAs/pseudogenes cannot be distinguished from CDS,
+        // so high-VAF (> 0.65) and ADAR-cluster coding exemptions require confirmed coding ORF.
+        let is_confirmed_coding = orf.is_some() && !is_noncoding_or_3utr;
+        let is_clonal_clean_snv = !cand.is_indel
+            && cand.vaf >= 0.35
+            && cand.qual >= 80.0
+            && cand.unique_starts >= 4
+            && cand.mean_end_dist >= 15.0
+            && cand.mean_bq >= 28.0
+            && (!is_unstranded || (cand.alt_fwd >= 1 && cand.alt_rev >= 1));
+        let exempt_clustered_snv = is_clonal_clean_snv
+            && !cand.is_dense_clustered_snv
+            && !cand.is_adar_cluster
+            && ((0.35..=0.65).contains(&cand.vaf)
+                || (is_confirmed_coding && cand.unique_starts >= 6));
+        let exempt_adar_cluster = is_clonal_clean_snv
+            && is_confirmed_coding
+            && cand.vaf >= 0.40
+            && cand.qual >= 100.0
+            && !cand.is_dense_adar_cluster;
+
+        let fails_adar_cluster = !cand.is_redi
+            && cand.is_adar_cluster
+            && !is_hotspot
+            && !is_common_gnomad
+            && !exempt_adar_cluster;
         if cand.is_redi {
-            filters.push("RNA_EDIT");
-        } else if cand.is_adar_cluster && !is_hotspot && !is_common_gnomad {
-            filters.push("RNA_EDIT_CLUSTER");
+            push_filter(&mut filters, "RNA_EDIT");
+        } else if fails_adar_cluster {
+            push_filter(&mut filters, "RNA_EDIT_CLUSTER");
         }
-        if cand.is_clustered_snv && !is_hotspot && !is_common_gnomad {
-            filters.push("CLUSTERED_SNV");
+        if cand.is_clustered_snv
+            && !is_hotspot
+            && !is_common_gnomad
+            && !exempt_clustered_snv
+        {
+            push_filter(&mut filters, "CLUSTERED_SNV");
         }
         if is_unstranded
             && !is_hotspot
@@ -784,16 +1183,16 @@ pub fn finalize_variant_candidates(
                 k == 0 || (n >= 20 && (k as f64) / (n as f64) < 0.05)
             }
         {
-            filters.push("STRAND_BIAS");
+            push_filter(&mut filters, "STRAND_BIAS");
         }
         if cand.in_pon {
-            filters.push("IN_PON");
+            push_filter(&mut filters, "IN_PON");
         }
         if cand.in_normal {
-            filters.push("GERMLINE_NORMAL");
+            push_filter(&mut filters, "GERMLINE_NORMAL");
         }
 
-        let status = if cand.is_redi || (cand.is_adar_cluster && !is_hotspot && !is_common_gnomad) {
+        let status = if cand.is_redi || fails_adar_cluster {
             VariantStatus::RnaEdit
         } else if cand.in_normal || (is_common_gnomad && !is_hotspot) {
             VariantStatus::LikelyGermline
@@ -908,9 +1307,10 @@ pub fn finalize_variant_candidates(
             max_nb_alt = max_nb_alt.max(nb.alt_count);
             k += 1;
         }
-        let high_conf_dominant = c.vaf >= 0.35
-            && c.qual >= 80.0
-            && c.unique_starts >= 4
+        let high_conf_dominant = c.vaf >= 0.28
+            && c.qual >= 60.0
+            && c.unique_starts >= 3
+            && c.mean_end_dist >= 12.0
             && c.alt_count >= max_nb_alt;
         let clonal_hom = c.vaf >= 0.80 && c.qual >= 80.0 && c.unique_starts >= 4;
         if has_nb
@@ -1027,7 +1427,9 @@ pub fn write_variants_vcf_gz(
     writeln!(w, "##FILTER=<ID=LOW_BQ,Description=\"Mean base quality below threshold\">")?;
     writeln!(w, "##FILTER=<ID=END_BIAS,Description=\"Mean distance from read end < 8 bp\">")?;
     writeln!(w, "##FILTER=<ID=PCR_STACK,Description=\"Distinct fragment starts < 2\">")?;
-    writeln!(w, "##FILTER=<ID=HOMOPOLYMER_INDEL,Description=\"Low-VAF indel in >= 4 bp homopolymer or tandem repeat\">")?;
+    writeln!(w, "##FILTER=<ID=HOMOPOLYMER_INDEL,Description=\"Indel failing homopolymer-length-calibrated Beta-Binomial stutter model\">")?;
+    writeln!(w, "##FILTER=<ID=SPLICE_EDGE_INDEL,Description=\"Indel immediately adjacent to an annotated splice boundary (alternative 3'/5' splice-site alignment artifact)\">")?;
+    writeln!(w, "##FILTER=<ID=SPLICE_ARTIFACT,Description=\"Low-VAF >= 10 bp deletion with canonical GT..AG/CT..AC cryptic splice motif\">")?;
     writeln!(w, "##FILTER=<ID=RNA_EDIT,Description=\"Known REDIportal RNA editing site\">")?;
     writeln!(w, "##FILTER=<ID=RNA_EDIT_CLUSTER,Description=\"Clustered A>G or T>C ADAR1 dsRNA editing site\">")?;
     writeln!(w, "##FILTER=<ID=CLUSTERED_SNV,Description=\">= 3 clustered SNVs within 35 bp (repeat/paralog artifact)\">")?;

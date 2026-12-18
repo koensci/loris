@@ -328,6 +328,9 @@ pub struct CnvConfig {
     pub amplicon_min_peak_z: f64,
     /// Minimum per-gene `z_expr` to join a focal amplicon cluster (default `2.0`).
     pub amplicon_gene_z: f64,
+    /// Optional inferred genetic sex (`Some(true)` = XY male hemizygous `chrX`,
+    /// `Some(false)` = XX female, `None` = infer conservatively from `chrX` het density).
+    pub inferred_sex_male: Option<bool>,
 }
 
 impl Default for CnvConfig {
@@ -346,6 +349,7 @@ impl Default for CnvConfig {
             amplicon_min_genes: 2,
             amplicon_min_peak_z: 3.8,
             amplicon_gene_z: 2.0,
+            inferred_sex_male: None,
         }
     }
 }
@@ -417,6 +421,9 @@ pub struct CnvResult {
     pub amplicons: Vec<FocalAmplicon>,
 }
 
+/// Standard GRCh38 `chrX` centromere midpoint (1-based).
+const GRCH38_CHRX_CENTROMERE: u32 = 60_600_000;
+
 /// Standard GRCh38 autosomal centromere midpoints (1-based), backed by `genomics_qc::sex::grch38_centromere`.
 pub(crate) fn grch38_centromere(autosome_num: u32) -> Option<u32> {
     if !(1..=22).contains(&autosome_num) {
@@ -454,7 +461,7 @@ fn is_builtin_masked_loci(canon_chrom: &str, pos: u32) -> bool {
     builtin_masked_loci_label(canon_chrom, pos).is_some()
 }
 
-/// Filter tandem housekeeping / immune / histone gene clusters that create false focal amplicons.
+/// Filter tandem housekeeping / immune / histone / rRNA / translation clusters that create false focal amplicons.
 fn is_housekeeping_or_immune_gene(gene_name: &str) -> bool {
     let g = gene_name.to_ascii_uppercase();
     g.starts_with("RPL")
@@ -479,9 +486,33 @@ fn is_housekeeping_or_immune_gene(gene_name: &str) -> bool {
         || g.starts_with("SNOR")
         || g.starts_with("RNU")
         || g.starts_with("RN7")
+        || g.starts_with("RNA5-8S")
+        || g.starts_with("5_8S_RRNA")
         || g.starts_with("MT1")
         || g.starts_with("MT2A")
         || g.starts_with("KRT")
+        || g.starts_with("EEF1")
+        || g.starts_with("TMSB")
+        || matches!(
+            g.as_str(),
+            "ACTB"
+                | "ACTG1"
+                | "GAPDH"
+                | "GAPDH-AS1"
+                | "B2M"
+                | "TPT1"
+                | "FTH1"
+                | "FTL"
+                | "UBA52"
+                | "PPIA"
+                | "RACK1"
+                | "MALAT1"
+                | "NEAT1"
+                | "OAZ1"
+                | "EEF2"
+                | "PFN1"
+                | "CD74"
+        )
 }
 
 #[derive(Clone, Debug)]
@@ -489,6 +520,7 @@ struct GeneObs {
     chrom_id: u32,
     chrom_name: String,
     arm: String,
+    is_chrx: bool,
     start: u32,
     end: u32,
     mid: u32,
@@ -501,7 +533,7 @@ struct GeneObs {
     amp_log2r: Option<f64>,
     /// Unmasked biallelic het SNPs `(alt_count, total_dp)` inside this gene.
     het_snps: Vec<(u32, u32)>,
-    /// Count of high-confidence `HomAlt` SNPs (`VAF > 0.96`, `DP >= min_baf_dp`) inside this gene.
+    /// Count of high-confidence `HomAlt` SNPs (`VAF > 0.96`, `DP >= 20`, `unique_starts >= 3`) inside this gene.
     hom_alt_snps: usize,
     is_masked_cluster: bool,
 }
@@ -602,7 +634,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         .map(|b| b.mode)
         .unwrap_or(BaselineMode::SingleSampleTumorOnly);
 
-    // 1. Collect per-gene observations on included autosomal chromosomes
+    // 1. Collect per-gene observations on included autosomal chromosomes + sex-aware chrX (for AR/Xq12 amps)
     let mut gene_obs: Vec<GeneObs> = Vec::new();
     let mut gene_by_chrom: FxHashMap<u32, Vec<(u32, u32, usize)>> = FxHashMap::default();
 
@@ -610,12 +642,13 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         let cname = idx.get_str(chroms[g.chrom_id as usize].name);
         let canon = canonical_chrom(cname);
         let auto_num = canon.parse::<u32>().ok().filter(|&n| (1..=22).contains(&n));
+        let is_chrx = canon == "X";
 
         if has_human_autosomes {
-            if auto_num.is_none() {
+            if auto_num.is_none() && !is_chrx {
                 continue;
             }
-        } else if canon == "X" || canon == "Y" || canon == "M" {
+        } else if canon == "Y" || canon == "M" {
             continue;
         }
 
@@ -631,6 +664,16 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
                 }
             } else {
                 format!("{n}q")
+            }
+        } else if is_chrx {
+            let cen = {
+                let c = genomics_qc::sex::grch38_centromere("X");
+                if c > 0 { c } else { GRCH38_CHRX_CENTROMERE }
+            };
+            if mid < cen {
+                "Xp".to_owned()
+            } else {
+                "Xq".to_owned()
             }
         } else {
             format!("{canon}_arm")
@@ -673,6 +716,7 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
             chrom_id: g.chrom_id,
             chrom_name: cname.to_owned(),
             arm,
+            is_chrx,
             start,
             end,
             mid,
@@ -706,8 +750,10 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
     // 2. Attach unmasked autosomal het SNPs and high-confidence HomAlt SNPs to covering genes
     // Filter out clustered repeat/hyper-editing artifacts and ADAR1 A>G/T>C editing clusters.
     let (clustered_35bp, adar_150bp) = find_clustered_and_editing_keys(idx, profile);
+    let has_gnomad_db = ann.is_some_and(|a| !a.gnomad_snps().is_empty());
     let mut total_het_snps = 0usize;
     let mut total_hom_alt_snps = 0usize;
+    let mut baf_site_dps: Vec<u32> = Vec::new();
 
     profile.allele_obs.for_each_summary(2, |gkey, obs| {
         if clustered_35bp.contains(&gkey) {
@@ -794,12 +840,30 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         };
         if is_het {
             gene_obs[gi].het_snps.push((best_cnt, dp));
-            total_het_snps += 1;
-        } else if vaf >= 0.96 && ref_cnt <= 1 {
+            if !gene_obs[gi].is_chrx {
+                total_het_snps += 1;
+                baf_site_dps.push(dp);
+            }
+        } else if vaf >= 0.96
+            && ref_cnt <= 1
+            && dp >= 20
+            && obs.best_uniq_starts >= 3
+            && (!has_gnomad_db || is_confirmed_common_snp)
+        {
             gene_obs[gi].hom_alt_snps += 1;
-            total_hom_alt_snps += 1;
+            if !gene_obs[gi].is_chrx {
+                total_hom_alt_snps += 1;
+                baf_site_dps.push(dp);
+            }
         }
     });
+
+    let med_baf_dp: u32 = if baf_site_dps.is_empty() {
+        30
+    } else {
+        baf_site_dps.sort_unstable();
+        baf_site_dps[baf_site_dps.len() / 2]
+    };
 
     // Extract calibrated `(p0, rho)` from ASE (or sane defaults)
     let baf_null_p0 = ase.map(|a| a.null_alt_frac).unwrap_or(0.495).clamp(0.45, 0.55);
@@ -810,12 +874,19 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         0.5
     };
 
-    // 3. Initial median centering of `log2R` across all expressed autosomal genes
+    // 3. Initial median centering of `log2R` strictly across expressed AUTOSOMAL genes
     let mut all_expr_vals: Vec<f64> = gene_obs
         .iter()
-        .filter(|g| g.has_expr)
+        .filter(|g| g.has_expr && !g.is_chrx)
         .map(|g| g.log2r)
         .collect();
+    if all_expr_vals.is_empty() {
+        all_expr_vals = gene_obs
+            .iter()
+            .filter(|g| g.has_expr)
+            .map(|g| g.log2r)
+            .collect();
+    }
     let global_med = median_f64(&mut all_expr_vals);
     for g in &mut gene_obs {
         if g.has_expr {
@@ -827,8 +898,8 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
     }
 
     // 4. BAF-anchored diploid re-centering & empirical CNV BAF dispersion calibration:
-    // Group genes by chromosome arm first so we can identify balanced diploid arms without
-    // letting a single gene-dense outlier arm (e.g. chr19p) anchor the entire genome.
+    // Group genes by chromosome arm first so we can identify balanced diploid autosomal arms without
+    // letting a single gene-dense outlier arm (e.g. chr19p) or sex-biased chrX anchor the genome.
     let mut arm_groups: FxHashMap<(u32, String), Vec<usize>> = FxHashMap::default();
     for (gi, g) in gene_obs.iter().enumerate() {
         arm_groups
@@ -844,9 +915,14 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         key: (u32, String),
         med_dev: f64,
         non_loh: bool,
+        n_het: usize,
+        n_hom: usize,
     }
     let mut arm_baf_summaries: Vec<ArmBafSummary> = Vec::with_capacity(arm_groups.len());
     for (key, idxs) in &arm_groups {
+        if idxs.first().is_some_and(|&gi| gene_obs[gi].is_chrx) {
+            continue;
+        }
         let mut devs: Vec<f64> = Vec::new();
         let mut arm_hom_alt = 0usize;
         for &gi in idxs {
@@ -867,12 +943,14 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
                 key: key.clone(),
                 med_dev,
                 non_loh,
+                n_het: devs.len(),
+                n_hom: arm_hom_alt,
             });
         }
     }
     arm_baf_summaries.sort_by(|a, b| a.med_dev.total_cmp(&b.med_dev));
 
-    // Identify all balanced diploid-like arms (`med_dev <= 0.125`, strictly below a true 2:1 gain
+    // Identify all balanced diploid-like autosomal arms (`med_dev <= 0.125`, strictly below a true 2:1 gain
     // arm at ~0.167) so gene-dense outlier arms like chr19p never dominate diploid centering or
     // bias empirical BAF dispersion calibration.
     let diploid_anchor_keys: Vec<(u32, String)> = arm_baf_summaries
@@ -944,27 +1022,82 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         0.0
     };
 
+    // Sex-aware chrX arm re-centering: when XY male (1-copy chrX) or compared against a
+    // sex-mismatched baseline, center chrX expression by its own non-amplicon median so whole-chrX
+    // dosage differences do not trigger false HemDel while focal Xq12 AR amplifications stand out.
+    {
+        let mut chrx_lrs: Vec<f64> = gene_obs
+            .iter()
+            .filter(|g| g.is_chrx && g.has_expr)
+            .map(|g| g.log2r)
+            .collect();
+        if chrx_lrs.len() >= 15 {
+            let chrx_med = median_f64(&mut chrx_lrs);
+            let should_recenter_chrx = cfg.inferred_sex_male == Some(true)
+                || (matches!(
+                    baseline_mode,
+                    BaselineMode::External | BaselineMode::CohortMedian
+                ) && chrx_med.abs() >= 0.35);
+            if should_recenter_chrx {
+                for g in &mut gene_obs {
+                    if g.is_chrx {
+                        if g.has_expr {
+                            g.log2r -= chrx_med;
+                        }
+                        if let Some(ref mut alr) = g.amp_log2r {
+                            *alr -= chrx_med;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Estimate empirical autosomal expression dispersion `sigma_expr`
-    let centered_expr: Vec<f64> = gene_obs
+    let mut centered_expr: Vec<f64> = gene_obs
         .iter()
-        .filter(|g| g.has_expr)
+        .filter(|g| g.has_expr && !g.is_chrx)
         .map(|g| g.log2r)
         .collect();
+    if centered_expr.is_empty() {
+        centered_expr = gene_obs
+            .iter()
+            .filter(|g| g.has_expr)
+            .map(|g| g.log2r)
+            .collect();
+    }
     let raw_sigma = mad_sigma(&centered_expr, 0.0);
     let expr_sigma = match baseline_mode {
         BaselineMode::External | BaselineMode::CohortMedian => raw_sigma.clamp(0.35, 1.20),
         BaselineMode::SingleSampleTumorOnly => raw_sigma.clamp(1.20, 3.00),
     };
 
-    // Calibrate HomAlt LOH-depletion bonus ONLY when the sample actually has HomAlt sites
-    // (pure cell lines & real human samples have abundant HomAlt sites; synthetic BAF-only tests do not).
+    // Depth- and library-dropout-aware HomAlt LOH-depletion calibration:
+    // Anchor the non-LOH HomAlt expectation directly to this sample's balanced diploid arms
+    // (preventing FFPE allelic dropout from collapsing LOH specificity), and smoothly damp the
+    // HomAlt bonus when median SNP depth is low or BAF overdispersion `baf_rho` is elevated.
     let use_hom_alt_loh_term = total_hom_alt_snps >= 20;
-    // Probability of observing a non-ref SNP as HomAlt (vs Het): ~0.42 on diploid arms vs ~0.72 on LOH arms.
-    // Log-likelihood delta per HomAlt SNP is ~+0.54 nats for LOH states, capped by `max_snps_per_gene`.
-    let hom_alt_loh_ll = (0.72f64).ln();
-    let hom_alt_non_loh_ll = (0.42f64).ln();
-    let het_present_loh_pen = (0.28f64).ln();
-    let het_present_non_loh_ll = (0.58f64).ln();
+    let (dip_het_sum, dip_hom_sum): (usize, usize) = arm_baf_summaries
+        .iter()
+        .filter(|a| a.non_loh && a.med_dev <= 0.125)
+        .fold((0usize, 0usize), |(hh, ho), a| (hh + a.n_het, ho + a.n_hom));
+    let p_hom_non_loh = if dip_het_sum + dip_hom_sum >= 40 {
+        ((dip_hom_sum as f64) / ((dip_het_sum + dip_hom_sum) as f64)).clamp(0.35, 0.78)
+    } else {
+        0.42
+    };
+    let p_hom_loh = (p_hom_non_loh + 0.28).clamp(0.72, 0.94);
+    let hom_alt_loh_ll = p_hom_loh.ln();
+    let hom_alt_non_loh_ll = p_hom_non_loh.ln();
+    let het_present_loh_pen = (1.0 - p_hom_loh).ln();
+    let het_present_non_loh_ll = (1.0 - p_hom_non_loh).ln();
+    let dp_factor = ((med_baf_dp as f64) / 25.0).clamp(0.15, 1.0);
+    let rho_factor = if baf_rho <= 0.045 {
+        1.0
+    } else {
+        ((0.13 - baf_rho).max(0.0) / 0.085).clamp(0.15, 1.0)
+    };
+    let hom_alt_dropout_w = dp_factor * rho_factor;
 
     // Build HMM transition matrix (log-space)
     let p_t = cfg.transition_prob.clamp(1e-7, 0.05);
@@ -1004,6 +1137,8 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
         let t_len = active.len();
         let mut emit = vec![[0.0f64; CnvState::COUNT]; t_len];
 
+        let is_chrx_arm = active.first().is_some_and(|&gi| gene_obs[gi].is_chrx);
+
         for (t, &gi) in active.iter().enumerate() {
             let g = &gene_obs[gi];
 
@@ -1025,8 +1160,9 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
                 }
             }
 
-            // Exact 2-component Beta-Binomial BAF emission on biallelic het SNPs (weight-capped per gene)
-            if !g.het_snps.is_empty() {
+            // Exact 2-component Beta-Binomial BAF emission on biallelic het SNPs (weight-capped per gene).
+            // Skip pure-BAF emission on chrX (hemizygous in XY males; clonal X-inactivation in female LCLs).
+            if !is_chrx_arm && !g.het_snps.is_empty() {
                 let n_het = g.het_snps.len() as f64;
                 let w = (cfg.max_snps_per_gene / n_het).min(1.0);
                 for &(k, n) in &g.het_snps {
@@ -1036,8 +1172,9 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
                 }
             }
 
-            // Clonal LOH het-depletion term (handles 100%-pure cell lines where het SNPs drop out to HomAlt)
-            if use_hom_alt_loh_term && (g.hom_alt_snps > 0 || !g.het_snps.is_empty()) {
+            // Depth- and dropout-calibrated clonal LOH het-depletion term (autosomes only)
+            if !is_chrx_arm && use_hom_alt_loh_term && (g.hom_alt_snps > 0 || !g.het_snps.is_empty())
+            {
                 let n_hom = (g.hom_alt_snps as f64).min(cfg.max_snps_per_gene);
                 let n_het_cap = (g.het_snps.len() as f64).min(cfg.max_snps_per_gene);
                 // Only penalize `is_loh_state` for balanced het presence; shifted het SNPs already score well on BB.
@@ -1049,9 +1186,11 @@ pub fn call_cnv_and_amplicons<A: AlleleObsStore>(
                 let n_bal_cap = n_bal_het.min(n_het_cap);
                 for (si, &st) in CnvState::ALL.iter().enumerate() {
                     if st.is_loh_state() {
-                        emit[t][si] += n_hom * hom_alt_loh_ll + n_bal_cap * het_present_loh_pen;
+                        emit[t][si] += hom_alt_dropout_w
+                            * (n_hom * hom_alt_loh_ll + n_bal_cap * het_present_loh_pen);
                     } else {
-                        emit[t][si] += n_hom * hom_alt_non_loh_ll + n_bal_cap * het_present_non_loh_ll;
+                        emit[t][si] += hom_alt_dropout_w
+                            * (n_hom * hom_alt_non_loh_ll + n_bal_cap * het_present_non_loh_ll);
                     }
                 }
             }
@@ -1372,7 +1511,7 @@ fn detect_arm_focal_amplicons(
                 z >= cfg.amplicon_gene_z && lr >= 1.25 && g.tpm >= 15.0
             }
             BaselineMode::SingleSampleTumorOnly => {
-                z >= cfg.amplicon_gene_z && g.tpm >= 40.0
+                z >= cfg.amplicon_gene_z + 0.6 && g.tpm >= 80.0
             }
         };
         if passes_gene {
@@ -1431,13 +1570,49 @@ fn detect_arm_focal_amplicons(
         let mean_z = z_sum / (cl.len() as f64);
         let lead_tpm = gene_obs[lead_gi].tpm;
         let med_baf = median_f64(&mut baf_devs);
+        let span_bp = c_end.saturating_sub(c_start);
+        // True focal amplicons are localized (<= 10 Mb); reject arm-wide gene-density clusters (e.g. 19p).
+        if span_bp > 10_000_000 {
+            continue;
+        }
 
         // Require either >= 3 co-amplified genes with strong peak, OR 2 contiguous genes with
-        // extreme oncogene-scale spike (e.g. MYCN + DDX1 or EGFR + LANCL2)
-        let passes_cluster = if cl.len() >= 3 {
-            peak_z >= cfg.amplicon_min_peak_z && mean_z >= cfg.amplicon_gene_z + 0.25
-        } else {
-            peak_z >= cfg.amplicon_min_peak_z + 0.6 && lead_tpm >= 250.0
+        // extreme oncogene-scale spike (e.g. MYCN + DDX1, EGFR + LANCL2, or Xq12 AR + EDA2R).
+        // In SingleSampleTumorOnly mode (no matched/cohort baseline), require BAF allelic-imbalance
+        // corroboration when het SNPs are present (`>= 3` SNPs) so balanced diploid lineage/housekeeping
+        // clusters never fire as false DNA amplicons; on BAF-sparse loci (e.g. hemizygous male chrX AR),
+        // require a tight (<= 4 Mb), extreme cis-cluster spike.
+        let passes_cluster = match baseline_mode {
+            BaselineMode::External | BaselineMode::CohortMedian => {
+                if cl.len() >= 3 {
+                    peak_z >= cfg.amplicon_min_peak_z && mean_z >= cfg.amplicon_gene_z + 0.25
+                } else {
+                    peak_z >= cfg.amplicon_min_peak_z + 0.6 && lead_tpm >= 250.0
+                }
+            }
+            BaselineMode::SingleSampleTumorOnly => {
+                let has_baf_corrob = baf_devs.len() >= 3 && med_baf >= 0.18;
+                let balanced_diploid_veto = baf_devs.len() >= 3 && med_baf < 0.18;
+                if balanced_diploid_veto {
+                    false
+                } else if has_baf_corrob {
+                    if cl.len() >= 3 {
+                        peak_z >= cfg.amplicon_min_peak_z && mean_z >= cfg.amplicon_gene_z + 0.6
+                    } else {
+                        peak_z >= cfg.amplicon_min_peak_z + 0.8 && lead_tpm >= 400.0
+                    }
+                } else {
+                    // BAF-sparse locus (e.g., male chrX AR or homozygous ecDNA): strict tight spike
+                    span_bp <= 4_000_000
+                        && if cl.len() >= 3 {
+                            peak_z >= cfg.amplicon_min_peak_z + 0.5
+                                && mean_z >= cfg.amplicon_gene_z + 1.2
+                                && lead_tpm >= 400.0
+                        } else {
+                            peak_z >= cfg.amplicon_min_peak_z + 1.0 && lead_tpm >= 800.0
+                        }
+                }
+            }
         };
         if !passes_cluster {
             continue;

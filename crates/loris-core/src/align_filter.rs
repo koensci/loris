@@ -412,6 +412,9 @@ pub enum VariantFilterOutcome<T> {
         /// `true` if multiple overlapping genes (`TP53`/`WRAP53`, readthroughs) tied at the
         /// exact same canonical genomic coordinates (still valid for DNA-level pileups; flagged for ASE).
         overlapping_gene_tie: bool,
+        /// `true` if a non-overlapping paralog candidate or decoy minimizer posting existed on this
+        /// read/pair, meaning a 1-bp SNP allele flip could alter paralog/decoy uniqueness (WASP trigger).
+        wasp_risky_competitor: bool,
     },
     /// Rejected due to paralogous CSG locus within `margin`.
     ParalogAmbiguous,
@@ -819,19 +822,26 @@ pub fn filter_paired_for_variants(
 
     // Check paralog uniqueness in CANONICAL GENOMIC COORDINATES (skip completely when unique!)
     let mut overlapping_gene_tie = false;
+    let mut wasp_risky_competitor = false;
     if pairs.len() > 1 {
         let min_paralog_block = best_score.saturating_sub(paralog_margin);
+        let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
+        let wasp_paralog_block = min_paralog_block.saturating_sub(mm_drop.saturating_mul(2));
         let mut best_fp: Option<(u32, GenomicIntervals, GenomicIntervals)> = None;
         for (i, pa) in pairs.iter().enumerate() {
-            if i == best_idx || pa.score < min_paralog_block {
+            if i == best_idx || pa.score < wasp_paralog_block {
                 continue;
             }
             let bfp = best_fp.get_or_insert_with(|| canonical_pair_footprint(idx, &pairs[best_idx]));
             let fp = canonical_pair_footprint(idx, pa);
             if fp == *bfp {
-                overlapping_gene_tie = true;
-            } else {
+                if pa.score >= min_paralog_block {
+                    overlapping_gene_tie = true;
+                }
+            } else if pa.score >= min_paralog_block {
                 return VariantFilterOutcome::ParalogAmbiguous;
+            } else {
+                wasp_risky_competitor = true;
             }
         }
     }
@@ -914,6 +924,7 @@ pub fn filter_paired_for_variants(
         let d2_has = scratch.seed_r2.has_any_decoy_posting;
 
         if d1_has || d2_has {
+            wasp_risky_competitor = true;
             let (r1_clean, r1_has_n) = match r1_norm_state {
                 Some(st) => st,
                 None => {
@@ -1155,6 +1166,7 @@ pub fn filter_paired_for_variants(
     VariantFilterOutcome::Pass {
         primary,
         overlapping_gene_tie,
+        wasp_risky_competitor,
     }
 }
 
@@ -1186,18 +1198,25 @@ pub fn filter_single_for_variants(
     }
 
     let mut overlapping_gene_tie = false;
+    let mut wasp_risky_competitor = false;
     if alns.len() > 1 {
         let min_paralog_block = best_score.saturating_sub(paralog_margin);
+        let mm_drop = (cfg.match_score - cfg.mismatch_penalty).max(1);
+        let wasp_paralog_block = min_paralog_block.saturating_sub(mm_drop.saturating_mul(2));
         let mut best_fp: Option<(u32, GenomicIntervals)> = None;
         for (i, a) in alns.iter().enumerate() {
-            if i == best_idx || a.score < min_paralog_block {
+            if i == best_idx || a.score < wasp_paralog_block {
                 continue;
             }
             let bfp = best_fp.get_or_insert_with(|| canonical_genomic_intervals(idx, &alns[best_idx]));
             if canonical_genomic_intervals(idx, a) == *bfp {
-                overlapping_gene_tie = true;
-            } else {
+                if a.score >= min_paralog_block {
+                    overlapping_gene_tie = true;
+                }
+            } else if a.score >= min_paralog_block {
                 return VariantFilterOutcome::ParalogAmbiguous;
+            } else {
+                wasp_risky_competitor = true;
             }
         }
     }
@@ -1218,6 +1237,7 @@ pub fn filter_single_for_variants(
         }
 
         if scratch.seed.has_any_decoy_posting {
+            wasp_risky_competitor = true;
             let (clean, has_n) = if is_clean_upper_acgt(raw_seq) {
                 (true, false)
             } else {
@@ -1269,5 +1289,6 @@ pub fn filter_single_for_variants(
     VariantFilterOutcome::Pass {
         primary,
         overlapping_gene_tie,
+        wasp_risky_competitor,
     }
 }
