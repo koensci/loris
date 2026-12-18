@@ -1430,3 +1430,98 @@ fn cli_qc_zero_index_emits_all_outputs_and_is_thread_deterministic() {
         "expected {cassette_name} in loris qc .microbial.tsv:\n{micro_txt}"
     );
 }
+
+#[test]
+fn cli_build_db_gtf_subtracts_spliced_human_junction_kmers() {
+    let dir = tempdir().unwrap();
+    let mut rng = Rng64::new(2026_1218);
+    let human_chr = rng.random_dna(3000);
+
+    // Human gene with 2 exons: [201..300] and [1201..1300] (spliced junction joins 200..300 + 1200..1300)
+    let fa_p = dir.path().join("human.fa");
+    let gtf_p = dir.path().join("human.gtf");
+    std::fs::write(
+        &fa_p,
+        format!(">chr1\n{}\n", std::str::from_utf8(&human_chr).unwrap()),
+    )
+    .unwrap();
+    std::fs::write(
+        &gtf_p,
+        "chr1\tsim\texon\t201\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n\
+         chr1\tsim\texon\t1201\t1300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_name \"GENE1\";\n",
+    )
+    .unwrap();
+
+    // Synthetic CrossSpecies transcript containing the exact spliced human exon1+exon2 sequence
+    // (the 24 junction-spanning 25-mers do NOT exist in unspliced human.fa, ONLY in spliced GTF!)
+    let mut xsp_seq = rng.random_dna(400);
+    xsp_seq.extend_from_slice(&human_chr[200..300]);
+    xsp_seq.extend_from_slice(&human_chr[1200..1300]);
+    xsp_seq.extend_from_slice(&rng.random_dna(400));
+    let xsp_fa = dir.path().join("mouse.fa");
+    std::fs::write(
+        &xsp_fa,
+        format!(">mouse_tx\n{}\n", std::str::from_utf8(&xsp_seq).unwrap()),
+    )
+    .unwrap();
+
+    let manifest_p = dir.path().join("manifest.tsv");
+    std::fs::write(
+        &manifest_p,
+        format!("Name\tCategory\tAccession\tFasta_Path\nMus_musculus\tCrossSpecies\tGRCm39\t{}\n", xsp_fa.display()),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_loris");
+    let db_no_gtf = dir.path().join("no_gtf.gann");
+    let db_with_gtf = dir.path().join("with_gtf.gann");
+
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "build-db",
+            "--fasta",
+            fa_p.to_str().unwrap(),
+            "--microbial-manifest",
+            manifest_p.to_str().unwrap(),
+            "--microbial-stride-shift",
+            "0",
+            "--no-builtin-masks",
+            "-o",
+            db_no_gtf.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    assert!(Command::new(bin)
+        .args([
+            "-t",
+            "2",
+            "build-db",
+            "--fasta",
+            fa_p.to_str().unwrap(),
+            "--gtf",
+            gtf_p.to_str().unwrap(),
+            "--microbial-manifest",
+            manifest_p.to_str().unwrap(),
+            "--microbial-stride-shift",
+            "0",
+            "--no-builtin-masks",
+            "-o",
+            db_with_gtf.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let ann_no_gtf = loris_core::lann::MmapAnn::open(&db_no_gtf).unwrap();
+    let ann_with_gtf = loris_core::lann::MmapAnn::open(&db_with_gtf).unwrap();
+    assert!(
+        ann_with_gtf.microbial_kmers().len() < ann_no_gtf.microbial_kmers().len(),
+        "expected build-db --gtf to subtract spliced exon-exon junction k-mers ({} vs {} without --gtf)",
+        ann_with_gtf.microbial_kmers().len(),
+        ann_no_gtf.microbial_kmers().len(),
+    );
+}

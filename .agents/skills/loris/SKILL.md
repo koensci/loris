@@ -19,7 +19,7 @@ description: >-
 
 # Loris Zero-BAM RNA-seq Genomic Profiling Workflow
 
-**Loris** (`v0.3.5`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/koensci/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/koensci/genomics-rs). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling, gene fusions, WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and paired Case-vs-Control `compare` across 9 subcommands:
+**Loris** (`v0.3.6`) is a standalone, multithreaded, bitwise-deterministic safe-Rust (`#![forbid(unsafe_code)]`) CLI built on [Langur](https://github.com/koensci/langur)'s memory-mapped Contiguous Splice Graph (`.lidx v2`) and [`genomics-rs`](https://github.com/koensci/genomics-rs). In a single streaming FASTQ pass (~14–18 s per 10M PE pairs, `~1.34–1.65 GB` dirty footprint, **0 GB intermediate BAMs**), Loris consolidates variant calling, gene fusions, WASP-verified ASE, cis-ASTS, CNV/cnLOH, cell-line/microbial/vector forensic QC (plus instant zero-index `loris qc`), optional joint Langur `quant` + novel-SJ/PAS discovery, cross-assay `cohort-qc`, and paired Case-vs-Control `compare` across 9 subcommands:
 
 `index` · `inspect-index` · `build-db` · `inspect-db` · `build-xeno` · `profile` · `qc` · `cohort-qc` · `compare`
 
@@ -68,6 +68,7 @@ loris inspect-index -x grch38_v50_variant.lidx --verify-crc
 loris build-db -t 16 \
   -x grch38_v50_variant.lidx \
   --fasta GRCh38.primary_assembly.genome.fa.gz \
+  --gtf gencode.v50.basic.annotation.gtf.gz \
   --gnomad gnomad.exomes.v4.sites.tsv.gz \
   --rediportal REDIportal_GRCh38.tsv.gz \
   --clinvar clinvar_grch38.vcf.gz \
@@ -145,7 +146,7 @@ loris profile -t 16 \
   --genome-fasta GRCh38.primary_assembly.genome.fa
 ```
 
-- **Inputs & streaming:** Omit `-2` for single-end; supports comma-separated multi-lane paths (`-1 L1_R1.fq.gz,L2_R1.fq.gz`), `--interleaved -1 -` (PE stdin), and `-1 -` (SE stdin). When piping from `sracha`, pass `-Z` (streams uncompressed FASTQ to stdout; never combine `-Z` with `--no-gzip`):
+- **Inputs & streaming:** Omit `-2` for single-end; supports comma-separated multi-lane paths (`-1 L1_R1.fq.gz,L2_R1.fq.gz`), `--interleaved -1 -` (PE stdin), and `-1 -` (SE stdin). When piping from `sracha`, **always pass `--split interleaved -Z` even for single-end runs** (`sracha -Z` rejects `--split split-spot` with 0 stdout bytes and rejects `--no-gzip`; toggle PE vs. SE solely by passing or omitting `--interleaved` on `loris`):
   ```bash
   sracha fastq RUN.sra --split interleaved --qual-defline '+' -t 4 -Z --no-progress \
     | loris -t 8 profile -x grch38_v50_variant.lidx -d genomics_grch38.gann \

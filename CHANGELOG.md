@@ -4,6 +4,13 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-18
+
+### Added & Changed
+- Added `--gtf <PATH>` to `loris build-db` (`BuildDbConfig::gtf_path`) paired with `--fasta` to subtract spliced human exon-exon junction, poly(A), and 1-bp Hamming exonic k-mers from the microbial/cross-species panel (`genomics-anno 0.1.5`).
+- Upgraded to `genomics-core` / `genomics-qc` / `genomics-anno` `0.1.5` (tightened `CrossSpecies` genome-breadth tiers) and `langur-core` `1.7.5` (`default-features = false`).
+- Updated `.agents/skills/loris/SKILL.md` for `v0.3.6` (`build-db --gtf` and `sracha --split interleaved -Z` piping guidance).
+
 ## [0.3.5] - 2026-12-18
 
 ### Changed

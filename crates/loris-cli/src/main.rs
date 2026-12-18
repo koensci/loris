@@ -162,6 +162,9 @@ enum Commands {
         /// Optional reference genome FASTA (plain or `.fa.gz`) used with `--index` to populate `±20 bp` intronic splice flanks and subtract human microbial k-mers.
         #[arg(long = "fasta")]
         fasta: Option<PathBuf>,
+        /// Optional human GTF2.2 annotation (plain or `.gtf.gz`) paired with `--fasta` to subtract spliced human exon-exon junction and 1-bp exonic k-mers from the microbial/cross-species panel.
+        #[arg(long = "gtf")]
+        gtf: Option<PathBuf>,
         /// Optional gnomAD exonic VCF or TSV (`chrom pos ref alt af_popmax`).
         #[arg(long = "gnomad")]
         gnomad: Option<PathBuf>,
@@ -1679,6 +1682,7 @@ fn run(cli: Cli) -> Result<()> {
             out,
             index,
             fasta,
+            gtf,
             gnomad,
             min_gnomad_af,
             common_baf_min_af,
@@ -1699,6 +1703,7 @@ fn run(cli: Cli) -> Result<()> {
             let cfg = BuildDbConfig {
                 lidx_path: index,
                 fasta_path: fasta,
+                gtf_path: gtf,
                 gnomad_path: gnomad,
                 min_gnomad_af,
                 common_baf_min_af,

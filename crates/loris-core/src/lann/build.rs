@@ -32,6 +32,9 @@ pub struct BuildDbConfig {
     /// Optional reference genome FASTA (plain or `.fa.gz`) used with `lidx_path` to populate
     /// `SpliceFlanks` and subtract human reference k-mers from microbial panels.
     pub fasta_path: Option<PathBuf>,
+    /// Optional human GTF2.2 annotation (plain or `.gtf.gz`) paired with `fasta_path` to subtract
+    /// spliced human exon-exon junction and 1-bp exonic k-mers from the microbial/cross-species panel.
+    pub gtf_path: Option<PathBuf>,
     /// Optional gnomAD exonic VCF or TSV (`chrom pos ref alt af_popmax`).
     pub gnomad_path: Option<PathBuf>,
     /// Minimum popmax AF for retaining a gnomAD SNP (default `1e-4`).
@@ -77,6 +80,7 @@ impl Default for BuildDbConfig {
         Self {
             lidx_path: None,
             fasta_path: None,
+            gtf_path: None,
             gnomad_path: None,
             min_gnomad_af: 1e-4,
             common_baf_min_af: 0.01,
@@ -320,6 +324,7 @@ pub fn build_gann_from_files(out_path: &Path, cfg: &BuildDbConfig) -> Result<Bui
 
     let gann_cfg = BuildGannConfig {
         fasta_path: cfg.fasta_path.clone(),
+        gtf_path: cfg.gtf_path.clone(),
         gnomad_path: cfg.gnomad_path.clone(),
         min_gnomad_af: cfg.min_gnomad_af,
         common_baf_min_af: cfg.common_baf_min_af,
