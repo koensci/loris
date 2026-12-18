@@ -684,8 +684,8 @@ fn phase4_microbial_mycoplasma_viral_and_cross_species_detection() {
     //    - Mycoplasma_hyorhinis (includes a 250 bp human homologous stretch to verify human subtraction + 10 kb unique + 2 kb conserved)
     //    - Mycoplasma_arginini (shares the 2 kb conserved region -> tests intra-category LCA!)
     //    - HPV18 (Virus, 6 kb)
-    //    - Mus_musculus (CrossSpecies, 10 kb)
-    //    - Drosophila_melanogaster (CrossSpecies, 10 kb)
+    //    - Mus_musculus (CrossSpecies, 20 kb -> >= 1,000 unique k-mers for broad cross-species call)
+    //    - Drosophila_melanogaster (CrossSpecies, 20 kb)
     let shared_myco = rng.random_dna(2000);
     let mut hyo_seq = rng.random_dna(10_000);
     hyo_seq.extend_from_slice(&shared_myco);
@@ -694,8 +694,8 @@ fn phase4_microbial_mycoplasma_viral_and_cross_species_detection() {
     let mut arg_seq = rng.random_dna(8_000);
     arg_seq.extend_from_slice(&shared_myco);
     let hpv18_seq = rng.random_dna(6_000);
-    let mouse_seq = rng.random_dna(10_000);
-    let dros_seq = rng.random_dna(10_000);
+    let mouse_seq = rng.random_dna(20_000);
+    let dros_seq = rng.random_dna(20_000);
 
     let write_fa = |name: &str, seq: &[u8]| {
         let p = dir.path().join(name);
@@ -807,8 +807,8 @@ fn phase4_microbial_mycoplasma_viral_and_cross_species_detection() {
     make_pe_reads(&hyo_seq[0..9500], 180, &mut contam_r1, &mut contam_r2);
     make_pe_reads(&shared_myco, 40, &mut contam_r1, &mut contam_r2);
     make_pe_reads(&hpv18_seq, 60, &mut contam_r1, &mut contam_r2);
-    make_pe_reads(&mouse_seq, 120, &mut contam_r1, &mut contam_r2);
-    make_pe_reads(&dros_seq, 100, &mut contam_r1, &mut contam_r2);
+    make_pe_reads(&mouse_seq, 260, &mut contam_r1, &mut contam_r2);
+    make_pe_reads(&dros_seq, 220, &mut contam_r1, &mut contam_r2);
 
     let xr1 = dir.path().join("contam_r1.fq");
     let xr2 = dir.path().join("contam_r2.fq");
