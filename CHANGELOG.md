@@ -4,6 +4,11 @@ All notable changes to **Loris** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-19
+
+### Changed
+- Upgraded to `genomics-core` / `genomics-qc` / `genomics-anno` `0.2.1` (expanded built-in GRCh38 DepMap/CCLE fingerprint panel to `2,000` SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse + 10 Ewing sarcoma lines) and `langur-core` `1.8.1` (`default-features = false`).
+
 ## [0.4.0] - 2026-12-18
 
 ### Added & Improved
